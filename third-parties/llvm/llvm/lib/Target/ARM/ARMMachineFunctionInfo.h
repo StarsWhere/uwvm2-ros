@@ -126,6 +126,10 @@ class ARMFunctionInfo : public MachineFunctionInfo {
   /// restore on return.
   unsigned ArgumentStackToRestore = 0;
 
+  /// HasTailCCStackCall - True if this function makes a non-tail call to a
+  /// guaranteed-TCO callee that pops stack arguments on return.
+  bool HasTailCCStackCall = false;
+
   /// CoalescedWeights - mapping of basic blocks to the rolling counter of
   /// coalesced weights.
   DenseMap<const MachineBasicBlock*, unsigned> CoalescedWeights;
@@ -228,6 +232,9 @@ public:
 
   unsigned getArgumentStackToRestore() const { return ArgumentStackToRestore; }
   void setArgumentStackToRestore(unsigned v) { ArgumentStackToRestore = v; }
+
+  bool hasTailCCStackCall() const { return HasTailCCStackCall; }
+  void setHasTailCCStackCall() { HasTailCCStackCall = true; }
 
   std::optional<unsigned> getEstimatedFunctionSizeInBytes() const {
     return EstimatedFunctionSizeInBytes;

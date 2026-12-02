@@ -94,17 +94,20 @@ Each new profile takes its own copy of the host grant. A main-thread
 preparation budget refusal reports a diagnostic and returns status 126 before
 the Guest starts.
 
-Each of these CLI forms and embedding APIs selects a default of 65,536
-relocations per native ELF object. The CLI accepts the independent suffix
-`,relocations=N` on a plain byte count or either extended form. An embedder
-can pass a `threaded_llvm_limits` with the same `ir` and `relocations` fields
-to `runtime_threaded_profile_configure_with_llvm_limits_host_api`. The byte
-policy and compiler grants take effect together. A count above 65,536 requires
-at least 512 code bytes per granted relocation. The effective object size must
-also fit the remaining per-child executable storage.
+Each CLI form and embedding API defaults to 131,072 relocations per native
+ELF object. Omitting a count allows small code grants to admit objects whose
+actual rounded arena fits. The CLI accepts the suffix `,relocations=N` on a
+plain byte count or either extended form. A host can assign a positive count
+to `threaded_llvm_limits::relocations` and pass the policy to
+`runtime_threaded_profile_configure_with_llvm_limits_host_api`. Leaving the
+field default-initialized selects the default ceiling. Every explicit count
+above 65,536 requires at least 512 code bytes per requested relocation at
+configuration, including an explicit 131,072. All policies also enforce the
+remaining per-child executable storage against the actual object.
 
-For the supported native ELF targets the charge is the sum of three 64-KiB
-pages, all section sizes, two 64-KiB pages per section and 512 bytes per
+The same quotas apply to native x86, x86-64, Arm and AArch64 ELF objects for
+each supported Guest memory and exception profile. The charge is the sum of
+three 64-KiB pages, all section sizes, two 64-KiB pages per section and 512 bytes per
 relocation. The arena reservation rounds this sum up to 64 KiB. Admission
 reads validated ELF table extents to report the complete section, relocation
 and symbol counts before loader creation. Sections include the null section.
@@ -115,6 +118,31 @@ An invalid table or an exceeded section ceiling can stop this census early.
 The existing ceilings are 4,096 sections, 262,144 symbols and 64-KiB section
 alignment. Stack admission uses the verified machine-frame and ELF witnesses
 after relocation and executable byte admission.
+
+### LLVM object reuse across pthreads
+
+Native Linux x86-64 and AArch64 CLI AOT groups can retain one relocatable ELF for their
+named root module when its memories are untagged or its sole memory is a
+qualified shared wasm64 ADM16 import with synchronous software tagging.
+Both memory-check settings qualify. Debug observation, replay journals, the
+signal adapter, sealed single-worker groups and explicit embedding storage
+grants use the existing compiler path. A relocation ceiling below 65,536 also
+selects the original object layout. Other backends, hosts and side modules
+keep their usual preparation.
+
+The initial worker can populate the group cache. Each new pthread still
+acquires its permissions and stack, constructs its instance, translates Wasm
+to LLVM and binds that instance's host objects. An exact match on compiler
+input, source admission, target and policy skips optimization and machine-code
+generation. The loader rechecks ELF and stack limits and relocates into a fresh
+native arena for each worker. The CLI charges the cache to the group once,
+up to the per-child storage grant and at most 16 MiB. The cache holds the exact
+input, object and stack evidence. The group releases it at retirement.
+
+`--log-verbose` reports `WASI Threads LLVM group object hit` or `miss` with
+the module index and serialized compiler-input size in bytes. `fallback status=N`
+records a discarded attempt followed by compilation with the original bindings.
+Default output reports the final preparation failure if both paths fail.
 
 ### Measured threaded MemTag find objects
 

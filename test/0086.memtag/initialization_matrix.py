@@ -58,15 +58,15 @@ def main():
  for name,data,expected,preload,disabled in cases:
   wasm=a.out/(name+".wasm");wasm.write_bytes(data)
   for engine in ["int","aot"]:
-   cmd=[str(a.vm),"-R"+engine,"--runtime-compile-threads","0","--wasm-policy-global", "parser.multi-memory", "on", "--wasm-policy-global", "runtime.memtag-backend", "software"]
+   cmd=[str(a.vm),"--runtime-"+engine,"--debug-fault-action","exit","--runtime-compile-threads","0","--wasm-policy-global", "parser.multi-memory", "on", "--wasm-policy-global", "runtime.memtag-backend", "software"]
    if preload:cmd+=["--wasm-preload-library",str(a.out/"owner.wasm"),"owner","--wasm-preload-library",str(a.out/"alias.wasm"),"alias"]
-   if disabled:cmd+=["--wasm-policy-global", "runtime.memtag-checks", "off"]
+   if disabled:cmd+=["--wasm-policy-global", "runtime.memtag", "unchecked"]
    cmd+=["--run",str(wasm)]
    run=subprocess.run(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=120)
    log=a.out/(name+"-"+engine+".log");log.write_bytes(run.stdout)
    output=run.stdout.decode("utf8","replace")
    passed=fault_matches(run.returncode,output,122,"memory tag mismatch") if expected==122 else run.returncode==expected
-   if "obsolete-v1" in name:passed=passed and "obsolete memtag.globals" in output and "regenerate" in output
+   if "obsolete-v1" in name:passed=passed and "Invalid or disabled WasmMTE global metadata" in output and "uwvm.memtag.linear.globals version 2" in output
    rows.append(dict(name=name,engine=engine,exit=run.returncode,expected=expected,passed=passed,args=cmd,wasm_sha256=hashlib.sha256(data).hexdigest(),log=str(log)))
    print(name,engine,run.returncode,"PASS" if passed else "FAIL",flush=True)
    (a.out/"report.json").write_text(json.dumps(rows,indent=2))

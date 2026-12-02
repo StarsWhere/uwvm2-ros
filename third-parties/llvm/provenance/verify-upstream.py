@@ -68,6 +68,10 @@ CHANGED |= {
 }
 CHANGED |= {'llvm/lib/Target/ARM/ARMISelLowering.cpp',
             'llvm/lib/Target/ARM/ARMFrameLowering.cpp',
+            'llvm/lib/Target/ARM/ARMMachineFunctionInfo.h',
+            'llvm/lib/Target/ARM/ARMBaseRegisterInfo.cpp',
+            'llvm/lib/Target/ARM/ARMAsmPrinter.h',
+            'llvm/lib/Target/ARM/ARMAsmPrinter.cpp',
             'llvm/lib/Target/AArch64/AArch64FrameLowering.cpp'}
 CHANGED |= {'llvm/include/llvm/PassAnalysisSupport.h',
             'llvm/lib/IR/LegacyPassManager.cpp'}

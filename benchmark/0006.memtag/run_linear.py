@@ -24,7 +24,7 @@ def main():
   if engine.startswith("uwvm"):
    cmd=[str(a.vm),"-Raot","--runtime-compile-threads","0","--runtime-llvm-jit-cache-path","disable"]
    if bits==64:cmd+=["--wasm-policy-global", "parser.memory64", "on","--wasm-policy-global", "parser.table64", "on"]
-   if engine=="uwvm-ignored":cmd+=["--wasm-policy-global", "runtime.memtag-checks", "off"]
+   if engine=="uwvm-ignored":cmd+=["--wasm-policy-global", "runtime.memtag", "no"]
    cmd+=["--run",source]
   elif engine.startswith("wavm"):
    cmd=[str(a.wavm),"run","--abi=bare","--function=_start","--nocache"]

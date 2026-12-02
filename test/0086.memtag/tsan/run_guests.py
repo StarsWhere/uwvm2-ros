@@ -13,7 +13,7 @@ for case in manifest:
     '--wasm-set-main-module-name','main','--wasip1-single-create','main','--wasip1-single-enable','main']
    for interface in ['thread-spawn','fd_write','proc_exit']:cmd+=['--wasip1-single-interface','main',interface,'allow']
    for grant in ['thread-spawn','stdout.write','proc-exit']:cmd+=['--wasip1-single-grant','main',grant]
-   if case['extension'] and not enabled:cmd+=['--wasm-policy-global', 'runtime.memtag-checks', 'off']
+   if case['extension'] and not enabled:cmd+=['--wasm-policy-global', 'runtime.memtag', 'unchecked']
    cmd+=['--wasm-preload-library',case['owner'],'env','--run',case['file']]
    start=time.monotonic();r=subprocess.run(cmd,capture_output=True,timeout=180)
    (out/(name+'.stderr')).write_bytes(r.stderr);(out/(name+'.stdout')).write_bytes(r.stdout)

@@ -38,6 +38,13 @@
 # error "uwvm2-ros ARM requires the rebuilt caller-spill callee-pop backend repair"
 #endif
 
+// Cross-arity TailCC tail calls move SP before throwing. Require callee-popped
+// EHABI unwinding and FP-backed dynamic caller frames on ARM/Thumb2.
+#if (defined(__arm__) || defined(_M_ARM)) && \
+    (!defined(LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED) || LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED != 1)
+# error "uwvm2-ros ARM requires the rebuilt TailCC EHABI unwind backend repair"
+#endif
+
 // Revision 16 gives the owned A32 debugger exact epilogue DWARF rows.
 #if defined(__arm__) && \
     (!defined(LLVM_UWVM_ROS_ARM_DEBUG_EPILOGUE_CFI) || LLVM_UWVM_ROS_ARM_DEBUG_EPILOGUE_CFI != 1)

@@ -99,7 +99,7 @@ kept at tag zero for the entire exposure period, including every granule of the
 buffer. A pointer-passing interface can instead carry the complete pointer
 produced for the current lifetime of the object.
 
-Use `runtime.memtag-checks off` on a module to skip its ordinary tag comparisons. Tag queries, allocation operations, zeroing, address masking and bounds checks still run. Other modules can use checked accesses to the same software owner. [Module policies](wasm-module-policy.md)
+Use `runtime.memtag unchecked` on a module to skip its ordinary tag comparisons. Tag queries, allocation operations, zeroing, address masking and bounds checks still run. Other modules can check tags on the same software owner. [Module policies](wasm-module-policy.md)
 
 ## Runtime Selection
 
@@ -240,10 +240,14 @@ The report descriptor is not inserted into a guest FD table or granted as a
 WASI/ROS capability. Crash mode opens no report stream.
 
 Use `--wasm-policy-global parser.memtag off` to reject WasmMTE during validation.
-`--wasm-policy-global runtime.memtag-checks off` sets the global default for ordinary access comparisons
-to off. The owner still supports tag operations, address masking, bounds checks
-and required zeroing. Explicit hardware selection requires a real checked
-mapping. Select software or auto for precise, continuing silent-log reports.
+`--wasm-policy-memory MODULE INDEX runtime.memtag no` disables tag storage for
+one local memory definition. ADM addressing, bounds checks and zeroing still
+apply. Global, group and single-module `on` or `no` settings supply defaults
+for the selected modules' local definitions. The initializer rejects an
+explicit `checked` or `unchecked` access policy that reaches a disabled owner.
+Implicit access checks apply on owners that store tags. Explicit hardware
+selection requires a checked mapping. Select software or auto for precise,
+continuing silent-log reports.
 
 Old `silent`/`log` values, misspellings, mixed backend/timing values, worker
 controls and dedicated report-output switches are rejected. There are no

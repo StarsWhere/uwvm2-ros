@@ -110,9 +110,21 @@ static void cases()
     CHECK(shadow.store(child,48u));
     CHECK(rt::try_short_private_allocation<op::release>(candidate,child,Address{48u},unused));
     CHECK(unused==parent && shadow.check(parent,0u,48u) && !directory.exact(35u,37u));
-    // Inactive reservations, cross-page neighborhoods, missing pages and a
-    // possible tree intersection all retain the original lifecycle path.
-    CHECK(!rt::try_short_private_allocation<op::release>(candidate,view::insert(17u*16u,2u),Address{64u},unused));
+    auto const reserved{view::insert(17u*16u,2u)};
+    CHECK(!rt::try_short_private_allocation<op::release>(candidate,view::insert(17u*16u,1u),Address{64u},unused));
+    CHECK(shadow.store(view::insert(18u*16u,7u),16u));
+    CHECK(!rt::try_short_private_allocation<op::release>(candidate,reserved,Address{64u},unused));
+    auto const rejected{rt::execute_private_allocation<op::release>(candidate,reserved,Address{64u})};
+    CHECK(rejected.error==mt::operation_error::memory_access && rejected.access.mismatch_granule==18u*16u);
+    CHECK(directory.exact(17u,20u) && !directory.exact(17u,20u)->active);
+    CHECK(shadow.store(18u*16u,16u));
+    std::fill_n(candidate.memory_begin+17u*16u,64u,std::byte{0x5a});
+    CHECK(rt::try_short_private_allocation<op::release>(candidate,reserved,Address{64u},unused));
+    CHECK(unused==17u*16u && shadow.check(unused,0u,64u) && !directory.exact(17u,20u));
+    CHECK(std::all_of(candidate.memory_begin+unused,candidate.memory_begin+unused+64u,
+                      [](std::byte b) { return b==std::byte{0x5a}; }));
+    // Cross-page neighborhoods, missing pages and tree intersections still
+    // use the general path.
     CHECK(!rt::try_short_private_allocation<op::claim>(candidate,Address{63u*16u},Address{32u},unused));
     CHECK(!rt::try_short_private_allocation<op::claim>(candidate,Address{80u*16u},Address{16u},unused));
     CHECK(directory.add_permanent(23u,23u,7u));
@@ -196,11 +208,211 @@ static void reservations()
     auto const exhausted{rt::execute_private_allocation<op::reserve>(candidate,input,Address{16u})};
     CHECK(exhausted.error==mt::operation_error::allocation_entropy && used==32u && !directory.exact(56u,56u));
 }
+template<typename Address>
+static void spare_with_tree_neighbors()
+{
+    constexpr auto width{sizeof(Address)==4u ? mt::address_width::i32 : mt::address_width::i64};
+    constexpr auto status{sizeof(Address)==4u ? linear::mmap_memory_status_t::wasm32 : linear::mmap_memory_status_t::wasm64};
+    constexpr Address base{65u*16u}, length{32u};
+    linear::mmap_memory_t candidate{65536u,status},reference{65536u,status};
+    for(auto* owner : {&candidate,&reference})
+    {
+        owner->init_by_page_count(1,1);
+        CHECK(owner->enable_memtag(width,false,4u,mt::owner_backend::software)==mt::storage_error::none);
+        auto& dir{owner->memtag_shadow.allocation_directory()};
+        CHECK(dir.add_private({62u,62u,15u,0u,false,false}));
+        CHECK(dir.add_private({130u,130u,8u,0u,false,false}));
+        CHECK(dir.add_private({200u,201u,7u,0u,false,false}));
+        dir.remove(dir.locate(200u,201u));
+        CHECK(dir.add_permanent(63u,63u,2u));
+        CHECK(dir.add_permanent(70u,70u,4u));
+        auto view{owner->memtag_shadow.template view<Address>(65536u)};
+        CHECK(view.store(view.with_tag(68u*16u,9u),16u));
+    }
+    auto& dir{candidate.memtag_shadow.allocation_directory()};
+    auto view{candidate.memtag_shadow.template view<Address>(65536u)};
+    auto& used{rt::details::entropy_buffer.position};
+    Address tagged{};
+    buffer_word(0xffffu);
+    CHECK(!rt::try_short_private_allocation<op::reserve>(candidate,Address{69u*16u},length,tagged));
+    CHECK(!rt::try_short_private_allocation<op::reserve>(candidate,Address{(32u*64u+5u)*16u},length,tagged));
+    CHECK(!used); // actual overlap and occupied hash slot both leave the spare detached
+    buffer_word(0u);
+    CHECK(!rt::try_short_private_allocation<op::reserve>(candidate,base,length,tagged));
+    CHECK(!used && !dir.exact(65,66));
+    for(unsigned rank{1u}; rank<=16u; ++rank)
+    {
+        auto const word{static_cast<std::uint16_t>(rank*4095u)};
+        buffer_word(word);
+        auto expected{rt::execute_private_allocation<op::reserve>(reference,base,length)};
+        CHECK(expected && used==2u);
+        buffer_word(word);
+        if(!rt::try_short_private_allocation<op::reserve>(candidate,base,length,tagged))
+        {
+            // A tree neighbor may require the ordinary owner transition.
+            // Its observable color, entropy consumption and extent must match.
+            auto const actual{rt::execute_private_allocation<op::reserve>(candidate,base,length)};
+            CHECK(actual);
+            tagged=actual.value;
+        }
+        auto const color{view.pointer_tag(tagged)};
+        CHECK(tagged==expected.value && used==2u && color && color!=15u && color!=2u && color!=4u && color!=9u);
+        unsigned count{};
+        dir.visit(0u,UINT64_MAX,[&](mt::allocation_extent const& e) noexcept {
+            constexpr unsigned order[]{62,63,65,70,130};
+            CHECK(count<5 && e.first==order[count++]);
+        });
+        CHECK(count==5 && dir.exact(65,66) && !dir.exact(65,66)->active);
+        Address result{};
+        CHECK(rt::try_short_private_allocation<op::activate>(candidate,tagged,length,result) && result==tagged);
+        CHECK(rt::try_short_private_allocation<op::release>(candidate,tagged,length,result) && result==base);
+        CHECK(rt::execute_private_allocation<op::release>(reference,tagged,length));
+    }
+}
+
+// The fast prefix and live-length paths both preserve the raw shadow,
+// unused ADM bits, the exact lifetime and every zeroed byte.
+static void adm16_committed_prefix()
+{
+    using address_type=std::uint64_t;
+    constexpr address_type base{24u*16u}, metadata{UINT64_C(0x057a000000000000)}, pointer{metadata|base};
+    constexpr std::size_t length{64u}, end{base+length}, window_end{end+5u*16u};
+    linear::mmap_memory_t memory{65536u,linear::mmap_memory_status_t::wasm64};
+    memory.init_by_page_count(1,2);
+    CHECK(memory.enable_memtag(mt::address_width::i64,false,16u,mt::owner_backend::software)==mt::storage_error::none);
+    auto& directory{memory.memtag_shadow.allocation_directory()};
+    auto const shadow{memory.memtag_shadow.view<address_type>(65536u)};
+    CHECK(directory.add_private({19u,20u,2u,0u,false,false})); // issued color with zero backing
+    CHECK(shadow.store(shadow.with_tag(end,4u),16u));         // raw color beyond the allocation
+    std::fill_n(memory.memory_begin+base-1u,length+2u,std::byte{0x5a});
+    auto& used{rt::details::entropy_buffer.position};
+    buffer_word(0xffffu);
+    address_type value{};
+    CHECK(!rt::try_short_adm16_private_allocation<op::claimz>(memory,metadata+65520u,length,window_end,value));
+    CHECK(!rt::try_short_adm16_private_allocation<op::claimz>(memory,pointer+1u,length,window_end,value));
+    CHECK(!rt::try_short_adm16_private_allocation<op::claimz>(memory,pointer,UINT64_MAX,window_end,value));
+    CHECK(!used && !directory.exact(base/16u,end/16u-1u) && memory.memory_begin[base]==std::byte{0x5a});
+    // The five-granule radius must be backed on both sides. A full
+    // diagnostic transition can handle clipped neighbors after a quick miss.
+    constexpr address_type radius{mt::allocation_details::reach*mt::granule_size};
+    constexpr address_type upper{65536u-radius-length};
+    for(address_type edge : {radius-mt::granule_size,upper+mt::granule_size})
+    {
+        CHECK(!rt::try_short_adm16_private_allocation<op::claim>(memory,metadata|edge,length,65536u,value));
+        CHECK(!used && !directory.exact(edge/16u,(edge+length)/16u-1u));
+    }
+    CHECK(directory.add_private({upper/16u-1u,upper/16u-1u,3u,0u,false,false}));
+    for(address_type edge : {radius,upper})
+    {
+        buffer_word(0xffffu);
+        CHECK(rt::try_short_adm16_private_allocation<op::claim>(memory,metadata|edge,length,65536u,value));
+        address_type raw{};
+        CHECK(rt::try_short_adm16_private_allocation<op::release>(memory,value,length,65536u,raw));
+        CHECK(raw==(metadata|edge) && used==2u);
+    }
+    buffer_word(0xffffu);
+    CHECK(rt::try_short_adm16_private_allocation<op::claimz>(memory,pointer,length,window_end-1u,value));
+    auto const tag{shadow.pointer_tag(value)};
+    CHECK(tag && tag!=2u && tag!=4u && shadow.clear_tag(value)==pointer && used==2u);
+    CHECK(std::all_of(memory.memory_begin+base,memory.memory_begin+end,[](std::byte byte){ return byte==std::byte{}; }));
+    CHECK(memory.memory_begin[base-1u]==std::byte{0x5a} && memory.memory_begin[end]==std::byte{0x5a});
+    for(address_type offset{};offset<length;offset+=16u) { CHECK(shadow.load(base+offset).allocation_tag==tag); }
+    address_type result{};
+    CHECK(!rt::try_short_adm16_private_allocation<op::release>(memory,pointer,length,end,result));
+    CHECK(shadow.store(base+32u,16u));
+    CHECK(!rt::try_short_adm16_private_allocation<op::release>(memory,value,length,end,result));
+    CHECK(directory.exact(base/16u,end/16u-1u)->active && shadow.load(base).allocation_tag==tag);
+    CHECK(shadow.store(value+32u,16u));
+    CHECK(rt::try_short_adm16_private_allocation<op::release>(memory,value,length,end-1u,result));
+    CHECK(result==pointer && !directory.exact(base/16u,end/16u-1u) && shadow.load(end).allocation_tag==4u);
+    CHECK(rt::try_short_adm16_private_allocation<op::reserve>(memory,pointer,length,window_end,value));
+    CHECK(!directory.exact(base/16u,end/16u-1u)->active && shadow.load(base).allocation_tag==0u);
+    CHECK(rt::try_short_adm16_private_allocation<op::activate>(memory,value,length,end,result) && result==value);
+    CHECK(rt::try_short_adm16_private_allocation<op::release>(memory,value,length,end,result) && result==pointer);
+
+    // Use a different directory index slot so this case takes the short path.
+    constexpr address_type grown{65536u+1024u+base}, grown_pointer{metadata|grown};
+    CHECK(!rt::try_short_adm16_private_allocation<op::claim>(memory,grown_pointer,length,65536u,value));
+    CHECK(memory.grow_strictly(1));
+    CHECK(directory.add_private({grown/16u-3u,grown/16u-3u,3u,0u,false,false}));
+    CHECK(rt::try_short_adm16_private_allocation<op::claim>(memory,grown_pointer,length,65536u,value));
+    CHECK(shadow.clear_tag(value)==grown_pointer && shadow.pointer_tag(value)!=3u);
+    CHECK(rt::try_short_adm16_private_allocation<op::release>(memory,value,length,65536u,result) && result==grown_pointer);
+}
+
+static void indexed_collisions()
+{
+    mt::managed_allocations directory;
+    constexpr std::uint64_t first{24u}, stride{64u*32u};
+    for(unsigned i{}; i < 5u; ++i)
+    {
+        auto const start{first+i*stride};
+        CHECK(directory.add_private({start,start,6u,0u,true,false}));
+        CHECK(static_cast<bool>(directory.locate_indexed(start,start).get()) == (i < 4u));
+        CHECK(directory.exact(start,start));
+    }
+    auto const removed{first+stride};
+    directory.remove(directory.locate(removed,removed));
+    auto const replacement{first+5u*stride};
+    CHECK(directory.add_private({replacement,replacement,7u,0u,true,false}));
+    CHECK(directory.locate_indexed(replacement,replacement).get());
+    unsigned count{};
+    constexpr unsigned expected[]{0u,2u,3u,4u,5u};
+    directory.visit(first,replacement,[&](mt::allocation_extent const& value) noexcept
+    {
+        CHECK(count < 5u && value.first == first+expected[count++]*stride);
+    });
+    CHECK(count==5u);
+
+    // Neither a distant permanent allocation nor the fallback extent at the
+    // far end of the tree intersects the indexed allocation's neighborhood.
+    CHECK(directory.add_permanent(2u,3u,4u));
+    CHECK(directory.add_private({first-3u,first-1u,5u,0u,false,false}));
+    unsigned covered{};
+    CHECK(directory.visit_indexed_window<5u>(first+4u,first+4u,[&](mt::allocation_extent const& value) noexcept
+    {
+        CHECK(value.first == (covered++ == 0u ? first-3u : first));
+    }));
+    CHECK(covered==2u);
+    auto const check_colors=[&](std::uint8_t first_color) noexcept
+    {
+        CHECK(directory.visit_indexed_colors<5u>(first+4u,first+4u,[&](auto left,auto right) noexcept
+        {
+            CHECK(left[0]==first_color && left[1]==6u && left[2]==0u && left[3]==0u && left[4]==0u);
+            CHECK(std::all_of(right.begin(),right.end(),[](auto color) noexcept { return color==0u; }));
+        }));
+    };
+    check_colors(5u);
+    directory.remove(directory.locate(first-3u,first-1u));
+    CHECK(directory.add_private({first-3u,first-3u,5u,0u,false,false}));
+    check_colors(0u);
+    unsigned neighbors{};
+    CHECK(directory.visit_indexed_window<5u>(first+4u,first+4u,[&](mt::allocation_extent const& value) noexcept
+    {
+        CHECK(value.first == first);
+        ++neighbors;
+    }));
+    CHECK(neighbors==1u);
+
+    mt::managed_allocations restored;
+    restored.take(directory);
+    auto ignore=[](mt::allocation_extent const&) noexcept {};
+    CHECK(restored.visit_indexed_window<5u>(first+4u,first+4u,ignore));
+    CHECK(restored.add_permanent(first+8u,first+8u,5u));
+    CHECK(!restored.visit_indexed_window<5u>(first+4u,first+4u,ignore));
+    CHECK(restored.remove_permanent(first+8u,first+8u,5u));
+    CHECK(restored.visit_indexed_window<5u>(first+4u,first+4u,ignore));
+}
+
 #endif
 
 int main()
 {
 #if defined(__linux__)
+    indexed_collisions();
+    adm16_committed_prefix();
+    spare_with_tree_neighbors<std::uint32_t>();
+    spare_with_tree_neighbors<std::uint64_t>();
     cases<std::uint32_t>();
     cases<std::uint64_t>();
     reservations<std::uint32_t>();

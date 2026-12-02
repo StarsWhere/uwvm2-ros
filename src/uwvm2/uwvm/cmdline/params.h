@@ -186,6 +186,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
             ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_group_add_module),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_single),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_memory_backend),
+            ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_memory),
 
             ::std::addressof(::uwvm2::uwvm::cmdline::params::secure),
 #if defined(UWVM_SUPPORT_PRELOAD_DL)

@@ -49,7 +49,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
             {
                 // A cancelled bulk instruction may have an already-written
                 // prefix/suffix. The whole Group stops and requires reset.
-                if((i&1023uz)==0u && lease.cancellation().stop_requested()) { cancelled=true;return; }
+                if((i&1023uz)==0u && lease.stop_requested()) { cancelled=true;return; }
                 auto const at{backwards?n-1uz-i:i};
                 byte_type value{};
                 if(sub==8u) { value=static_cast<byte_type>(payload[at]); }
@@ -69,7 +69,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
         }
         else if(!memory_span(dst_memory,dst,0u,n,[&](::std::span<::std::byte> destination_bytes) noexcept
             { copy(destination_bytes,{}); })) { return false; }
-        return (!cancelled && !lease.cancellation().stop_requested()) || fail(status::cancelled);
+        return (!cancelled && !lease.stop_requested()) || fail(status::cancelled);
     }
 
     template<typename Memory>
@@ -98,14 +98,14 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
                     case phase::success:return last_grow_.old_pages;
                     case phase::limit:case phase::commit_failed:return UINT64_MAX;
                     case phase::cancelled:
-                        failed=true;(void)(lease.cancellation().stop_requested()?fail(status::cancelled):record_failure(phase::invalid,false));break;
+                        failed=true;(void)(lease.stop_requested()?fail(status::cancelled):record_failure(phase::invalid,false));break;
                     case phase::rollback_failed:failed=true;(void)record_failure(phase::rollback_failed,true);break;
                     case phase::invalid:failed=true;(void)record_failure(phase::invalid,last_grow_.tainted);break;
                 }
                 return UINT64_MAX;
             });
             if(failed)return false;
-            if(lease.cancellation().stop_requested())return fail(status::cancelled);
+            if(lease.stop_requested())return fail(status::cancelled);
             return push(memory_address(memory,value));
         }
         return record_failure(phase::invalid,false);

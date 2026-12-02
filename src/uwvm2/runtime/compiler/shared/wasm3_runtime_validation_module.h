@@ -579,5 +579,6 @@
         datacountsec.present = curr_module.data_count_section_present;
         datacountsec.count = curr_module.data_count_section_count;
 
+        ::uwvm2::parser::wasm::standard::wasm1p1::features::collect_function_reference_declarations(validation_module);
         return validation_module;
     }

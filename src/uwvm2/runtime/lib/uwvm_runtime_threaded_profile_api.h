@@ -189,7 +189,8 @@ namespace uwvm2::runtime::lib
     extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_with_llvm_module_limits_host_api(
         ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&,
         ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits) noexcept;
-    // Explicit per-object relocation grant, published with the byte and IR limits.
+    // Omitting relocations selects the default object ceiling. Explicit counts
+    // above maximum_unreserved_relocations must fit the per-child code grant.
     extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_cli_with_llvm_limits_host_api(
         ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&,
         ::uwvm2::runtime::wasm_threads::threaded_llvm_limits const&) noexcept;

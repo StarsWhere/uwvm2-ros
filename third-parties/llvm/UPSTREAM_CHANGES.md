@@ -11,8 +11,12 @@ differ from the official release:
 
 | File | Reason |
 | --- | --- |
-| `llvm/lib/Target/ARM/ARMISelLowering.cpp` | Revision 14 aligns guaranteed-tail callee-pop counts to the actual target stack alignment, matching incoming/outgoing ARMv7 EABI argument areas. |
-| `llvm/lib/Target/ARM/ARMFrameLowering.cpp` | Revision 14 prevents shrink wrapping from skipping incoming callee-popped argument restoration on an early return. |
+| `llvm/lib/Target/ARM/ARMISelLowering.cpp` | Revision 14 aligns guaranteed-tail callee-pop counts to the actual target stack alignment, matching incoming/outgoing ARMv7 EABI argument areas. Unreleased ARM TailCC unwind repair also marks functions making non-tail guaranteed-TCO stack calls so they use FP-backed dynamic call frames. |
+| `llvm/lib/Target/ARM/ARMFrameLowering.cpp` | Revision 14 prevents shrink wrapping from skipping incoming callee-popped argument restoration on an early return; unreleased ARM repairs also restore reserved caller SP before spill reloads and use FP-backed dynamic call frames (with shrink wrapping disabled and epilogue SP-from-FP restoration) for normal guaranteed-TCO stack calls. |
+| `llvm/lib/Target/ARM/ARMMachineFunctionInfo.h` | Unreleased ARM TailCC unwind repair tracks whether a function makes non-tail guaranteed-TCO calls with callee-popped stack arguments. |
+| `llvm/lib/Target/ARM/ARMBaseRegisterInfo.cpp` | Unreleased ARM TailCC unwind repair prevents frame elimination in functions making non-tail guaranteed-TCO stack calls. |
+| `llvm/lib/Target/ARM/ARMAsmPrinter.h` | Unreleased ARM TailCC unwind repair overrides `emitFunctionBodyStart()` to account for callee-popped incoming stack arguments in EHABI unwinding. |
+| `llvm/lib/Target/ARM/ARMAsmPrinter.cpp` | Unreleased ARM TailCC unwind repair emits the outermost EHABI `.pad` for `ArgumentStackToRestore` so unwinding across shrinking or growing cross-arity TailCC tail calls restores the caller's steady-state SP. |
 | `llvm/lib/Target/AArch64/AArch64FrameLowering.cpp` | Revision 15 restores a reserved caller SP immediately after a callee-pop call, before register-allocator spill reloads. Ordinary calls retain their existing frame accounting. |
 | `llvm/lib/Target/ARM/ARMFastISel.cpp` | TailCC normal calls and returns decline FastISel before ABI assignment or instruction emission, so the existing SelectionDAG TailCC implementation handles O0 typed Wasm calls. Other calling conventions retain upstream behavior; this does not change the C host entry ABI or enable ARM EHABI unwind. Real MCJIT tests cover non-tail integer and void TailCC calls and returns at O0 and optimized code generation. |
 | `llvm/lib/Target/Mips/MipsBranchExpansion.cpp` | Only the actual `uwvm.native.debug.pcrel` N64 pre-R6 function attribute converts intra-function J edges to PC-relative B before the unchanged long-branch range pass. This avoids RuntimeDyld section-tail trampolines without expanding native-debug ownership, changing the static C host-call ABI, or altering unmarked/MIPS16/microMIPS/R6 functions. Actual MCJIT regression checks both marked containment and the unchanged unmarked trampoline path. Revision 13 also keeps marked long B edges inside the function with full-width relocated targets and explicit delay slots. |
@@ -550,3 +554,31 @@ is changed. The focused storage regression is
 Native object comparisons cover checked memory/root reloads, atomic/vector
 operations, branching and loop PHIs. Native x86_64 measurements do not qualify
 other architectures.
+
+## Unreleased ARM TailCC EHABI unwind and dynamic caller-frame repair
+
+Cross-arity `tailcc` `musttail` transfers on ARM/Thumb2 adjust `SP` by the
+difference between incoming and outgoing aligned stack-argument areas before
+branching to the tail callee. If the callee (or a deeper frame) then throws
+an exception, ARM EHABI previously unwound only the callee's own prologue
+without releasing its callee-popped incoming stack arguments (`ArgumentStackToRestore`),
+and a non-tail caller using a reserved call frame without a frame pointer
+unwound relative to the shifted `vsp`, reading the wrong return address slot
+or entering a landing pad with a displaced stack pointer.
+
+The ARM backend now applies both halves of the caller/callee unwind contract:
+- `ARMAsmPrinter::emitFunctionBodyStart()` emits an outermost EHABI `.pad` for
+  `ArgumentStackToRestore` on unwindable functions, so unwinding any guaranteed-tail
+  callee restores `vsp` to the caller's steady-state frame SP across shrinking,
+  equal, or growing tail-call chains.
+- `ARMISelLowering::LowerCall` marks functions making non-tail guaranteed-TCO
+  stack calls (`hasTailCCStackCall()`), and `ARMFrameLowering` /
+  `ARMBaseRegisterInfo` give those callers an FP-backed dynamic call frame
+  (`hasFP`, `!hasReservedCallFrame`, `cannotEliminateFrame`, epilogue
+  SP-from-FP restoration, and shrink-wrapping disabled).
+
+`LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED` identifies this backend capability alongside
+the updated source manifest, `pinned_version.h` guard, and ARM object/checkpoint
+cache admission key. A portable patch and core Wasm cross-arity unwind regression
+fixture are retained in `documents/toolchain/patches/llvm-arm-tailcc-unwind.patch`
+and `test/0013.uwvm_int/wasm3/fixtures/exception_control_joins/tailcc_cross_arity_unwind.wat`.

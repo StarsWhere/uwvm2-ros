@@ -237,7 +237,8 @@ template <typename LoadLength>
     ::llvm::IRBuilder<>& b, ::llvm::Value* base, ::llvm::Value* address,
     ::std::uint64_t static_offset, ::std::size_t access_size,
     llvm_jit_memory_protection protection, ::std::uint64_t partial_limit, LoadLength&& load_length,
-    ::std::size_t memory_index = 0uz, ::std::uint64_t declared_minimum = 0u) noexcept
+    ::std::size_t memory_index = 0uz, ::std::uint64_t declared_minimum = 0u,
+    ::std::uint64_t committed_base_limit = 0u) noexcept
 {
     if(base == nullptr || address == nullptr || !address->getType()->isIntegerTy() || access_size == 0uz) { return nullptr; }
     auto address_bits{address->getType()->getIntegerBitWidth()};
@@ -259,14 +260,17 @@ template <typename LoadLength>
        (protection == llvm_jit_memory_protection::full_wasm32_guard && (address_bits != 32u || pointer_bits != 64u)))
     { protection = llvm_jit_memory_protection::software; }
 
-    ::llvm::Value* overflow{};
-    if(protection == llvm_jit_memory_protection::software || protection == llvm_jit_memory_protection::partial_guard)
-    {
-        // Memory64 requires the 65th address bit even on ISA32: carry must trap
-        // before any conversion to the native pointer width.
-        overflow = address_bits == 32u ? b.CreateICmpUGT(offset, b.getInt64(0xffffffffull))
-                                     : b.CreateICmpULT(offset, dynamic, "memory.carry");
-    }
+    // The reservation already includes room for the widest supported access
+    // after its last eligible start. For memory64, base + imm < limit in
+    // mathematical integers iff imm < limit and base < limit - imm.
+    // A carry can never satisfy this unsigned base comparison.
+    auto const guard_base_limit{protection == llvm_jit_memory_protection::guarded_base ? partial_limit :
+        (static_offset < partial_limit ? partial_limit - static_offset : 0u)};
+    if(protection == llvm_jit_memory_protection::partial_guard && address_bits == 64u && guard_base_limit == 0u)
+    { protection = llvm_jit_memory_protection::software; }
+    bool const proved_guard{address_bits == 64u &&
+        (protection == llvm_jit_memory_protection::guarded_base || protection == llvm_jit_memory_protection::partial_guard) &&
+        llvm_jit_address_span_within_minimum(address, 0u, 1u, guard_base_limit, module.getDataLayout())};
 
     auto const check{[&]() noexcept -> bool
     {
@@ -277,6 +281,14 @@ template <typename LoadLength>
         if((pointer_bits == 64u || declared_minimum <= 0xffff'ffffull) &&
            llvm_jit_address_span_within_minimum(address, static_offset, access_size,
                declared_minimum, module.getDataLayout())) { return true; }
+        // The owner committed its declared minimum before execution. An
+        // access wholly in that prefix needs no publication from a grow.
+        // Emit both the live length and its owner binding in the grown-suffix
+        // block. Some targets materialize the binding with a volatile load.
+        auto* const start=b.GetInsertBlock();
+        auto* const live=committed_base_limit ?
+            ::llvm::BasicBlock::Create(b.getContext(),"memory.grown.length",start->getParent()) : nullptr;
+        if(live) { b.SetInsertPoint(live); }
         auto length{load_length()};
         if(length == nullptr) { return false; }
         // The native memory extent is size_t. Reject an inconsistent bridge ABI
@@ -284,30 +296,56 @@ template <typename LoadLength>
         if(!length->getType()->isIntegerTy(pointer_bits)) { return false; }
         auto length64{b.CreateZExtOrTrunc(length, b.getInt64Ty())};
         auto width{b.getInt64(access_size)};
+        ::llvm::Value* overflow{};
+        ::llvm::Value* outside{};
         if(protection == llvm_jit_memory_protection::masked_length)
         {
             // The complete mask + immediate + width fits u64. Compare the
             // exclusive end to the live byte count, including sub-OS-page tails.
             auto end{b.CreateAdd(offset, width, "memory.end")};
-            emit_llvm_conditional_memory_out_of_bounds_trap(module, b, b.CreateICmpUGT(end, length64),
-                memory_index, static_offset, offset, nullptr, length, access_size);
-            return true;
+            outside=b.CreateICmpUGT(end,length64);
         }
-        auto small{b.CreateICmpULT(length64, width)};
-        auto outside{b.CreateICmpUGT(offset, b.CreateSub(length64, width))};
-        emit_llvm_conditional_memory_out_of_bounds_trap(module, b,
-            b.CreateOr(overflow, b.CreateOr(small, outside)), memory_index, static_offset, offset, overflow, length, access_size);
+        else
+        {
+            overflow=address_bits == 32u ? b.CreateICmpUGT(offset, b.getInt64(0xffffffffull)) :
+                b.CreateICmpULT(offset, dynamic, "memory.carry");
+            if(live)
+            {
+                // The complete static span fits the committed minimum, so
+                // subtracting its tail from the live length cannot underflow.
+                auto const tail=static_offset+access_size-1u;
+                auto* const start_limit=tail ? b.CreateNUWSub(length64,b.getInt64(tail)) : length64;
+                outside=b.CreateICmpUGE(dynamic,start_limit);
+                if(address_bits==32u && static_offset)outside=b.CreateOr(overflow,outside);
+            }
+            else
+            {
+                auto small{b.CreateICmpULT(length64, width)};
+                outside=b.CreateOr(overflow,b.CreateOr(small,b.CreateICmpUGT(offset,b.CreateSub(length64,width))));
+            }
+        }
+        emit_llvm_conditional_memory_out_of_bounds_trap(module,b,outside,memory_index,static_offset,offset,overflow,length,access_size);
+        if(live)
+        {
+            auto* const ready=b.GetInsertBlock();
+            if(protection==llvm_jit_memory_protection::software)
+                live->getTerminator()->setMetadata("uwvm.threaded.scalar.bounds",::llvm::MDNode::get(b.getContext(),{}));
+            b.SetInsertPoint(start);
+            b.CreateCondBr(b.CreateICmpULT(dynamic,b.getInt64(committed_base_limit)),ready,live,
+                ::llvm::MDBuilder{b.getContext()}.createBranchWeights(8u,1u));
+            b.SetInsertPoint(ready);
+        }
         return true;
     }};
     if(protection == llvm_jit_memory_protection::software || protection == llvm_jit_memory_protection::masked_length)
     {
         if(!check()) { return nullptr; }
     }
-    else if(protection == llvm_jit_memory_protection::guarded_base)
+    else if(protection == llvm_jit_memory_protection::guarded_base && !proved_guard)
     {
-        // The caller proved that every base below the immutable data capacity
+        // The caller proved that every base below this exclusive threshold
         // leaves the entire memarg inside this mmap. The guard handles current
-        // length changes. A base at or above capacity can only trap, even if
+        // length changes. A base at or above the threshold can only trap, even if
         // the 65-bit effective address would wrap back into the reservation.
         auto function{b.GetInsertBlock()->getParent()};
         auto trap{::llvm::BasicBlock::Create(b.getContext(), "memory.oob.trap", function)};
@@ -321,13 +359,14 @@ template <typename LoadLength>
         b.CreateUnreachable();
         b.SetInsertPoint(cont);
     }
-    else if(protection == llvm_jit_memory_protection::partial_guard)
+    else if(protection == llvm_jit_memory_protection::partial_guard && !proved_guard)
     {
         auto function{b.GetInsertBlock()->getParent()};
         auto slow{::llvm::BasicBlock::Create(b.getContext(), "memory.partial.check", function)};
         auto cont{::llvm::BasicBlock::Create(b.getContext(), "memory.partial.cont", function)};
-        // A carry must enter the slow path even when the wrapped offset appears to lie in the protected prefix.
-        b.CreateCondBr(b.CreateOr(overflow, b.CreateICmpUGE(offset, b.getInt64(partial_limit))), slow, cont);
+        auto outside{address_bits == 64u ? b.CreateICmpUGE(dynamic, b.getInt64(guard_base_limit)) :
+            b.CreateICmpUGE(offset, b.getInt64((::std::min)(partial_limit, UINT64_C(1) << 32u)))};
+        b.CreateCondBr(outside, slow, cont);
         b.SetInsertPoint(slow);
         if(!check()) { return nullptr; }
         b.CreateBr(cont);
@@ -393,7 +432,8 @@ template <typename LoadLength>
     auto tag_name{::uwvm2::utils::container::u8concat_uwvm(get_llvm_runtime_module_symbol_prefix(module),
         u8"_memory",state.current_memory_index,u8"_memtag")};
     return get_llvm_external_host_byte_span_pointer(b,reinterpret_cast<::std::uintptr_t>(shadow.tag_data()),
-        static_cast<::std::size_t>(extent),::uwvm2::utils::container::u8string_view{tag_name.data(),tag_name.size()});
+        static_cast<::std::size_t>(extent)+static_cast<::std::size_t>(shadow.has_private_tag_lookahead()),
+        ::uwvm2::utils::container::u8string_view{tag_name.data(),tag_name.size()});
 }
 
 // memtag.load reads the allocation tag even when the input pointer's tag
@@ -433,8 +473,53 @@ template <typename LoadLength>
     return b.CreateOr(clear,b.CreateShl(b.CreateZExt(stored,input->getType()),geometry.start_bit),"memtag.load.pointer");
 }
 
+// Every raw base below limit has zero ADM bits and its complete memarg
+// fits either a qualified guard or the committed minimum. Preserve the
+// normal masked address and its exact bounds/diagnostics on the other edge.
+template<typename MaskedAddress>
+[[nodiscard]] inline ::llvm::Value* emit_llvm_jit_adm_raw_prefix(::llvm::IRBuilder<>& b,
+    ::llvm::Value* base, ::llvm::Value* raw, ::std::uint64_t static_offset,
+    ::std::uint64_t limit, MaskedAddress&& masked_address) noexcept
+{
+    if(limit == 0u) { return masked_address(); }
+    if(base == nullptr || raw == nullptr || !raw->getType()->isIntegerTy(64u)) { return nullptr; }
+    auto const function{b.GetInsertBlock()->getParent()};
+    auto const fast{::llvm::BasicBlock::Create(b.getContext(), "memory.adm.raw", function)};
+    auto const slow{::llvm::BasicBlock::Create(b.getContext(), "memory.adm.masked", function)};
+    auto const ready{::llvm::BasicBlock::Create(b.getContext(), "memory.adm.ready", function)};
+    b.CreateCondBr(b.CreateICmpULT(raw, b.getInt64(limit)), fast, slow,
+        ::llvm::MDBuilder{b.getContext()}.createBranchWeights(8u, 1u));
+    b.SetInsertPoint(fast);
+    auto const offset{b.CreateAdd(raw, b.getInt64(static_offset))};
+    auto const bits{function->getParent()->getDataLayout().getPointerSizeInBits()};
+    auto const direct{b.CreateGEP(b.getInt8Ty(), base, b.CreateZExtOrTrunc(offset, b.getIntNTy(bits)))};
+    b.CreateBr(ready);
+    b.SetInsertPoint(slow);
+    auto const masked{masked_address()};
+    if(masked == nullptr) { return nullptr; }
+    auto const bounded{b.GetInsertBlock()};
+    b.CreateBr(ready);
+    b.SetInsertPoint(ready);
+    auto const result{b.CreatePHI(direct->getType(), 2u, "memory.adm.addr")};
+    result->addIncoming(direct, fast);
+    result->addIncoming(masked, bounded);
+    return result;
+}
+
+[[nodiscard]] inline bool use_out_of_line_memtag_access(runtime_local_func_llvm_jit_emit_state_t const& state) noexcept
+{
+    auto const* local{state.local_func_storage_ptr};
+    // A single shared access can expand into several LLVM blocks. Reuse the
+    // checked bridges throughout a large body to bound that expansion and
+    // avoid retaining a reader across a mixture of inline and outlined paths.
+    constexpr ::std::size_t inline_body_limit{8uz << 10u};
+    return !state.emit_debug_safe_points && state.checkpoint_plan == nullptr && local != nullptr &&
+           local->code_begin != nullptr && local->code_end != nullptr &&
+           static_cast<::std::size_t>(local->code_end - local->code_begin) > inline_body_limit;
+}
+
 [[nodiscard]] inline ::llvm::Value* emit_llvm_jit_direct_memory_pointer(runtime_local_func_llvm_jit_emit_state_t& state,
-    ::std::uint64_t static_offset, ::std::size_t access_size, ::llvm::Value* address, bool is_store = false) noexcept
+    ::std::uint64_t static_offset, ::std::size_t access_size, ::llvm::Value* address, bool is_store = false, bool scalar = false) noexcept
 {
     if(state.ir_builder == nullptr || state.local_func_storage_ptr == nullptr) { return nullptr; }
     auto module{state.local_func_storage_ptr->runtime_module_ptr};
@@ -446,18 +531,31 @@ template <typename LoadLength>
     }
     auto const& info{state.selected_memory_access_info};
     if(info.memory_p == nullptr) { return nullptr; } // Provider-owned accesses must keep their callback/lock lifetime.
-    // A stable base is not a tag-lifetime lease. Decide BEFORE registering a
-    // host data/shadow span or emitting any GEP/check/load: the complete shared
-    // tagged scalar/atomic operation must execute in its authenticated helper.
-    if(info.memory_p->memtag_shadow.enabled() && info.memory_p->memtag_shadow.shared())
-    { return nullptr; }
+    auto const& shadow{info.memory_p->memtag_shadow};
+    bool const checked{shadow.enabled() && state.execute_memtag};
+    if(scalar && checked && !shadow.hardware_selected() && use_out_of_line_memtag_access(state)) { return nullptr; }
     auto& b{*state.ir_builder};
     ::llvm::Value* base{};
+    if(info.memory_p->memtag_shadow.enabled() && info.memory_p->memtag_shadow.shared())
+    {
+        // Use the ordinary threaded ADM scalar lowering only for the private
+        // compiler's exact single-worker data span. This endpoint never admits
+        // a raw tag span, an atomic/SIMD opcode or a different memory owner.
+        if(!scalar || state.execute_memtag)return nullptr;
+        auto const serial=threaded_host_emission_scope::serial_scalar_base(b.GetInsertBlock()->getModule(),*module,
+            reinterpret_cast<::std::uintptr_t>(info.memory_p),reinterpret_cast<::std::uintptr_t>(info.stable_memory_begin),
+            info.stable_memory_reserved_span_bytes);
+        if(!serial)return nullptr;
+        base=get_llvm_host_pointer_value(b,serial,b.getPtrTy());
+    }
     auto protection{llvm_jit_memory_protection::software};
     bool allow_fault_guard{};
-    auto name{::uwvm2::utils::container::u8concat_uwvm(get_llvm_runtime_module_symbol_prefix(*module), u8"_memory", state.current_memory_index, u8"_begin")};
-    base = get_llvm_external_host_byte_span_pointer(b, reinterpret_cast<::std::uintptr_t>(info.stable_memory_begin),
-                                                   info.stable_memory_reserved_span_bytes, ::uwvm2::utils::container::u8string_view{name.data(), name.size()});
+    if(!base)
+    {
+        auto name{::uwvm2::utils::container::u8concat_uwvm(get_llvm_runtime_module_symbol_prefix(*module), u8"_memory", state.current_memory_index, u8"_begin")};
+        base = get_llvm_external_host_byte_span_pointer(b, reinterpret_cast<::std::uintptr_t>(info.stable_memory_begin),
+            info.stable_memory_reserved_span_bytes, ::uwvm2::utils::container::u8string_view{name.data(), name.size()});
+    }
     // Instrumented Wasm failures must reach the cold runtime observer,
     // outside an OS signal handler. Ordinary JIT keeps its guard strategy.
     if(
@@ -473,8 +571,6 @@ template <typename LoadLength>
         else if(info.mmap_partial_guard_limit != 0uz) { protection = llvm_jit_memory_protection::partial_guard; }
     }
     auto const raw_address{address};
-    auto const& shadow{info.memory_p->memtag_shadow};
-    bool const checked{shadow.enabled() && state.execute_memtag};
     if(shadow.ignored_bits())
     {
         // Owner policy is immutable during execution. This is a C++ translation
@@ -496,32 +592,114 @@ template <typename LoadLength>
         else { protection = llvm_jit_memory_protection::software; }
     }
     auto partial_limit{info.mmap_partial_guard_limit};
+    bool const fits_guard_tail{info.mmap_guard_covers_base_offset(static_offset)};
     // A Wasm64 base below capacity and this static offset cannot leave the
     // protected prefix. Field accesses at different offsets can therefore
-    // share one base comparison. Masked multibyte stores retain their single
+    // share one base comparison. For larger immediates use the exact last
+    // admissible start, so a load followed by an equal-width store can share
+    // the threshold as well. Small masked multibyte stores keep their
     // explicit end check instead of gaining a page-crossing preflight.
     if(allow_fault_guard && !checked && address != nullptr && address->getType()->isIntegerTy(64u) &&
        (protection == llvm_jit_memory_protection::partial_guard ||
-        (protection == llvm_jit_memory_protection::masked_length && (!is_store || access_size == 1uz))) &&
-       info.mmap_guard_covers_base_offset(static_offset))
+        (protection == llvm_jit_memory_protection::masked_length && (!fits_guard_tail || !is_store || access_size == 1uz))))
     {
-        protection = llvm_jit_memory_protection::guarded_base;
-        partial_limit = info.mmap_data_capacity;
+        auto const limit{fits_guard_tail ? info.mmap_data_capacity : info.mmap_exact_base_limit(static_offset, access_size)};
+        if(limit)
+        {
+            protection = llvm_jit_memory_protection::guarded_base;
+            partial_limit = limit;
+        }
     }
-    auto pointer{emit_llvm_jit_memory_address(b, base, address, static_offset, access_size, protection,
-                                        partial_limit, [&]() noexcept { return emit_llvm_jit_memory_length(state, true); }, state.current_memory_index, info.declared_minimum_byte_length)};
-    if(pointer != nullptr && checked)
+    ::std::uint64_t raw_prefix{};
+#if defined(UWVM_SUPPORT_MMAP)
+    if(allow_fault_guard && access_size != 0uz && access_size <= ::uwvm2::object::memory::linear::mmap_guard_max_access_size &&
+       shadow.ignored_bits() && !shadow.enabled() && !shadow.shared() &&
+       raw_address->getType()->isIntegerTy(64u) && !::llvm::isa<::llvm::ConstantInt>(raw_address))
+    {
+        auto const mask{shadow.address_mask()};
+        if(protection == llvm_jit_memory_protection::guarded_base && fits_guard_tail && partial_limit != 0u && partial_limit - 1u <= mask)
+        { raw_prefix = partial_limit; }
+        else if(is_store && protection == llvm_jit_memory_protection::masked_length)
+        {
+            auto const minimum{info.declared_minimum_byte_length};
+            if(static_offset <= minimum && access_size <= minimum - static_offset && minimum - 1u <= mask &&
+               !llvm_jit_memory_span_within_declared_minimum(info, address, static_offset, access_size))
+            {
+                // A common base predicate covers adjacent small fields. The
+                // tail of the minimum and grown pages still use live length.
+                constexpr ::std::uint64_t small_fields{64u};
+                auto const span{static_offset + access_size};
+                raw_prefix = minimum - (span <= small_fields && small_fields <= minimum ? small_fields : span) + 1u;
+            }
+        }
+    }
+#endif
+    ::std::uint64_t committed_base_limit{};
+    if(allow_fault_guard && shadow.enabled() && !shadow.shared() && shadow.stable_address() &&
+       protection == llvm_jit_memory_protection::masked_length && access_size <= 16u)
+    {
+        auto const minimum{info.declared_minimum_byte_length};
+        if(static_offset < minimum && access_size <= minimum - static_offset)
+        {
+            // Use the canonical ADM address. A common bound for small fields
+            // lets adjacent accesses share the prefix test. Tag checks still
+            // run for the complete byte span on both paths.
+            auto const end{static_offset + access_size};
+            constexpr ::std::uint64_t fields{64u};
+            committed_base_limit = minimum - (end <= fields && fields <= minimum ? fields : end) + 1u;
+        }
+    }
+    if(scalar && address && threaded_host_emission_scope::selected() && protection==llvm_jit_memory_protection::software &&
+       !shadow.enabled() && !shadow.ignored_bits() && info.effective_page_limits && info.stable_memory_length_p &&
+       ::uwvm2::runtime::wasm_threads::is_shared(*info.memory_p))
+    {
+        // The child's factory verified that even an imported Wasm alias ends
+        // at this world's native definition. Its minimum and page size belong
+        // to that definition. A provider or a rebinding cache has no witness.
+        auto const shift=info.custom_page_size_log2;
+        auto const pages=static_cast<::std::uint_least64_t>(info.effective_page_limits->min);
+        if(shift<::std::numeric_limits<::std::size_t>::digits && pages<=(info.stable_memory_reserved_span_bytes>>shift))
+        {
+            auto const minimum=static_cast<::std::size_t>(pages)<<shift;
+            bool fits_address_width{true};
+            if constexpr(::std::numeric_limits<::std::size_t>::digits>32)
+                fits_address_width=address->getType()->isIntegerTy(64u) || (pages<<shift)<=UINT64_C(0x100000000);
+            if(static_offset<minimum && access_size<=minimum-static_offset &&
+               fits_address_width &&
+               minimum<=info.stable_memory_length_p->load(::std::memory_order_acquire) &&
+               threaded_host_emission_scope::record_scalar_bounds(b.GetInsertBlock()->getModule(),*module))
+                committed_base_limit=minimum-static_offset-access_size+1u;
+        }
+    }
+    bool const claimed{shadow.enabled() && shadow.ignored_bits()==16u &&
+        within_adjacent_private_claim(b,raw_address,state.current_memory_index,static_offset,access_size)};
+    auto pointer{claimed ? b.CreateGEP(b.getInt8Ty(),base,
+        b.CreateZExtOrTrunc(b.CreateAdd(address,b.getInt64(static_offset)),b.getIntNTy(sizeof(::std::uintptr_t)*CHAR_BIT))) :
+        emit_llvm_jit_adm_raw_prefix(b, base, raw_address, static_offset, raw_prefix, [&] {
+        return emit_llvm_jit_memory_address(b, base, address, static_offset, access_size, protection, partial_limit,
+            [&]() noexcept { return emit_llvm_jit_memory_length(state, true); }, state.current_memory_index,
+            info.declared_minimum_byte_length, committed_base_limit);
+    })};
+    // A successful private claim issued this exact pointer and published its
+    // tag to every granule of the proven span. The straight-line witness
+    // excludes callbacks, tag writes, alias stores and control transfers.
+    // Preserve the ordinary observer path for asynchronous or logged access.
+    bool const fresh_private_tag{claimed && !::uwvm2::extension::memtag::asynchronous_requested() &&
+        !::uwvm2::extension::memtag::logging_requested()};
+    if(pointer != nullptr && checked && !fresh_private_tag)
     {
         auto const tag_extent{shadow.maximum_memory_bytes() / 16u + (shadow.maximum_memory_bytes() % 16u != 0u)};
         if(tag_extent > SIZE_MAX || !shadow.stable_address() || shadow.tag_data() == nullptr) { return nullptr; }
-        auto const tags{get_llvm_jit_memtag_shadow_pointer(state,*module,shadow,tag_extent)};
         auto const effective{b.CreateAdd(b.CreateZExtOrTrunc(address,b.getInt64Ty()),b.getInt64(static_offset))};
         bool const deferred_fault{::uwvm2::extension::memtag::asynchronous_requested() || ::uwvm2::extension::memtag::logging_requested()};
         ::std::uint8_t comparison_mask{0xffu};
 #if defined(__linux__) && defined(__aarch64__)
         if(shadow.hardware_selected()) { comparison_mask=0u; }
 #endif
-        if(comparison_mask && protection == llvm_jit_memory_protection::full_adm_guard &&
+        // Hardware compares the tag on the native access. Materializing the
+        // software shadow symbol would retain a volatile relocation load.
+        auto const tags{comparison_mask ? get_llvm_jit_memtag_shadow_pointer(state,*module,shadow,tag_extent) : nullptr};
+        if(!claimed && comparison_mask && protection == llvm_jit_memory_protection::full_adm_guard &&
            !llvm_jit_memory_span_within_declared_minimum(info,address,static_offset,access_size))
         {
             // A grow-only committed prefix contains the whole interval iff it
@@ -534,7 +712,7 @@ template <typename LoadLength>
             emit_llvm_jit_memory_clobber(b);
         }
         bool emitted{true};
-        if(!emit_memtag_scalar_check(b,tags,raw_address,effective,access_size,shadow.shared(),
+        if(comparison_mask && (!emit_memtag_scalar_check(b,tags,raw_address,effective,access_size,shadow.shared(),
             [&](::llvm::Value* raw, ::llvm::Value* granule, ::llvm::Value* pointer_tag, ::llvm::Value* stored_tag) noexcept
             {
                 auto const native{b.getIntNTy(sizeof(::std::uintptr_t)*CHAR_BIT)};
@@ -559,7 +737,8 @@ template <typename LoadLength>
                 emit_llvm_jit_memory_clobber(b);
                 if(!deferred_fault) { b.CreateUnreachable(); }
             }, base, !state.emit_debug_safe_points && !threaded_host_emission_scope::selected()
-                ? info.declared_minimum_byte_length : 0u,deferred_fault,comparison_mask,shadow.tag_start_bit()) || !emitted) { return nullptr; }
+                ? info.declared_minimum_byte_length : 0u,deferred_fault,comparison_mask,shadow.tag_start_bit(),
+                shadow.has_private_tag_lookahead()) || !emitted)) { return nullptr; }
         if(deferred_fault && state.memtag_direct_origin_offset==state.current_wasm_op_offset)
         {
             // This direct private access never acquires an owner lock or calls
@@ -579,12 +758,25 @@ template <typename LoadLength>
             bool const canonical{::uwvm2::extension::memtag::hardware_mte::canonical_native_span(
                 reinterpret_cast<::std::uintptr_t>(info.stable_memory_begin),
                 info.stable_memory_reserved_span_bytes)};
-            pointer=emit_memtag_hardware_pointer(b,base,raw_address,pointer,shadow.tag_start_bit(),canonical);
+            constexpr auto host_tag_start{::uwvm2::extension::memtag::arm_mte_layout.host_start};
+            constexpr auto native_address_mask{(UINT64_C(1) << host_tag_start) - 1u};
+            auto const guest_mask{shadow.address_mask()};
+            if(canonical && raw_address->getType()->isIntegerTy(64u) &&
+               shadow.tag_start_bit()==host_tag_start && guest_mask<=native_address_mask)
+            {
+                // The ordinary bounds path has already checked the address.
+                // The full native reservation fits below the hardware tag,
+                // so adding its base and the displacement cannot alter it.
+                // Preserve exactly four tag bits while clearing other ADM bits.
+                auto const tagged_offset{b.CreateAnd(raw_address,guest_mask | (UINT64_C(15) << host_tag_start))};
+                pointer=b.CreateGEP(b.getInt8Ty(),base,b.CreateAdd(tagged_offset,b.getInt64(static_offset)),"memory.hardware.tagged");
+            }
+            else { pointer=emit_memtag_hardware_pointer(b,base,raw_address,pointer,shadow.tag_start_bit(),canonical); }
             if(pointer==nullptr) { return nullptr; }
         }
 #endif
     }
-    if(pointer != nullptr && is_store && protection != llvm_jit_memory_protection::software &&
+    if(pointer != nullptr && is_store && !claimed && protection != llvm_jit_memory_protection::software &&
        protection != llvm_jit_memory_protection::masked_length &&
        !(protection == llvm_jit_memory_protection::full_adm_guard && checked && !shadow.hardware_selected()))
     {
@@ -595,4 +787,204 @@ template <typename LoadLength>
         { emit_llvm_jit_guarded_store_preflight(b, pointer, effective, access_size, info.custom_page_size_log2); }
     }
     return pointer;
+}
+
+enum class llvm_jit_shared_memtag_effect : unsigned char { data_access, load_tag };
+
+// Expand one scalar/SIMD effect or a tag read on a stable shared owner. The bridge
+// remains the authority for contention, faults, and unsupported mappings.
+// Success holds the owner's fair reader count across the complete effect.
+[[nodiscard]] UWVM_NOINLINE inline ::llvm::Value* emit_llvm_jit_shared_memtag_access(
+    runtime_local_func_llvm_jit_emit_state_t& state, ::llvm::CallInst* bridge,
+    ::llvm::Value* raw, ::std::uint64_t displacement, ::std::size_t bytes,
+    ::llvm::function_ref<::llvm::Value*(::llvm::Value*)> emit_effect,
+    llvm_jit_shared_memtag_effect effect_kind = llvm_jit_shared_memtag_effect::data_access) noexcept
+{
+#if defined(__linux__) && defined(__x86_64__) && !LLVM_THREAD_SANITIZER_BUILD
+    namespace locks = ::uwvm2::utils::mutex;
+    namespace mt = ::uwvm2::extension::memtag;
+    if(!bridge || !raw || !state.selected_memory_access_info_resolved ||
+       state.emit_debug_safe_points || threaded_host_emission_scope::selected() ||
+       mt::logging_requested() || mt::asynchronous_requested() || mt::hardware_checked_access_requested())
+    { return bridge; }
+    if(use_out_of_line_memtag_access(state)) { return bridge; }
+
+    auto const& info{state.selected_memory_access_info};
+    if(!info.memory_p || !info.stable_memory_begin || !info.stable_memory_length_p || !info.stable_memory_reserved_span_bytes)
+    { return bridge; }
+    auto const& shadow{info.memory_p->memtag_shadow};
+    bool const load_tag{effect_kind == llvm_jit_shared_memtag_effect::load_tag};
+    bool const compare_tags{state.execute_memtag && !load_tag};
+    auto const gate_word{shadow.shared_tag_lease_word()};
+    auto const mask{shadow.address_mask()};
+    if(!shadow.enabled() || !shadow.shared() || !shadow.stable_address() || !gate_word ||
+       !shadow.ignored_bits() || !bytes || bytes>16u || (!load_tag && !emit_effect) ||
+       !raw->getType()->isIntegerTy(static_cast<unsigned>(shadow.width())) ||
+       !::uwvm2::extension::adm::masked_access_fits(mask,displacement,bytes,UINT64_MAX))
+    { return bridge; }
+
+    auto& b{*state.ir_builder};
+    auto* const origin{bridge->getParent()};
+    if(b.GetInsertBlock()!=origin || bridge->getNextNode() || !bridge->use_empty() ||
+       origin->getModule()->getDataLayout().getPointerSizeInBits()!=64u)
+    { return bridge; }
+
+    auto const& module{*state.local_func_storage_ptr->runtime_module_ptr};
+    auto const prefix{::uwvm2::utils::container::u8concat_uwvm(get_llvm_runtime_module_symbol_prefix(module),
+        u8"_memory",state.current_memory_index)};
+    auto symbol = [&](::std::uintptr_t address, ::std::size_t extent, auto const& suffix) noexcept
+    {
+        auto const name{::uwvm2::utils::container::u8concat_uwvm(prefix,suffix)};
+        return get_llvm_external_host_byte_span_pointer(b,address,extent,
+            ::uwvm2::utils::container::u8string_view{name.data(),name.size()});
+    };
+    b.SetInsertPoint(bridge);
+    auto* const gate{symbol(reinterpret_cast<::std::uintptr_t>(gate_word),sizeof(*gate_word),u8"_memtag_gate")};
+    auto* const base{load_tag ? nullptr : symbol(reinterpret_cast<::std::uintptr_t>(info.stable_memory_begin),
+        info.stable_memory_reserved_span_bytes,u8"_begin")};
+    auto* const length{emit_llvm_jit_memory_length(state,true)};
+    auto const tag_extent{shadow.maximum_memory_bytes()/16u + (shadow.maximum_memory_bytes()%16u != 0u)};
+    auto* const tags{load_tag || compare_tags ? get_llvm_jit_memtag_shadow_pointer(state,module,shadow,tag_extent) : nullptr};
+    b.SetInsertPoint(origin);
+    if(!gate || !length || (!load_tag && !base) || ((load_tag || compare_tags) && !tags)) { return bridge; }
+
+    // A retained lease has a single stable owner. A multi-memory function
+    // takes a bounded one-operation lease, avoiding nested owner acquisition.
+    ::llvm::AllocaInst* reader{};
+    if(module.imported_memory_vec_storage.size() + module.local_defined_memory_vec_storage.size() == 1u &&
+       state.checkpoint_plan == nullptr && state.pending_numeric_plan == nullptr && state.debug_native_provenance == nullptr)
+    {
+        if(state.shared_memtag_reader_length == nullptr)
+        {
+            auto& entry{origin->getParent()->getEntryBlock()};
+            ::llvm::IRBuilder<> prologue{&entry,entry.getFirstInsertionPt()};
+            state.shared_memtag_reader_length = prologue.CreateAlloca(length->getType(),nullptr,"memtag.reader.length");
+            prologue.CreateStore(::llvm::Constant::getNullValue(length->getType()),state.shared_memtag_reader_length);
+            state.shared_memtag_gate = gate;
+        }
+        if(state.shared_memtag_gate == gate) { reader = state.shared_memtag_reader_length; }
+    }
+
+    auto block = [&](char const* name) noexcept
+    { return ::llvm::BasicBlock::Create(b.getContext(),name,origin->getParent()); };
+    auto* const admission{block("memtag.shared.admit")};
+    auto* const claim{block("memtag.shared.claim")};
+    auto* const effect{block("memtag.shared.effect")};
+    auto* const slow{block("memtag.shared.bridge")};
+    auto* const done{block("memtag.shared.done")};
+    auto* const acquired{compare_tags ? block("memtag.shared.check") : effect};
+    auto* const acquire_now{reader ? block("memtag.shared.acquired") : acquired};
+    auto* const miss{compare_tags && !reader ? block("memtag.shared.release") : slow};
+    auto* const likely{::llvm::MDBuilder{b.getContext()}.createBranchWeights(2000u,1u)};
+    auto* const proof{reader ? ::llvm::MDNode::get(b.getContext(),{}) : nullptr};
+    auto const gate_alignment{::llvm::Align{alignof(::std::atomic_uint)}};
+    auto const reader_increment{locks::rwlock_reader_mask()};
+    auto* const readers{b.getInt32(reader_increment)};
+    auto release = [&]() noexcept
+    { b.CreateAtomicRMW(::llvm::AtomicRMWInst::Sub,gate,readers,gate_alignment,::llvm::AtomicOrdering::Release); };
+    auto mark = [&](::llvm::Instruction* instruction) noexcept
+    { if(proof) { instruction->setMetadata(shared_memtag_access_metadata,proof); } };
+
+    bridge->removeFromParent();
+    b.SetInsertPoint(slow);
+    b.Insert(bridge);
+    b.CreateBr(done);
+
+    b.SetInsertPoint(origin);
+    auto* const offset{b.CreateAdd(b.CreateAnd(b.CreateZExtOrTrunc(raw,b.getInt64Ty()),b.getInt64(mask)),b.getInt64(displacement))};
+    auto* const end{b.CreateAdd(offset,b.getInt64(bytes))};
+    if(reader)
+    {
+        auto* const outside{block("memtag.shared.outside_prefix")};
+        // A successful lease covers a nonempty span, so its acquired
+        // length is nonzero. One comparison proves both the existing lease
+        // and coverage. A held reader outside this prefix releases before
+        // the bridge checks the live length and sees any newly grown pages.
+        auto* const committed{b.CreateLoad(length->getType(),reader)};
+        b.CreateCondBr(b.CreateICmpULE(end,committed),acquired,outside,likely);
+        b.SetInsertPoint(outside);
+        b.CreateCondBr(b.CreateIsNull(committed),admission,slow);
+        ::llvm::cast<::llvm::Instruction>(length)->moveBefore(*admission,admission->end());
+    }
+    else { b.CreateBr(admission); }
+
+    b.SetInsertPoint(admission);
+    auto* const fits{b.CreateICmpULE(end,length)};
+    auto* const old{load_llvm_jit_shared_memtag_gate(b,gate)};
+    auto const writer_mask{locks::rwlock_writer_mask()|locks::rwlock_pending_mask()};
+    auto* const available{b.CreateIsNull(b.CreateAnd(old,writer_mask))};
+    auto* const room{b.CreateICmpULE(old,b.getInt32(UINT_MAX-reader_increment))};
+    mark(b.CreateCondBr(b.CreateAnd(fits,b.CreateAnd(available,room)),claim,slow,likely));
+
+    b.SetInsertPoint(claim);
+    auto* const exchanged{b.CreateAtomicCmpXchg(gate,old,b.CreateAdd(old,readers),gate_alignment,
+        ::llvm::AtomicOrdering::Acquire,::llvm::AtomicOrdering::Monotonic)};
+    mark(b.CreateCondBr(b.CreateExtractValue(exchanged,1u),acquire_now,slow,likely));
+    if(reader)
+    {
+        b.SetInsertPoint(acquire_now);
+        b.CreateStore(length,reader);
+        mark(b.CreateBr(acquired));
+    }
+
+    auto stored_tag = [&](::llvm::Value* at) noexcept
+    {
+        static_assert(sizeof(::std::atomic<::std::uint8_t>)==1u);
+        auto* const cell{b.CreateGEP(b.getInt8Ty(),tags,b.CreateLShr(at,4u))};
+        auto* const tag{b.CreateAlignedLoad(b.getInt8Ty(),cell,::llvm::Align{1u})};
+        tag->setAtomic(::llvm::AtomicOrdering::Monotonic);
+        return tag;
+    };
+    b.SetInsertPoint(acquired);
+    if(compare_tags)
+    {
+        auto* const expected{b.CreateAnd(b.CreateTrunc(b.CreateLShr(raw,shadow.tag_start_bit()),b.getInt8Ty()),b.getInt8(15u))};
+        auto matches = [&](::llvm::Value* at) noexcept
+        { return b.CreateICmpEQ(stored_tag(at),expected); };
+        auto* matched{matches(offset)};
+        constexpr auto granule{::uwvm2::extension::memtag::granule_size};
+        auto* const fixed_offset{::llvm::dyn_cast<::llvm::ConstantInt>(offset)};
+        // Loop PHIs are still incomplete at this point in emission.
+        if(bytes>1u && (!fixed_offset || (fixed_offset->getZExtValue() & (granule-1u))+bytes>granule))
+        { matched=b.CreateAnd(matched,matches(b.CreateSub(end,b.getInt64(1u)))); }
+        mark(b.CreateCondBr(matched,effect,miss,likely));
+        if(!reader)
+        {
+            b.SetInsertPoint(miss);
+            release();
+            b.CreateBr(slow);
+        }
+    }
+
+    b.SetInsertPoint(effect);
+    ::llvm::Value* value{};
+    if(load_tag)
+    {
+        // This instruction returns the current allocation tag independently
+        // of runtime access checking. Keep the other ADM bits of the pointer.
+        auto const geometry{shadow.geometry()};
+        auto* const color{b.CreateAnd(stored_tag(offset),b.getInt8(15u))};
+        auto* const cleared{b.CreateAnd(raw,::llvm::ConstantInt::get(raw->getType(),~geometry.pointer_tag_mask))};
+        auto* const tagged{b.CreateOr(cleared,b.CreateShl(b.CreateZExt(color,raw->getType()),geometry.start_bit))};
+        value = b.CreateZExtOrTrunc(tagged,bridge->getType());
+    }
+    else { value = emit_effect(b.CreateGEP(b.getInt8Ty(),base,offset)); }
+    if(!value) { return nullptr; }
+    if(!reader) { release(); }
+    mark(b.CreateBr(done));
+    b.SetInsertPoint(done);
+    if(bridge->getType()->isVoidTy()) { return bridge; }
+    auto* const result{b.CreatePHI(bridge->getType(),2u)};
+    result->addIncoming(bridge,slow);
+    result->addIncoming(value,effect);
+    return result;
+#else
+    static_cast<void>(state);
+    static_cast<void>(raw);
+    static_cast<void>(displacement);
+    static_cast<void>(bytes);
+    static_cast<void>(emit_effect);
+    static_cast<void>(effect_kind);
+    return bridge;
+#endif
 }

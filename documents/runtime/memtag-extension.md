@@ -46,11 +46,19 @@ the encoded page limits. The MTE flag `0x20` requests tag storage. Custom page
 sizes use flag `0x08` and append a u32 LEB page-size exponent after the limits.
 [Address masking and linear memory reservations](adm-memory-reservation.md)
 
-`--wasm-policy-global runtime.memtag-checks off` changes the default for ordinary access comparisons.
-The accessing module can override it with `runtime.memtag-checks on|off`.
-Both settings retain address masking, bounds, explicit tag operations, zeroing
-and global tag initialization. The defining module selects the backend when
-its memory is initialized. Imports refer to that same owner and tag directory.
+`runtime.memtag checked` and `runtime.memtag unchecked` select the accessing
+module's comparison policy. Both modes can share a software tag owner and
+retain explicit tag operations and global tagging. An owner configured with
+`runtime.memtag no` has no shadow or allocation tags.
+Status, tag width and extraction return zero. The start bit query returns the
+address width. Tag-only pointer operations return the input pointer.
+Subtraction uses ADM offsets, and zeroing operations
+perform a bounded data fill. All modes retain the declared ADM domain.
+Tag storage defaults are inherited through global, group and single-module
+settings on the defining module. A per-memory override takes precedence.
+The initializer resolves each alias and rejects any explicit module access
+policy on a disabled owner. The implicit access policy compares tags on
+owners with storage enabled.
 [Module policy keys and precedence](../command-line/wasm-module-policy.md)
 
 ## Fault timing and reporting
@@ -101,6 +109,26 @@ both the range/tag proof and the actual byte operation; tag changes acquire that
 owner's exclusive gate. Relocation pins precede tag leases, and operations
 involving two owners acquire them in canonical owner order. Imported aliases
 refer to the same gate.
+
+On Linux x86-64, ordinary LLVM AOT can retain a reader through multiple
+scalar or SIMD accesses and explicit tag reads on one stable shared memory.
+Generated code checks for a waiting writer when admitting a reader and on
+loop back edges. It releases the reader before calls, potentially faulting
+operations outside the proved access, and function exits. A held reader uses
+the committed length it acquired as a lower bound. An access beyond that
+prefix releases the reader and checks the live length in the original bridge.
+The bridge receives the caller's ROS provenance just before the call. An
+explicit tag read still returns the allocation tag when ordinary access
+comparisons are off.
+
+The x86-64 threaded compiler can retain one reader count between ordinary
+scalar operations on a pinned, single ADM16 software owner. An acquire on
+entry observes the preceding writer's release. The reader's release publishes
+the complete data operation before the next exclusive retag or zeroing.
+Every scalar and every possible cycle in the original control-flow graph
+tests for a pending writer. Calls, diagnostics and exits release the reader.
+The live cancellation byte and acquired memory length still guard each
+operation. Checking modules compare every touched tag before the data effect.
 
 A tag lease must not span a native I/O operation, a quota wait, debugger
 notification, trap reporting or stack unwinding. Host input uses owned staging
@@ -327,7 +355,7 @@ release preserve the bytes. A successful `claimz` initializes them to zero.
 Tag-writing operations reject overlaps with a registered extent and conflicting
 colors on a registered neighbor.
 
-Turning ordinary access comparisons off preserves the five managed operations,
+`runtime.memtag unchecked` preserves the five managed operations,
 their overlap and ownership rules, and their initialization effects. A full
 checkpoint records each tagged owner's shadow, active allocations, reservations
 and permanent global ranges. Restore binds this state to the same memory layout
@@ -712,7 +740,9 @@ cannot substitute for native measurements of this implementation.
 | --- | --- | --- |
 | `--wasm-policy-global parser.adm off` | Reject ADM memory declarations. | Extension accepted |
 | `--wasm-policy-global parser.memtag off` | Reject WasmMTE declarations, instructions and global metadata. | Extension accepted |
-| `--wasm-policy-global runtime.memtag-checks off` | Default ordinary access comparisons to off. | Comparisons enabled |
+| `--wasm-policy-global runtime.memtag checked\|unchecked` | Default module access policy for owners with tags. | Implicit checks |
+| `--wasm-policy-global runtime.memtag on\|no` | Default storage policy for local WasmMTE definitions. Group and single-module defaults override it. | `on` |
+| `--wasm-policy-memory MODULE INDEX runtime.memtag on\|no` | Override storage for the indicated local WasmMTE definition. | Inherited |
 | `--runtime-memtag-mode` | `sync`, `async` | `sync` |
 | `--runtime-memtag-action` | `crash`, or `silent-log` with mandatory `out`, `err`, or `path <PATH>` | `crash` |
 | `--wasm-policy-global runtime.memtag-backend` | `auto`, `software`, `arm-mte`, `x86-mtt` | `auto` |

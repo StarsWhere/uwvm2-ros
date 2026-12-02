@@ -98,6 +98,10 @@
 /* Restore reserved caller SP before post-call spill reloads on ARM/Thumb2. */
 #define LLVM_UWVM_ARM_CALLEE_POP_SP_FIXED 1
 
+/* ARM/Thumb2 EHABI unwinds callee-popped TailCC stack arguments and uses
+ * FP-backed dynamic call frames for normal TailCC stack calls. */
+#define LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED 1
+
 /* Restore reserved SP before a post-call frame-index reload on AArch64. */
 #define LLVM_UWVM_AARCH64_CALLEE_POP_SP_FIXED 1
 

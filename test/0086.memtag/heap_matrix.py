@@ -91,7 +91,7 @@ def main():
                         for api in apis:
                             run+=['--wasip1-single-interface',binary.name,api,
                                 'allow' if api in ('fd_write','fd_write_wasm64') else 'deny']
-                        if not enabled:run+=['--wasm-policy-global', 'runtime.memtag-checks', 'off']
+                        if not enabled:run+=['--wasm-policy-global', 'runtime.memtag', 'unchecked']
                         run+=['--',str(binary)]
                         process=subprocess.run(run,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=180)
                         label=f'{name}-{engine}-{int(enabled)}'

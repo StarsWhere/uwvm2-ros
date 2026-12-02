@@ -2888,19 +2888,50 @@ case static_cast<wasm_byte>(::uwvm2::extension::memtag::opcode_prefix):
         if(descriptor->operation==mt::opcode::add)
         { fail_invalid_immediate(op_begin,u8"memtag.add has no defined extension semantics"); }
         resolve_memory_storage();
-        if(!resolved_memory.memory_p->memtag_shadow.enabled())
-        { fail_invalid_immediate(op_begin,u8"memtag execution requires configured memory-owner shadow"); }
+        auto const& shadow{resolved_memory.memory_p->memtag_shadow};
+        bool const maintain_tags{shadow.enabled()};
 #ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
         flush_conbine_pending();
 #endif
+        // An owner without tags only needs the data effects of zeroing and
+        // ADM subtraction. The other instructions are ordinary stack edits.
+        if(!maintain_tags && !is_polymorphic && !descriptor->zeroes_memory && descriptor->operation != mt::opcode::sub)
+        {
+            bool const constant_result{!descriptor->operand_count || descriptor->operation == mt::opcode::extract};
+            auto const drops{descriptor->operand_count - (constant_result ? 0u : descriptor->result_count)};
+            for(unsigned i{}; i != drops; ++i) { emit_drop_typed_to_no_fill(bytecode, type); }
+            if(constant_result)
+            {
+                namespace translate = mtopt::translate;
+                auto const value{descriptor->operation == mt::opcode::startbit ? (current_memory_address64 ? 64u : 32u) : 0u};
+                if constexpr(stacktop_enabled) { stacktop_prepare_push1_if_reachable(bytecode, type); }
+                if(current_memory_address64)
+                {
+                    emit_opfunc_to(bytecode, translate::get_uwvmint_i64_const_fptr_from_tuple<CompileOption>(curr_stacktop, interpreter_tuple));
+                    emit_imm_to(bytecode, static_cast<wasm_i64>(value));
+                }
+                else
+                {
+                    emit_opfunc_to(bytecode, translate::get_uwvmint_i32_const_fptr_from_tuple<CompileOption>(curr_stacktop, interpreter_tuple));
+                    emit_imm_to(bytecode, static_cast<wasm_i32>(value));
+                }
+                if constexpr(stacktop_enabled) { stacktop_commit_push1_typed_if_reachable(type); }
+            }
+            if constexpr(stacktop_enabled)
+            { if(drops || constant_result) { stacktop_fill_to_canonical(bytecode); } }
+            break;
+        }
         stacktop_flush_all_to_operand_stack(bytecode);
-        emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_dispatch_from_tuple<CompileOption>(interpreter_tuple,options.execute_memtag));
+        emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_dispatch_from_tuple<CompileOption>(
+            interpreter_tuple,options.execute_memtag && maintain_tags));
         emit_imm_to(bytecode,resolved_memory.memory_p);
         auto select{[&]<typename Address>() constexpr
         {
-            if(resolved_memory.memory_p->memtag_shadow.shared())
-            { return static_cast<mtopt::memtag_details::action_t>(mtopt::memtag_details::instruction<true,Address,true>); }
-            return static_cast<mtopt::memtag_details::action_t>(mtopt::memtag_details::instruction<true,Address,false>);
+            using mtopt::memtag_details::instruction;
+            using action = mtopt::memtag_details::action_t;
+            if(shadow.shared())
+            { return maintain_tags ? action{instruction<true,Address,true>} : action{instruction<false,Address,true,true>}; }
+            return maintain_tags ? action{instruction<true,Address,false>} : action{instruction<false,Address,false,true>};
         }};
         auto const action{current_memory_address64 ? select.template operator()<::std::uint64_t>() :
                                                     select.template operator()<::std::uint32_t>()};

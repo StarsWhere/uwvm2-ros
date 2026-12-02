@@ -52,12 +52,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
     // Shared int/JIT semantic kernel. The backend pins the memory owner before
     // entry and releases all guards before converting a returned error to a
     // guest trap. No guest exception may unwind through an owner mutex here.
-    // Tag execution is a template policy so the disabled specialization never
-    // reads a shadow, masks a data address, or invokes the tag generator.
+    // The disabled specialization uses only the owner's ADM address mask.
     template<bool Enabled, ::std::unsigned_integral Address, bool Shared, typename Random>
     [[nodiscard]] inline operation_result<Address> execute_operation(
         opcode operation, ::std::span<Address const> arguments, ::std::span<::std::byte> memory,
-        shadow_view<Address, Shared> shadow, Random&& random_tag) noexcept
+        shadow_view<Address, Shared> shadow, Random&& random_tag,
+        Address disabled_address_mask = (::std::numeric_limits<Address>::max)()) noexcept
     {
         using view = shadow_view<Address, Shared>;
         static_assert(!Enabled || ::std::is_nothrow_invocable_v<Random&>);
@@ -92,7 +92,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         if(operation == opcode::sub)
         {
             if constexpr(Enabled) { result.value = static_cast<Address>(shadow.canonical_address(input) - shadow.canonical_address(arguments[1])); }
-            else { result.value = static_cast<Address>(input - arguments[1]); }
+            else { result.value = static_cast<Address>((input & disabled_address_mask) - (arguments[1] & disabled_address_mask)); }
             return result;
         }
         if(operation == opcode::extract)
@@ -152,7 +152,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
 
         // The remaining defined instructions have an address and byte count.
         auto const bytes{static_cast<::std::uint64_t>(arguments[1])};
-        auto const address{static_cast<::std::uint64_t>(Enabled ? shadow.canonical_address(input) : input)};
+        auto const address{static_cast<::std::uint64_t>(Enabled ? shadow.canonical_address(input) : (input & disabled_address_mask))};
         // Bound BOTH the actual data snapshot and the shadow snapshot before any
         // zeroing/tag mutation. Callers cannot accidentally authorize a larger
         // shadow view than the data span supplied to this operation.

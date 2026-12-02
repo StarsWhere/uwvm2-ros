@@ -234,16 +234,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                 return ::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<memory_section>(
                     file.wasm_module_storage.wasm_binfmt_ver1_storage.sections).memories;
             };
-            for(auto const& [name, owners] : policy::owner_backends)
+            for(auto const& [name, owners] : policy::owner_overrides)
             {
                 auto const* file{find(name)};
                 if(file == nullptr || file->binfmt_ver != 1u) { return false; }
                 auto const& memories{local_memories(*file, ::uwvm2::uwvm::wasm::feature::all_features)};
-                for(auto const& [index, backend] : owners)
+                for(auto const& [index, settings] : owners)
                 {
                     if(index < memories.size() && ::uwvm2::extension::memtag::is_tagged_memory(memories.index_unchecked(index))) { continue; }
                     ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
-                        u8"uwvm: [error] Tag backend requires a local WasmMTE memory: ", name, u8" [", index, u8"]");
+                        u8"uwvm: [error] Wasm memory tag policy requires a local WasmMTE memory: ", name, u8" [", index, u8"]");
                     return false;
                 }
             }

@@ -61,6 +61,38 @@
 
 UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
 {
+    /// @brief Function indices declared by Core Wasm reference declarations.
+    struct declared_function_references
+    {
+        static constexpr unsigned entries_per_word{16u};
+        ::uwvm2::utils::container::parser_vector<::std::uint_least32_t> words{};
+
+        constexpr void record(::std::size_t count, ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 index,
+                              bool table_initializer = false)
+        {
+            if(index >= count) { return; }
+            if(words.empty())
+            {
+                // The count comes from parsed function declarations, so an
+                // immediate index can never request additional storage.
+                words.resize(count / entries_per_word + (count % entries_per_word != 0u), 0u);
+            }
+            auto const shift{2u * (index % entries_per_word)};
+            auto const source{table_initializer ? 2u : 1u};
+            words.index_unchecked(index / entries_per_word) |= static_cast<::std::uint_least32_t>(source) << shift;
+        }
+
+        [[nodiscard]] constexpr bool contains(::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 index,
+                                               bool table_initializers) const noexcept
+        {
+            auto const word{index / entries_per_word};
+            if(word >= words.size()) { return false; }
+            auto const shift{2u * (index % entries_per_word)};
+            auto const sources{table_initializers ? 3u : 1u};
+            return ((words.index_unchecked(word) >> shift) & sources) != 0u;
+        }
+    };
+
     template <::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
     struct element_section_storage_t
     {
@@ -78,6 +110,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         ::uwvm2::parser::wasm::standard::wasm1::section::section_span_view sec_span{};
 
         ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::features::final_element_type_t<Fs...>> elems{};
+        declared_function_references declared_refs{};
     };
 
     /// @brief This function only performs type stack matching, not computation.

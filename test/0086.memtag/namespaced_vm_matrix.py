@@ -100,7 +100,7 @@ def main():
         for engine in args.engines.split(","):
             command=shlex.split(args.runner)+[str(args.vm.resolve()),f"--runtime-{engine}","--wasm-policy-global", "parser.memory64", "on", "--wasm-policy-global", "runtime.memtag-backend", "software","--wasm-set-start-func","0"]
             if engine=="aot":command += ["--runtime-llvm-jit-cache-path","disable","--runtime-compile-threads","0"]
-            if case["disabled"]:command += ["--wasm-policy-global", "runtime.memtag-checks", "off"]
+            if case["disabled"]:command += ["--wasm-policy-global", "runtime.memtag", "unchecked"]
             command += case["options"]+["--",case["file"]]
             result=subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=90)
             text=result.stdout.decode("utf-8","replace")

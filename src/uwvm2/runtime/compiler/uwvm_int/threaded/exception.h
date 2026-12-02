@@ -28,14 +28,14 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
         auto owner{call_top_};
         for(auto n{control_top_};n!=0uz;)
         {
-            --n;if(lease.cancellation().stop_requested()) { return fail(status::cancelled); }
+            --n;if(lease.stop_requested()) { return fail(status::cancelled); }
             while(owner!=0uz && n<calls_[owner-1uz].controls) { --owner; }
             if(owner==0uz) { return fail(status::invariant_failure); }
             auto const& label{controls_[n]};if(!label.handlers) { continue; }
             auto const& activation{calls_[owner-1uz]};auto const& tags{modules_[activation.module].tags};
             for(auto const& clause:label.handlers->catches)
             {
-                if(lease.cancellation().stop_requested()) { return fail(status::cancelled); }
+                if(lease.stop_requested()) { return fail(status::cancelled); }
                 bool const tagged{clause.kind<2u},with_reference{(clause.kind&1u)!=0u};
                 if(tagged)
                 {

@@ -33,6 +33,7 @@
 # define UWVM_MODULE_EXPORT
 #endif
 
+namespace uwvm2::runtime::lib { extern "C++" { class ThreadedLlvmChild; } }
 UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
 {
     enum class storage_error : unsigned
@@ -56,6 +57,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
     // quiescence; allocator growth requires the owner's existing relocation pin.
     class shadow_storage
     {
+        // The threaded compiler uses the offsets of the reader gate and prepared
+        // length to emit a complete owner-bound scalar operation.
+        friend class ::uwvm2::runtime::lib::ThreadedLlvmChild;
         mutable managed_allocations allocations_{};
         void* data_{};
         ::std::size_t allocated_bytes_{};
@@ -269,6 +273,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         [[nodiscard]] constexpr bool shared_tag_lease_ready() const noexcept
         { return !enabled() || !shared_ || shared_tag_gate_ != nullptr; }
 
+        // Stable for the lifetime of this published native owner. The JIT
+        // uses the same fair reader protocol as with_shared_tag_lease.
+        [[nodiscard]] constexpr ::std::atomic_uint* shared_tag_lease_word() const noexcept
+        { return shared_tag_gate_ == nullptr ? nullptr : ::std::addressof(shared_tag_gate_->bits); }
+
         // The caller already owns the source and any relocation pin. The entire
         // tag proof and actual byte effect belong inside this short callback.
         // No Guest call, debugger pause, blocking Host I/O, trap or longjmp may
@@ -303,6 +312,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         { return shared_tag_gate_; }
 #endif
         [[nodiscard]] constexpr bool stable_address() const noexcept { return backend_ == storage_backend::reserved; }
+        // The reserved software shadow can pack neighboring tags into one
+        // unaligned read. Keep one readable byte beyond the prepared prefix.
+        [[nodiscard]] constexpr bool has_private_tag_lookahead() const noexcept
+        {
+#if defined(__linux__) && defined(__x86_64__)
+            return stable_address() && !shared_ && maximum_memory_bytes_ != 0u;
+#else
+            return false;
+#endif
+        }
         [[nodiscard]] constexpr ::std::uint64_t maximum_memory_bytes() const noexcept { return maximum_memory_bytes_; }
         [[nodiscard]] constexpr void* tag_data() const noexcept { return data_; }
         // Immutable cold plan, selected while configuring the unpublished owner.
@@ -477,9 +496,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
                 candidate.page_size_ = page_size;
                 auto const count{tags_for(static_cast<::std::size_t>(maximum_bytes))};
                 auto const stride{candidate.tag_stride()};
-                if(count > (::std::numeric_limits<::std::size_t>::max() - (page_size - 1u)) / stride)
+                auto const lookahead{static_cast<::std::size_t>(candidate.has_private_tag_lookahead())};
+                if(count > (::std::numeric_limits<::std::size_t>::max() - (page_size - 1u) - lookahead) / stride)
                 { return storage_error::address_not_representable; }
-                auto const raw_bytes{count * stride};
+                auto const raw_bytes{count * stride + lookahead};
                 auto const allocation_bytes{(raw_bytes + page_size - 1u) & ~(page_size - 1u)};
                 if(allocation_bytes != 0u)
                 {
@@ -533,9 +553,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             auto const bytes{needed * stride};
             if(backend_ == storage_backend::reserved)
             {
-                if(bytes > ::std::numeric_limits<::std::size_t>::max() - (page_size_ - 1u))
+                auto const lookahead{static_cast<::std::size_t>(has_private_tag_lookahead())};
+                if(bytes > ::std::numeric_limits<::std::size_t>::max() - (page_size_ - 1u) - lookahead)
                 { return storage_error::address_not_representable; }
-                auto const rounded{(bytes + page_size_ - 1u) & ~(page_size_ - 1u)};
+                auto const rounded{(bytes + lookahead + page_size_ - 1u) & ~(page_size_ - 1u)};
                 if(rounded > allocated_bytes_) { return storage_error::capacity_exceeded; }
                 if(!commit(rounded)) { return storage_error::allocation_failed; }
                 initialize_tags(data_, previous, needed);

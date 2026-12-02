@@ -31,7 +31,7 @@ def main():
     def run(name, budget, status):
         command = [args.vm.resolve(), "-Raot", "-Rct", "0", "-Rllvm-cache-path", "disable",
                    "--wasm-policy-global", "runtime.llvm.policy", "fast-compile", "--debug-fault-action", "exit",
-                   "--wasm-policy-global", "parser.baseline", "wasm3", "--wasm-policy-global", "parser.threads", "on", "--wasm-policy-global", "runtime.memtag-checks", "off",
+                   "--wasm-policy-global", "parser.baseline", "wasm3", "--wasm-policy-global", "parser.threads", "on", "--wasm-policy-global", "runtime.memtag", "unchecked",
                    "--wasi-threads", "1", "1", "1048576", "16777216", budget, "65536",
                    "--wasm-set-main-module-name", "main", "--wasip1-single-create", "main",
                    "--wasip1-single-enable", "main", "--wasithread-single-create", "main",

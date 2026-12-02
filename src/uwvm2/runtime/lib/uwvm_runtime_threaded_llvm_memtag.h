@@ -87,7 +87,14 @@
             return memory_geometry(*memory,[&]<typename Address,bool Shared>() noexcept -> ::std::uint64_t
             {
                 ::std::array<Address,4u> arguments{static_cast<Address>(first),static_cast<Address>(second),static_cast<Address>(third),static_cast<Address>(fourth)};
-                auto const result=::uwvm2::runtime::memtag::execute<true,Address,Shared>(*memory,Operation,
+                // The Wasm instruction is already fixed at this call site.
+                // Keep it constant through the exclusive lifecycle transition.
+                constexpr auto selected{[] {
+                    if constexpr(Shared && mt::is_allocation_operation(Operation))
+                        return ::std::integral_constant<mt::opcode,Operation>{};
+                    else return Operation;
+                }()};
+                auto const result=::uwvm2::runtime::memtag::execute<true,Address,Shared>(*memory,selected,
                     ::std::span<Address const>{arguments.data(),descriptor->operand_count});
                 if(!result)
                 {
@@ -264,7 +271,8 @@
             return emit::validate_memtag_shared_lease_ir(module,sizeof(::std::uintptr_t)*CHAR_BIT,
                 emit::get_llvm_jit_host_calling_conv());
         }
-        [[nodiscard]] static ::std::uintptr_t memtag_bridge_replacement(::llvm::Function const& declaration,::std::uintptr_t original) noexcept
+        [[nodiscard]] static ::std::uintptr_t memtag_bridge_replacement(::llvm::Function const& declaration,::std::uintptr_t original,
+            shared_scalar_shape* shape=nullptr) noexcept
         {
             namespace emit=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
             namespace mt=::uwvm2::extension::memtag;
@@ -276,7 +284,10 @@
                 if(original==address(&emit::llvm_jit_memtag_scalar_bridge<Address,Shared,Bits,Bytes,Signed,Store,false>)&&
                    (!Shared||emit::memtag_shared_lease_declaration(declaration,emit::memtag_shared_access_family::scalar,
                        sizeof(::std::uintptr_t)*CHAR_BIT,emit::get_llvm_jit_host_calling_conv())))
+                {
                     replacement=address(&memtag_scalar<Bits,Bytes,Signed,Store>);
+                    if constexpr(Shared)if(shape)*shape={sizeof(Address)*CHAR_BIT,Bits,Bytes,Signed,Store};
+                }
             };
             auto width=[&]<unsigned Bits,::std::size_t Bytes>() noexcept
             {
@@ -326,7 +337,11 @@
                 constexpr bool store=Op==code::v128_store||Op==code::v128_store8_lane||
                     Op==code::v128_store16_lane||Op==code::v128_store32_lane||Op==code::v128_store64_lane;
                 if(original==address(&emit::llvm_jit_memtag_simd_bridge<Op,Address,Shared,false>))
+                {
                     replacement=address(&simd_memory<Op,true>);
+                    if constexpr(Shared && (Op==code::v128_load || Op==code::v128_store))
+                        if(shape)*shape={sizeof(Address)*CHAR_BIT,128u,16u,false,store};
+                }
                 if constexpr(store)
                 {
                     if(original==address(&emit::llvm_jit_simd_memory_store_bridge<Op>))replacement=address(&simd_store<Op>);

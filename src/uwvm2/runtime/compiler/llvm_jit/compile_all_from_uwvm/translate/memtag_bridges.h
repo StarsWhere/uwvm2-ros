@@ -81,6 +81,80 @@ template<::uwvm2::extension::memtag::opcode Operation,typename Address>
     return llvm_jit_private_allocation_full<Operation>(*memory,input,length);
 }
 
+template<::uwvm2::extension::memtag::opcode Operation>
+[[nodiscard,gnu::always_inline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_bridge(::std::uintptr_t owner,
+    ::std::uint64_t input,::std::uint64_t length,::std::size_t minimum) noexcept
+{
+    auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
+    if(memory==nullptr) [[unlikely]] { ::fast_io::fast_terminate(); }
+    ::std::uint64_t value;
+    if(::uwvm2::runtime::memtag::try_short_adm16_private_allocation<Operation>(*memory,input,length,minimum,value))
+    { return value; }
+    return llvm_jit_private_allocation_full<Operation>(*memory,input,length);
+}
+
+template<::uwvm2::extension::memtag::opcode Operation>
+[[nodiscard]] inline ::std::uint64_t llvm_jit_adm16_private_granule_bridge(::std::uintptr_t owner,
+    ::std::uint64_t input,::std::size_t minimum) noexcept
+{
+    return llvm_jit_adm16_private_allocation_bridge<Operation>(owner,input,::uwvm2::extension::memtag::granule_size,minimum);
+}
+
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+template<auto Function> struct private_allocation_host_entry;
+template<class Result, class... Args, Result(*Function)(Args...) noexcept>
+struct private_allocation_host_entry<Function>
+{
+    static Result invoke(::std::uintptr_t token, Args... arguments) noexcept
+    {
+        ::uwvm2::runtime::lib::llvm_jit_publish_ros_provenance(token);
+        return Function(arguments...);
+    }
+};
+#endif
+
+// The private, non-debug allocation bridge has no suspension point between
+// publication and the transition. Pass the compiler's token with the operands
+// so live Wasm arguments need not spill across a separate publication call.
+template<auto Function>
+[[nodiscard]] inline ::llvm::Value* emit_private_allocation_call(::llvm::IRBuilder<>& b,
+    ::llvm::FunctionType* type, ::uwvm2::utils::container::u8string_view name,
+    ::llvm::ArrayRef<::llvm::Value*> arguments, bool adm16_high_tag = false) noexcept
+{
+    // These direct private ADM16 bridges preserve all but bits [63:60] of
+    // the input on every normal return. Record which parameter carries it;
+    // the ROS form has an additional provenance argument at the front.
+    auto mark_input{[&](::llvm::Value* target, unsigned index) noexcept
+    {
+        if(!adm16_high_tag) { return; }
+        if(auto* fn=::llvm::dyn_cast_or_null<::llvm::Function>(target))
+        {
+            constexpr char property[]{"uwvm.memtag.preserves.low60"};
+            fn->addParamAttr(index,::llvm::Attribute::get(b.getContext(),property));
+            fn->addParamAttr(index,::llvm::Attribute::get(b.getContext(),"uwvm.memtag.aligned.on.return"));
+            fn->getParent()->getOrInsertNamedMetadata(property);
+        }
+    }};
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+    if(auto* token=llvm_jit_ros_provenance(b))
+    {
+        ::llvm::SmallVector<::llvm::Type*,5> types{token->getType()};
+        types.append(type->param_begin(),type->param_end());
+        auto* signature=::llvm::FunctionType::get(type->getReturnType(),types,false);
+        auto* target=get_llvm_runtime_bridge_function_symbol_value<private_allocation_host_entry<Function>::invoke>(
+            b,signature,name);
+        if(!target) { return nullptr; }
+        mark_input(target,2u);
+        ::llvm::SmallVector<::llvm::Value*,5> values{token};
+        values.append(arguments.begin(),arguments.end());
+        return apply_llvm_jit_calling_conv(b.CreateCall(signature,target,values),get_llvm_jit_host_calling_conv());
+    }
+#endif
+    auto* target=get_llvm_runtime_bridge_function_symbol_value<Function>(b,type,name);
+    mark_input(target,1u);
+    return target ? apply_llvm_jit_host_calling_conv(b.CreateCall(type,target,arguments)) : nullptr;
+}
+
 template<::uwvm2::extension::memtag::opcode Operation,typename Address,bool Shared,bool ManagedTraps=false,bool Journal=false>
 [[nodiscard]] inline ::std::uint64_t llvm_jit_memtag_operation_bridge(::std::uintptr_t owner,
     ::std::uint64_t first,::std::uint64_t second,::std::uint64_t third,::std::uint64_t fourth) noexcept(!ManagedTraps)

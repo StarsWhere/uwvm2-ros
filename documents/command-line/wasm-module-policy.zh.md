@@ -59,7 +59,7 @@ DEV 函数替换、签名更新和检查点恢复按每个模块最终生效的�
 | `init.element-expressions` | 一个模块所有元素段中的表达式项总数。进程默认上限为 1,048,576；索引形式使用解析器已持有的存储。 |
 | `init.allocation-bytes` | 每个本地定义的内存或表允许申请的初始字节数，受进程 `initializer allocation-bytes` 上限约束。定义模块的策略也适用于恢复时重建的长度。 |
 | `runtime.memory-pages` | `MIN` 或 `MIN:MAX`，单位为该内存定义的 Wasm 页。页数为宿主 `size_t` 可表示的非负十进制整数，且 `MAX >= MIN`。 |
-| `runtime.memtag-checks` | `on`（默认）或 `off`。由发起访问的模块决定是否比较指针和分配标签，导入内存也遵循调用方策略。 |
+| `runtime.memtag` | `checked`、`unchecked` 设置模块访存检查。`on`、`no` 设置模块所定义的 WasmMTE 内存的标签存储默认值。默认启用存储，并对启用存储的内存执行隐式检查。 |
 | `runtime.memtag-backend` | `auto`（默认）、`software`、`arm-mte`、`x86-mtt`，用于该模块定义的带标签内存。 |
 | `runtime.interpreter.loop-unwind`、`runtime.interpreter.delay-local`、`runtime.interpreter.instruction-reorder` | 用 `on` 或 `off` 控制已编入解释器的对应优化。 |
 | `runtime.interpreter.loop-unwind-max-size` | 允许展开的循环体最大 Wasm 字节数，非负十进制整数。 |
@@ -75,13 +75,17 @@ uwvm2-ros \
   --wasm-policy-group sensors parser.custom-page-sizes on \
   --wasm-policy-group sensors init.local-defined-memories 2 \
   --wasm-policy-group-add-module sensors camera \
-  --wasm-policy-single camera runtime.memtag-checks off \
+  --wasm-policy-single camera runtime.memtag unchecked \
   --wasm-policy-memory-backend camera 0 software \
   --wasm-preload-library camera.wasm camera \
   --run app.wasm
 ```
 
 上例要求 `camera` 在本地定义索引零处声明 MTE 内存。索引排除所有导入内存。单内存后端优先于所有者模块默认值，所有导入别名共用该所有者的后端、标签位域与分配状态。`camera` 跳过普通访问的标签比较，仍执行地址掩码、边界检查、显式标签操作和清零。其他模块访问同一内存时可以开启比较。
+
+`--wasm-policy-memory camera 0 runtime.memtag no` 关闭这一内存定义的标签存储。用 `on` 可以覆盖继承的 `no`。全局、组和单模块设置的存储默认值仅应用于匹配模块的本地定义，单内存设置优先。导入与重导出沿用最终定义者的存储策略。
+
+每个作用域可以同时指定一项存储策略和一项访问策略。初始化器解析导入后，遇到显式 `checked` 或 `unchecked` 指向最终为 `no` 的内存会拒绝启动。隐式检查只作用于启用标签存储的内存。其他内存可以在同一进程内使用显式访问策略。
 
 WasmMTE 至少需要四位 ADM。新建软件内存的标签占指针最高四位。完整快照记录客体标签位置，恢复时，软件和 Arm 硬件均保留 ADM 忽略区内原有的连续四位。例如，memory64 忽略 16 位时，保存的标签起点可以是第 48 至 60 位。
 
@@ -114,7 +118,7 @@ uwvm2-ros \
 
 一次带标签的读写会从原始指针取得两个值。WasmADM 用掩码清除忽略的高位，得到动态地址偏移。WasmMTE 从原始指针中所有者指定的四位提取逻辑标签，与访问覆盖的每个 16 字节粒度的分配标签比较。在同步检查和默认崩溃处置下，标签为零的指针访问分配标签为 `0xA` 的粒度，会在读写数据之前触发故障。
 
-未插桩的模块也可以把带标签的指针传给共享同一内存的另一个模块。接口须传递包含标签的完整 `i32` 或 `i64` 值。给转发模块设置 `runtime.memtag-checks off` 会保留该指针 ABI。接收模块解引用时仍使用自己的访问策略。
+未插桩的模块也可以把带标签的指针传给共享同一内存的另一个模块。接口须传递包含标签的完整 `i32` 或 `i64` 值。给转发模块设置 `runtime.memtag unchecked` 会保留该指针 ABI。接收模块解引用时仍使用自己的访问策略。
 
 在普通 4 GiB memory32 中，`0xA0001234` 表示字节偏移 `0xA0001234`。在忽略高四位的带标签 memory32 中，同一个值的标签是 `0xA`，动态偏移是 `0x1234`，动态地址域为 256 MiB。在这两种布局之间传递偏移时，接口需要明确约定它的含义。
 

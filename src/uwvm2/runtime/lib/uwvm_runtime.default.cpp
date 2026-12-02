@@ -165,6 +165,7 @@
 # if defined(UWVM_RUNTIME_LLVM_JIT)
 // Keep LLVM dependencies behind the backend macro so interpreter-only builds do not pay the compile-time or link dependency cost.
 #  include <llvm/Analysis/TargetTransformInfo.h>
+#  include <llvm/Analysis/ValueTracking.h>
 #  include <llvm/ADT/StringMap.h>
 #  include <llvm/Bitcode/BitcodeReader.h>
 #  include <llvm/Bitcode/BitcodeWriter.h>
@@ -188,6 +189,7 @@
 #  include <llvm/Passes/PassBuilder.h>
 #  include <llvm/Passes/StandardInstrumentations.h>
 #  include <llvm/Support/CodeGen.h>
+#  include <llvm/Support/KnownBits.h>
 #  include <llvm/Support/MemoryBuffer.h>
 #  include <llvm/Support/TargetSelect.h>
 #  include <llvm/MC/MCAsmInfo.h>
@@ -198,6 +200,7 @@
 #  include <llvm/Transforms/Scalar/GVN.h>
 #  include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #  include <uwvm2/runtime/compiler/llvm_jit/memory_minimum_proof.h>
+#  include <uwvm2/runtime/compiler/llvm_jit/memtag_projection.h>
 #  include <llvm/Transforms/Utils.h>
 #  include <llvm/Transforms/Utils/LoopSimplify.h>
 #  include "uwvm_runtime_llvm_memtag_loop_versioning.h"
@@ -382,6 +385,8 @@ namespace uwvm2::runtime::lib
 #include "uwvm_runtime_managed_fault.h"
 #if defined(UWVM_RUNTIME_LLVM_JIT) && defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD) && defined(UWVM_CPP_EXCEPTIONS) && !defined(UWVM_TERMINATE_IMME_WHEN_PARSE)
     extern "C++" { class runtime_checkpoint_continuation_dispatcher; }
+    extern "C++" ::fast_io::thread_join_status checkpoint_join_published_workers_until(
+        ::std::shared_ptr<runtime_checkpoint_world_transaction> const&, ::std::chrono::steady_clock::time_point) noexcept;
     extern "C++" void checkpoint_join_published_workers_after_drain(
         ::std::shared_ptr<runtime_checkpoint_world_transaction> const&) noexcept;
 #endif
@@ -2579,46 +2584,28 @@ namespace uwvm2::runtime::lib
 
         inline constexpr void refresh_llvm_jit_unwind_entry_bounds() noexcept;
 
-        inline constexpr void
-            record_llvm_jit_unwind_entry(::std::size_t module_id, ::std::size_t function_index, ::std::uintptr_t address, bool raw_entry,
-                                        bool wrapper_entry = false) noexcept
+        inline constexpr void append_llvm_jit_unwind_entry(
+            ::uwvm2::utils::container::vector<llvm_jit_unwind_entry>& entries, ::std::size_t module_id,
+            ::std::size_t function_index, ::std::uintptr_t address, bool raw_entry, bool wrapper_entry = false) noexcept
         {
             // The loader publishes callable pointers; unwind PCs refer to executable
             // bytes. ELFv1 descriptors must not become entries in the PC range map.
             address = ::uwvm2::runtime::lib::details::native_function_code_address(address);
-            // Re-materialization can publish the same address again. Update in place so the sorted table remains unique by address.
             if(address == 0u) [[unlikely]] { return; }
-
-            auto& entries{g_runtime.llvm_jit_unwind_entries};
-            for(auto& entry: entries)
-            {
-                if(entry.address != address) { continue; }
-                entry.module_id = module_id;
-                entry.function_index = function_index;
-                entry.raw_entry = raw_entry;
-                entry.wrapper_entry = wrapper_entry;
-                refresh_llvm_jit_unwind_entry_bounds();
-                return;
-            }
-
             entries.push_back(llvm_jit_unwind_entry{address, 0u, module_id, function_index, raw_entry, wrapper_entry});
-            ::std::sort(entries.begin(), entries.end(), [](auto const& lhs, auto const& rhs) constexpr noexcept { return lhs.address < rhs.address; });
-            refresh_llvm_jit_unwind_entry_bounds();
         }
 
-        inline constexpr void record_llvm_jit_code_range(::std::uintptr_t begin, ::std::uintptr_t size) noexcept
+        inline constexpr void append_llvm_jit_range(
+            ::uwvm2::utils::container::vector<llvm_jit_code_range>& ranges, ::std::uintptr_t begin, ::std::uintptr_t size) noexcept
         {
-            // Keep ranges merged. Trap reporting first tests whether an IP belongs to generated code before resolving its
-            // concrete native Wasm function.
-            if(begin == 0u || size == 0u) [[unlikely]] { return; }
+            if(begin == 0u || size == 0u || size > UINTPTR_MAX - begin) [[unlikely]] { return; }
+            ranges.push_back({begin, begin + size});
+        }
 
-            auto const end{begin + size};
-            if(end <= begin) [[unlikely]] { return; }
-
-            auto& ranges{g_runtime.llvm_jit_code_ranges};
-            ranges.push_back(llvm_jit_code_range{begin, end});
+        inline constexpr void merge_llvm_jit_code_ranges(::uwvm2::utils::container::vector<llvm_jit_code_range>& ranges) noexcept
+        {
+            // Trap reporting first tests whether an IP belongs to generated code.
             ::std::sort(ranges.begin(), ranges.end(), [](auto const& lhs, auto const& rhs) constexpr noexcept { return lhs.begin < rhs.begin; });
-
             ::std::size_t write_index{};
             for(::std::size_t read_index{}; read_index != ranges.size(); ++read_index)
             {
@@ -2633,7 +2620,23 @@ namespace uwvm2::runtime::lib
                 if(range.end > previous.end) { previous.end = range.end; }
             }
             ranges.resize(write_index);
+        }
+
+        inline constexpr void record_llvm_jit_code_range(::std::uintptr_t begin, ::std::uintptr_t size) noexcept
+        {
+            auto& ranges{g_runtime.llvm_jit_code_ranges};
+            append_llvm_jit_range(ranges, begin, size);
+            merge_llvm_jit_code_ranges(ranges);
             refresh_llvm_jit_unwind_entry_bounds();
+        }
+
+        inline constexpr void sort_llvm_jit_native_function_ranges(::uwvm2::utils::container::vector<llvm_jit_code_range>& ranges) noexcept
+        {
+            ::std::sort(ranges.begin(), ranges.end(), [](auto const& lhs, auto const& rhs) noexcept
+                { return lhs.begin < rhs.begin || (lhs.begin == rhs.begin && lhs.end < rhs.end); });
+            auto const last{::std::unique(ranges.begin(), ranges.end(), [](auto const& lhs, auto const& rhs) noexcept
+                { return lhs.begin == rhs.begin; })};
+            ranges.resize(static_cast<::std::size_t>(last - ranges.begin()));
         }
 
         inline constexpr void record_llvm_jit_native_function_range(::std::uintptr_t begin, ::std::uintptr_t size) noexcept
@@ -2670,21 +2673,40 @@ namespace uwvm2::runtime::lib
             return ip >= range.begin && ip < range.end;
         }
 
-        inline constexpr void refresh_llvm_jit_unwind_entry_bounds() noexcept
+        inline constexpr void set_llvm_jit_unwind_entry_bounds(::uwvm2::utils::container::vector<llvm_jit_unwind_entry>& entries,
+            ::uwvm2::utils::container::vector<llvm_jit_code_range> const& functions) noexcept
         {
             // A next-Wasm-entry bound can include a private host-tail adapter in
             // the same text section. Resolve only the actual loaded function body;
             // absent symbol metadata fails closed instead of inventing ownership.
-            auto& entries{g_runtime.llvm_jit_unwind_entries};
-            auto const& functions{g_runtime.llvm_jit_native_function_ranges};
+            auto function{functions.begin()};
             for(auto& entry: entries)
             {
-                auto const it{::std::lower_bound(functions.begin(), functions.end(), entry.address,
-                    [](auto const& range, auto address) constexpr noexcept { return range.begin < address; })};
-                // [functions.begin ... it ... end] check end before field access.
-                // [safe                         ] copy the integer extent under the writer lock.
-                entry.end = it != functions.end() && it->begin == entry.address ? it->end : entry.address;
+                while(function != functions.end() && function->begin < entry.address) { ++function; }
+                entry.end = function != functions.end() && function->begin == entry.address ? function->end : entry.address;
             }
+        }
+
+        inline constexpr void refresh_llvm_jit_unwind_entry_bounds() noexcept
+        {
+            set_llvm_jit_unwind_entry_bounds(g_runtime.llvm_jit_unwind_entries, g_runtime.llvm_jit_native_function_ranges);
+        }
+
+        inline void sort_llvm_jit_unwind_entries(::uwvm2::utils::container::vector<llvm_jit_unwind_entry>& entries,
+            ::uwvm2::utils::container::vector<llvm_jit_code_range> const& functions) noexcept
+        {
+            // A repeated address keeps the most recently materialized entry.
+            ::std::stable_sort(entries.begin(), entries.end(),
+                [](auto const& lhs, auto const& rhs) noexcept { return lhs.address < rhs.address; });
+            ::std::size_t unique{};
+            for(auto const& entry: entries)
+            {
+                if(unique == 0u || entries.index_unchecked(unique - 1u).address != entry.address)
+                { entries.index_unchecked(unique++) = entry; }
+                else { entries.index_unchecked(unique - 1u) = entry; }
+            }
+            entries.resize(unique);
+            set_llvm_jit_unwind_entry_bounds(entries, functions);
         }
 
         class uwvm_llvm_jit_code_range_listener final : public ::llvm::JITEventListener
@@ -5475,7 +5497,7 @@ namespace uwvm2::runtime::lib
         {
             if(module_id >= g_runtime.modules.size()) { return true; }
             auto const* caller{g_runtime.modules.index_unchecked(module_id).runtime_module};
-            return caller == nullptr || caller->memory_policy.check_tags;
+            return caller == nullptr || caller->memory_policy.check_tags();
         }
 
 #if !defined(UWVM_DISABLE_LOCAL_IMPORTED_WASIP1) && defined(UWVM_IMPORT_WASI_WASIP1)
@@ -8108,8 +8130,8 @@ namespace uwvm2::runtime::lib
 
             details::runtime_state_signature signature{};
             signature.kind = details::runtime_state_kind::full;
-            signature.memtag_execution_disabled = !::uwvm2::uwvm::wasm::storage::module_policy::global.check_tags.value_or(
-                ::uwvm2::uwvm::wasm::storage::wasm_parameter.memory_policy.check_tags);
+            signature.memtag_execution_mode = static_cast<::std::uint_least8_t>(::uwvm2::uwvm::wasm::storage::module_policy::global.memtag.value_or(
+                ::uwvm2::uwvm::wasm::storage::wasm_parameter.memory_policy.mode));
             signature.runtime_compiler = static_cast<::std::uint_least32_t>(runtime_mode::global_runtime_compiler);
             signature.runtime_mode = static_cast<::std::uint_least32_t>(runtime_mode::global_runtime_mode);
 #if defined(UWVM_RUNTIME_LLVM_JIT) && defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD)
@@ -8728,6 +8750,26 @@ namespace uwvm2::runtime::lib
             runtime_llvm_jit_full_pipeline_kind pipeline{};
             ::llvm::CodeGenOptLevel codegen_opt_level{};
             ::uwvm2::utils::container::u8string_view policy_name{};
+            [[nodiscard]] constexpr bool uses_debug_session_budget() const noexcept
+            { return policy_name == ::uwvm2::utils::container::u8string_view{u8"session:debug", 13uz}; }
+        };
+
+        inline constexpr ::std::size_t native_ir_instruction_budget{100000uz};
+        struct runtime_llvm_jit_native_ir_size
+        {
+            ::std::size_t largest_function{}, total{};
+            explicit runtime_llvm_jit_native_ir_size(::llvm::Module const& module) noexcept
+            {
+                for(auto const& function : module)
+                {
+                    ::std::size_t instructions{};
+                    for(auto const& block : function) { instructions += block.size(); }
+                    largest_function = (::std::max)(largest_function, instructions);
+                    total += instructions;
+                }
+            }
+            [[nodiscard]] bool exceeds_debug_budget() const noexcept
+            { return largest_function > native_ir_instruction_budget || total > native_ir_instruction_budget * 10uz; }
         };
 
         [[nodiscard]] inline constexpr runtime_llvm_jit_full_materialize_strategy
@@ -8743,7 +8785,8 @@ namespace uwvm2::runtime::lib
         [[nodiscard]] inline constexpr runtime_llvm_jit_full_materialize_strategy
             resolve_runtime_llvm_jit_full_materialize_strategy(::llvm::CodeGenOptLevel default_level,
                 ::uwvm2::uwvm::runtime::runtime_mode::module_translation_policy const& translation,
-                [[maybe_unused]] ::llvm::Module const* debug_module = nullptr) noexcept
+                [[maybe_unused]] ::llvm::Module const* debug_module = nullptr,
+                [[maybe_unused]] ::uwvm2::runtime::checkpoint::compilation_profile const* candidate_profile = nullptr) noexcept
         {
             // Resolve the final full-JIT materialization policy. Full-specific options win, then general JIT policy, then default.
             namespace runtime_mode = ::uwvm2::uwvm::runtime::runtime_mode;
@@ -8841,7 +8884,10 @@ namespace uwvm2::runtime::lib
 # endif
                 auto debug_pipeline{runtime_llvm_jit_full_pipeline_kind::none};
 # if defined(__linux__) && defined(__x86_64__)
-                if(g_runtime.checkpoint_profile && g_runtime.checkpoint_profile->purpose() ==
+                // A replacement engine can have a different purpose from the
+                // paused generation that currently owns the debug session.
+                auto const profile{candidate_profile != nullptr ? candidate_profile : g_runtime.checkpoint_profile.get()};
+                if(profile != nullptr && profile->purpose() ==
                     ::uwvm2::runtime::checkpoint::compilation_purpose::observe_values)
                 { debug_pipeline = runtime_llvm_jit_full_pipeline_kind::debug_local_ssa; }
 # endif
@@ -9183,11 +9229,10 @@ namespace uwvm2::runtime::lib
             ::uwvm2::utils::container::vector<::uwvm2::utils::container::u8string> const& host_target_attribute_storage,
             ::llvm::CodeGenOptLevel codegen_opt_level,
             bool debug_session_native_budget,
-            ::std::size_t native_ir_instruction_budget,
             ::uwvm2::utils::container::u8string_view module_name,
             ::std::size_t partition_index,
             bool verify_llvm_jit_ir,
-            ::uwvm2::utils::container::u8string& object_output,
+            ::std::unique_ptr<::llvm::MemoryBuffer>& object_output,
             runtime_llvm_jit_parallel_object_emit_failure_state& failure_state,
             ::uwvm2::runtime::llvm_jit_cache::cache_context const& cache_context,
             ::uwvm2::runtime::llvm_jit_cache::cache_policy const& cache_policy) noexcept
@@ -9290,18 +9335,8 @@ namespace uwvm2::runtime::lib
                 // The shared module has already completed its resolved IR pipeline.
                 // This budget changes native backend work only, never the optimized IR,
                 // safepoints, typed packets, source-step deadlines or explicit policies.
-                ::std::size_t maximum_function_ir_instructions{};
-                ::std::size_t partition_ir_instructions{};
-                for(auto const& function: *module)
-                {
-                    ::std::size_t function_ir_instructions{};
-                    for(auto const& block: function) { function_ir_instructions += block.size(); }
-                    maximum_function_ir_instructions = (::std::max)(maximum_function_ir_instructions, function_ir_instructions);
-                    partition_ir_instructions += function_ir_instructions;
-                }
-                auto const native_budget_applied{debug_session_native_budget &&
-                    (maximum_function_ir_instructions > native_ir_instruction_budget ||
-                     partition_ir_instructions > native_ir_instruction_budget * 10uz)};
+                runtime_llvm_jit_native_ir_size const size{*module};
+                auto const native_budget_applied{debug_session_native_budget && size.exceeds_debug_budget()};
                 auto const effective_codegen_opt_level{native_budget_applied ? ::llvm::CodeGenOptLevel::None : codegen_opt_level};
                 if(::uwvm2::uwvm::io::enable_runtime_log)
                 {
@@ -9312,8 +9347,8 @@ namespace uwvm2::runtime::lib
                         u8" debug-session-budget=", ::fast_io::mnp::cond(debug_session_native_budget, u8"yes", u8"no"),
                         u8" budget-revision=partition-max-and-total-optimized-ir-v2 threshold=", native_ir_instruction_budget,
                         u8" partition-threshold=", native_ir_instruction_budget * 10uz,
-                        u8" maximum-function-ir-instructions=", maximum_function_ir_instructions,
-                        u8" partition-ir-instructions=", partition_ir_instructions,
+                        u8" maximum-function-ir-instructions=", size.largest_function,
+                        u8" partition-ir-instructions=", size.total,
                         u8" base-codegen=", get_runtime_llvm_jit_codegen_opt_level_name(codegen_opt_level),
                         u8" effective-codegen=", get_runtime_llvm_jit_codegen_opt_level_name(effective_codegen_opt_level),
                         u8" fast-isel=", ::fast_io::mnp::cond(effective_codegen_opt_level == ::llvm::CodeGenOptLevel::None, u8"yes", u8"no"),
@@ -9342,8 +9377,7 @@ namespace uwvm2::runtime::lib
                 ::uwvm2::runtime::llvm_jit_cache::llvm_jit_object_cache object_cache{::std::move(partition_context), cache_policy};
                 if(auto cached{object_cache.getObject(module.get())})
                 {
-                    object_output = ::uwvm2::utils::container::u8string{
-                        llvm_jit_translate_details::get_uwvm_u8string_view(cached->getBuffer())};
+                    object_output = ::std::move(cached);
                     co_return;
                 }
 
@@ -9359,8 +9393,10 @@ namespace uwvm2::runtime::lib
                 pass_manager.run(*module);
                 object_cache.notifyObjectCompiled(module.get(), ::llvm::MemoryBufferRef{
                     ::llvm::StringRef{object_buffer.data(), object_buffer.size()}, module->getModuleIdentifier()});
-                object_output = ::uwvm2::utils::container::u8string{
-                    llvm_jit_translate_details::get_uwvm_u8string_view(::llvm::StringRef{object_buffer.data(), object_buffer.size()})};
+                object_output = ::llvm::MemoryBuffer::getMemBufferCopy(
+                    ::llvm::StringRef{object_buffer.data(), object_buffer.size()}, "uwvm2-llvm-jit-object");
+                if(object_output == nullptr)
+                { failure_state.failed.store(true, ::std::memory_order_release); }
             }
 # ifdef UWVM_CPP_EXCEPTIONS
             catch(...)
@@ -9379,11 +9415,10 @@ namespace uwvm2::runtime::lib
                                                    ::uwvm2::utils::container::vector<::uwvm2::utils::container::u8string> const& host_target_attribute_storage,
                                                    ::llvm::CodeGenOptLevel codegen_opt_level,
                                                    bool debug_session_native_budget,
-                                                   ::std::size_t native_ir_instruction_budget,
                                                    ::uwvm2::utils::container::u8string_view module_name,
                                                    bool verify_llvm_jit_ir,
                                                    ::std::size_t extra_compile_threads,
-                                                   ::uwvm2::utils::container::vector<::uwvm2::utils::container::u8string>& object_outputs,
+                                                   ::uwvm2::utils::container::vector<::std::unique_ptr<::llvm::MemoryBuffer>>& object_outputs,
                                                    ::std::size_t& defined_function_count,
                                                    ::uwvm2::runtime::llvm_jit_cache::cache_context const& cache_context,
                                                    ::uwvm2::runtime::llvm_jit_cache::cache_policy const& cache_policy) noexcept
@@ -9426,7 +9461,6 @@ namespace uwvm2::runtime::lib
                                                                           host_target_attribute_storage,
                                                                           codegen_opt_level,
                                                                           debug_session_native_budget,
-                                                                          native_ir_instruction_budget,
                                                                           module_name,
                                                                           task_index,
                                                                           verify_llvm_jit_ir,
@@ -9505,6 +9539,7 @@ namespace uwvm2::runtime::lib
                 ::llvm::CGSCCAnalysisManager cgscc_analysis_manager{};
                 ::llvm::ModuleAnalysisManager module_analysis_manager{};
                 auto const pipeline_opt_level{get_runtime_llvm_jit_pipeline_opt_level(codegen_opt_level)};
+                ::uwvm2::runtime::compiler::llvm_jit::expose_private_memtag_allocation_alignment(module);
                 ::llvm::PipelineTuningOptions pipeline_tuning_options{};
                 // LLVM 23.1 changed OptimizationLevel from a class (with
                 // getSpeedupLevel()) to an enum. We select only O0/O1/O2/O3,
@@ -9526,6 +9561,15 @@ namespace uwvm2::runtime::lib
                 ::llvm::PassBuilder pass_builder{::std::addressof(target_machine), pipeline_tuning_options,
                     ::std::nullopt, ::std::addressof(pass_instrumentation)};
                 details::register_runtime_llvm_jit_expanded_lane_unroll_policy(pass_builder);
+                if(module.getNamedMetadata("uwvm.memtag.extract"))
+                {
+                    // The balanced AOT pipeline uses O1. Its peephole hook
+                    // runs on complete SSA after SROA and before loop motion.
+                    pass_builder.registerPeepholeEPCallback([](::llvm::FunctionPassManager& passes, ::llvm::OptimizationLevel)
+                    {
+                        passes.addPass(::uwvm2::runtime::compiler::llvm_jit::memtag_projection_pass{});
+                    });
+                }
 
                 pass_builder.registerModuleAnalyses(module_analysis_manager);
                 pass_builder.registerCGSCCAnalyses(cgscc_analysis_manager);
@@ -9569,6 +9613,7 @@ namespace uwvm2::runtime::lib
                 }
             }
 
+            ::uwvm2::runtime::compiler::llvm_jit::fold_private_memtag_pointer_returns(module);
             ::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details::legalize_llvm_jit_native_vectors(module);
             if(verify_llvm_jit_ir)
             {
@@ -9878,9 +9923,7 @@ namespace uwvm2::runtime::lib
             auto const codegen_opt_level{full_materialize_strategy.codegen_opt_level};
             // Eligibility comes from the final resolved policy. Explicit full/general
             // overrides remain authoritative even inside an enabled debug session.
-            auto const debug_session_native_budget{full_materialize_strategy.policy_name ==
-                ::uwvm2::utils::container::u8string_view{u8"session:debug", 13uz}};
-            constexpr ::std::size_t native_ir_instruction_budget{100000uz};
+            auto const debug_session_native_budget{full_materialize_strategy.uses_debug_session_budget()};
             // Full materialization keeps optimization policy and codegen level together because some policies intentionally select a
             // lighter codegen level to reduce compile latency.
 
@@ -9920,7 +9963,7 @@ namespace uwvm2::runtime::lib
             // memory layouts as inline accesses. Aliases are resolved before hashing.
             auto cache_identity{::uwvm2::utils::container::u8string_ref_uwvm{::std::addressof(llvm_jit_cache_context.cache_key)}};
             ::fast_io::io::print(cache_identity, u8"|translation|", full_materialize_strategy.policy_name,
-                u8"|adm-mte-v1|", runtime_module->memory_policy.check_tags);
+                u8"|adm-mte-v2|", static_cast<unsigned>(runtime_module->memory_policy.mode));
             auto const memory_count{runtime_module->imported_memory_vec_storage.size()+runtime_module->local_defined_memory_vec_storage.size()};
             for(::std::size_t index{}; index != memory_count; ++index)
             {
@@ -10011,7 +10054,7 @@ namespace uwvm2::runtime::lib
             }
 #endif
 
-            ::uwvm2::utils::container::vector<::uwvm2::utils::container::u8string> parallel_object_outputs{};
+            ::uwvm2::utils::container::vector<::std::unique_ptr<::llvm::MemoryBuffer>> parallel_object_outputs{};
             ::std::size_t parallel_object_defined_function_count{};
             bool use_parallel_objects{};
             // Compile-time-only specialization. Each private native alias is
@@ -10147,7 +10190,6 @@ namespace uwvm2::runtime::lib
                                                            host_target_attribute_storage,
                                                            codegen_opt_level,
                                                            debug_session_native_budget,
-                                                           native_ir_instruction_budget,
                                                            ::uwvm2::utils::container::u8string_view{rec.module_name.data(), rec.module_name.size()},
                                                            true,
                                                            extra_materialize_threads,
@@ -10158,7 +10200,7 @@ namespace uwvm2::runtime::lib
                 {
                     use_parallel_objects = true;
                     ::std::size_t object_bytes{};
-                    for(auto const& object_output: parallel_object_outputs) { object_bytes += object_output.size(); }
+                    for(auto const& object_output: parallel_object_outputs) { object_bytes += object_output->getBufferSize(); }
                     llvm_jit_materialize_runtime_log_line(u8"object-emit-end module=\"",
                                                           rec.module_name,
                                                           u8"\" functions=",
@@ -10193,18 +10235,8 @@ namespace uwvm2::runtime::lib
             auto serial_codegen_opt_level{codegen_opt_level};
             if(debug_session_native_budget && !use_parallel_objects)
             {
-                ::std::size_t maximum_function_ir_instructions{};
-                ::std::size_t module_ir_instructions{};
-                for(auto const& function: *merged_module)
-                {
-                    ::std::size_t function_ir_instructions{};
-                    for(auto const& basic_block: function) { function_ir_instructions += basic_block.size(); }
-                    maximum_function_ir_instructions = (::std::max)(maximum_function_ir_instructions, function_ir_instructions);
-                    module_ir_instructions += function_ir_instructions;
-                }
-                auto const native_budget_applied{
-                    maximum_function_ir_instructions > native_ir_instruction_budget ||
-                    module_ir_instructions > native_ir_instruction_budget * 10uz};
+                runtime_llvm_jit_native_ir_size const size{*merged_module};
+                auto const native_budget_applied{size.exceeds_debug_budget()};
                 if(native_budget_applied)
                 {
                     serial_codegen_opt_level = ::llvm::CodeGenOptLevel::None;
@@ -10217,8 +10249,8 @@ namespace uwvm2::runtime::lib
                 llvm_jit_materialize_runtime_log_line(u8"object-serial-native-policy module=\"", rec.module_name,
                     u8"\" budget-revision=module-max-and-total-optimized-ir-v1 function-threshold=", native_ir_instruction_budget,
                     u8" module-threshold=", native_ir_instruction_budget * 10uz,
-                    u8" maximum-function-ir-instructions=", maximum_function_ir_instructions,
-                    u8" module-ir-instructions=", module_ir_instructions,
+                    u8" maximum-function-ir-instructions=", size.largest_function,
+                    u8" module-ir-instructions=", size.total,
                     u8" base-codegen=", get_runtime_llvm_jit_codegen_opt_level_name(codegen_opt_level),
                     u8" effective-codegen=", get_runtime_llvm_jit_codegen_opt_level_name(serial_codegen_opt_level),
                     u8" fast-isel=", ::fast_io::mnp::cond(serial_codegen_opt_level == ::llvm::CodeGenOptLevel::None, u8"yes", u8"no"),
@@ -10274,18 +10306,29 @@ namespace uwvm2::runtime::lib
                     return false;
                 }
             }
-#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
-            // A checkpoint publication uses its native entries, Wasm source and
-            // sealed plans after finalization. Keep a borrow until all symbol
-            // lookups and native ownership checks have finished.
-            auto* const checkpoint_ir{!use_parallel_objects && rec.llvm_jit_full_publication->checkpoint_profile ?
-                merged_module.get() : nullptr};
+            // Ordinary full AOT uses only the loaded object after resolving its
+            // entries. Checkpoint builds on constrained hosts also retire IR
+            // before the live world and a restored world must fit together.
+            bool const retire_serial_ir{
+#if defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD)
+                (!g_runtime.debug_pause_control && !rec.llvm_jit_full_publication->plan)
+#else
+                !rec.llvm_jit_full_publication->plan
 #endif
+#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
+                || static_cast<bool>(rec.llvm_jit_full_publication->checkpoint_profile)
+#endif
+            };
+            auto* const finalized_ir{!use_parallel_objects && retire_serial_ir ? merged_module.get() : nullptr};
             ::llvm::ExecutionEngine* raw_engine{};
             if(use_parallel_objects)
             {
-                // When objects were emitted externally, create an empty engine module that only hosts the MCJIT engine and object loader.
-                auto engine_module{::uwvm2::runtime::compiler::llvm_jit::fast_io_support::make_module(merged_module->getName(), *llvm_context_holder)};
+                // The engine owns only the loaded objects and its binding
+                // declarations. Release the compilation context and its
+                // interned IR data with the original module.
+                auto engine_context{::uwvm2::runtime::compiler::llvm_jit::fast_io_support::make_context()};
+                if(engine_context == nullptr) [[unlikely]] { return false; }
+                auto engine_module{::uwvm2::runtime::compiler::llvm_jit::fast_io_support::make_module(merged_module->getName(), *engine_context)};
                 if(engine_module == nullptr) [[unlikely]]
                 {
                     if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
@@ -10297,7 +10340,9 @@ namespace uwvm2::runtime::lib
                 set_llvm_module_target_triple_from_machine(*engine_module, *target_machine);
                 engine_module->setDataLayout(target_machine->createDataLayout());
                 if(!prepare_native_exception_imports(*engine_module)) [[unlikely]] { return false; }
+                llvm_jit_module_storage.native_exception_imports = {};
                 merged_module.reset();
+                llvm_context_holder = ::std::move(engine_context);
                 raw_engine = ::llvm::EngineBuilder(llvm_module_owner_t{engine_module.release()})
                                  .setEngineKind(::llvm::EngineKind::JIT)
                                  .setOptLevel(codegen_opt_level)
@@ -10410,15 +10455,12 @@ namespace uwvm2::runtime::lib
                 llvm_jit_materialize_runtime_log_line(u8"object-load-start module=\"", rec.module_name, u8"\" objects=", parallel_object_outputs.size());
                 for(::std::size_t object_index{}; object_index != parallel_object_outputs.size(); ++object_index)
                 {
-                    auto const& object_output{parallel_object_outputs.index_unchecked(object_index)};
-                    auto object_buffer{::llvm::MemoryBuffer::getMemBufferCopy(
-                        ::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details::get_llvm_string_ref(object_output),
-                        ::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details::get_llvm_string_ref(u8"uwvm2-llvm-jit-object"))};
+                    auto object_buffer{::std::move(parallel_object_outputs.index_unchecked(object_index))};
                     if(object_buffer == nullptr) [[unlikely]]
                     {
                         if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
                         {
-                            llvm_jit_materialize_error(u8"LLVM JIT object buffer creation failed for module=\"", rec.module_name, u8"\".");
+                            llvm_jit_materialize_error(u8"LLVM JIT object buffer missing for module=\"", rec.module_name, u8"\".");
                         }
                         return false;
                     }
@@ -10491,6 +10533,7 @@ namespace uwvm2::runtime::lib
                                                   u8"\" time=",
                                                   llvm_jit_materialize_runtime_log_now() - finalize_start_time);
 
+            auto const entry_resolve_start{llvm_jit_materialize_runtime_log_now()};
             auto const materialized_module_id{find_runtime_module_id_from_storage_ptr(runtime_module)};
             auto const import_func_count{runtime_module->imported_function_vec_storage.size()};
             rec.llvm_jit_local_entry_addresses.resize(local_func_count);
@@ -10586,6 +10629,8 @@ namespace uwvm2::runtime::lib
                     }
                 }
             }
+            llvm_jit_materialize_runtime_log_line(u8"entry-resolve-end module=\"", rec.module_name, u8"\" time=",
+                                                  llvm_jit_materialize_runtime_log_now() - entry_resolve_start);
             if(!rec.llvm_jit_debug_full_typed_entry_targets.empty())
             {
                 // No debug-full call may observe a missing typed implementation.
@@ -10677,15 +10722,22 @@ namespace uwvm2::runtime::lib
             // [record-owned complete engine/context] Every symbol resolved before
             // any diagnostic range/entry is committed. The listener's engine borrow
             // remains valid across this owner move and is detached by commit.
+            auto const entry_publish_start{llvm_jit_materialize_runtime_log_now()};
+            auto code_ranges{g_runtime.llvm_jit_code_ranges};
+            auto native_ranges{g_runtime.llvm_jit_native_function_ranges};
+            auto unwind_entries{g_runtime.llvm_jit_unwind_entries};
             pending_code_ranges.commit(
-                [](::std::uintptr_t begin, ::std::uintptr_t size) noexcept { record_llvm_jit_code_range(begin, size); },
-                [](::std::uintptr_t begin, ::std::uintptr_t size) noexcept { record_llvm_jit_native_function_range(begin, size); });
+                [&](::std::uintptr_t begin, ::std::uintptr_t size) noexcept { append_llvm_jit_range(code_ranges, begin, size); },
+                [&](::std::uintptr_t begin, ::std::uintptr_t size) noexcept { append_llvm_jit_range(native_ranges, begin, size); });
             // Owned integers/strings are moved only after actual engine adoption
             // and complete symbol resolution; no LLVM/ObjectFile borrow escapes.
             rec.llvm_jit_full_publication->native_provenance =
                 pending_code_ranges.take_debug_full_capture(current_runtime_generation());
             for(auto const& clone: gc_private_clones)
-            { record_llvm_jit_unwind_entry(materialized_module_id,clone.function_index,clone.loaded_address,false,clone.wrapper_entry); }
+            {
+                append_llvm_jit_unwind_entry(unwind_entries, materialized_module_id, clone.function_index,
+                                             clone.loaded_address, false, clone.wrapper_entry);
+            }
             if(materialized_module_id != ::std::numeric_limits<::std::size_t>::max())
             {
                 for(::std::size_t local_index{}; local_index != local_func_count; ++local_index)
@@ -10693,8 +10745,9 @@ namespace uwvm2::runtime::lib
                     auto const function_index{import_func_count + local_index};
                     auto const typed_address{rec.llvm_jit_local_entry_addresses.index_unchecked(local_index)};
                     auto const raw_address{rec.llvm_jit_local_raw_entry_addresses.index_unchecked(local_index)};
-                    if(typed_address != 0u) { record_llvm_jit_unwind_entry(materialized_module_id, function_index, typed_address, false); }
-                    record_llvm_jit_unwind_entry(materialized_module_id, function_index, raw_address, true, typed_address != 0u);
+                    if(typed_address != 0u)
+                    { append_llvm_jit_unwind_entry(unwind_entries, materialized_module_id, function_index, typed_address, false); }
+                    append_llvm_jit_unwind_entry(unwind_entries, materialized_module_id, function_index, raw_address, true, typed_address != 0u);
                 }
             }
 #if defined(UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF) && UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF == 1
@@ -10706,10 +10759,21 @@ namespace uwvm2::runtime::lib
                     // [safe] The code publication owns this engine/FDE and the
                     // listener committed its exact actual relocated function size.
                     auto const& clone{private_binding->loaded_[index]};
-                    record_llvm_jit_unwind_entry(private_binding->module_id_, import_func_count + clone.local_index, clone.begin, false);
+                    append_llvm_jit_unwind_entry(unwind_entries, private_binding->module_id_, import_func_count + clone.local_index,
+                                                 clone.begin, false);
                 }
-                private_binding->commit_original_retirement();
             }
+#endif
+            merge_llvm_jit_code_ranges(code_ranges);
+            sort_llvm_jit_native_function_ranges(native_ranges);
+            sort_llvm_jit_unwind_entries(unwind_entries, native_ranges);
+            g_runtime.llvm_jit_code_ranges = ::std::move(code_ranges);
+            g_runtime.llvm_jit_native_function_ranges = ::std::move(native_ranges);
+            g_runtime.llvm_jit_unwind_entries = ::std::move(unwind_entries);
+            llvm_jit_materialize_runtime_log_line(u8"entry-publish-end module=\"", rec.module_name, u8"\" time=",
+                                                  llvm_jit_materialize_runtime_log_now() - entry_publish_start);
+#if defined(UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF) && UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF == 1
+            if(private_binding != nullptr) { private_binding->commit_original_retirement(); }
 #endif
             for(::std::size_t local_index{}; local_index != rec.llvm_jit_debug_full_typed_entry_targets.size(); ++local_index)
             {
@@ -10724,16 +10788,14 @@ namespace uwvm2::runtime::lib
             if(rec.llvm_jit_full_publication->checkpoint_profile &&
                !checkpoint_root_generation_publication_bridge::seal_actual_full(rec)) { return false; }
 #endif
-#if defined(__linux__) && (defined(__arm__) || defined(__i386__))
-            if(checkpoint_ir != nullptr && rec.llvm_jit_full_publication->engine->removeModule(checkpoint_ir))
+            if(finalized_ir != nullptr && rec.llvm_jit_full_publication->engine->removeModule(finalized_ir))
             {
-                // MCJIT retains the loaded object, relocations, code and unwind
-                // registration independently. Drop the compiler IR before a
-                // restored world has to fit next to this live debug session.
+                // MCJIT owns its relocated object and unwind registration
+                // independently of the IR. All consumers now use native entry
+                // addresses or copied metadata and the context remains owned.
                 llvm_jit_module_storage.native_exception_imports = {};
-                ::uwvm2::runtime::compiler::llvm_jit::fast_io_support::module_deleter{}(checkpoint_ir);
+                ::uwvm2::runtime::compiler::llvm_jit::fast_io_support::module_deleter{}(finalized_ir);
             }
-#endif
             rec.llvm_jit_ready = true;
             if(materialized_module_id != ::std::numeric_limits<::std::size_t>::max() && materialized_module_id < g_runtime.defined_func_cache.size())
             {
@@ -11957,7 +12019,7 @@ namespace uwvm2::runtime::lib
 # if defined(UWVM_RUNTIME_UWVM_INTERPRETER)
                 ::uwvm2::runtime::compiler::uwvm_int::optable::compile_option opt{};
                 opt.curr_wasm_id = module_id;
-                opt.execute_memtag = rec.runtime_module->memory_policy.check_tags;
+                opt.execute_memtag = rec.runtime_module->memory_policy.check_tags();
 # endif
                 // Resolve split sizing through the selected backend. A combined binary must make the same scheduling decision as the
                 // corresponding pure-backend binary rather than selecting an adapter at preprocessing time.
@@ -12139,7 +12201,7 @@ namespace uwvm2::runtime::lib
                         }
                         ::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::compile_option llvm_jit_opt{};
                         llvm_jit_opt.curr_wasm_id = module_id;
-                        llvm_jit_opt.execute_memtag = rec.runtime_module->memory_policy.check_tags;
+                        llvm_jit_opt.execute_memtag = rec.runtime_module->memory_policy.check_tags();
                         llvm_jit_opt.compilation_mode = ::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::llvm_jit_compilation_mode::full;
 # if defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD)
                         llvm_jit_opt.emit_debug_safe_points = static_cast<bool>(g_runtime.debug_pause_control);
@@ -14526,43 +14588,14 @@ namespace uwvm2::runtime::lib
             auto& code_ranges{transaction.prepared_code_ranges};
             auto& native_ranges{transaction.prepared_native_function_ranges};
             transaction.pending_ranges->commit(
-                [&](::std::uintptr_t begin, ::std::uintptr_t size) noexcept
-                {
-                    if(begin != 0u && size != 0u && size <= UINTPTR_MAX - begin)
-                    { code_ranges.push_back({begin, begin + size}); }
-                },
-                [&](::std::uintptr_t begin, ::std::uintptr_t size) noexcept
-                {
-                    if(begin != 0u && size != 0u && size <= UINTPTR_MAX - begin)
-                    { native_ranges.push_back({begin, begin + size}); }
-                });
+                [&](::std::uintptr_t begin, ::std::uintptr_t size) noexcept { append_llvm_jit_range(code_ranges, begin, size); },
+                [&](::std::uintptr_t begin, ::std::uintptr_t size) noexcept { append_llvm_jit_range(native_ranges, begin, size); });
             // This table stays private with its replacement engine until the
             // stopped-set commit publishes that exact same-ABI generation.
             transaction.native_provenance = transaction.pending_ranges->take_debug_full_capture(
                 transaction.expected_runtime_epoch);
-            ::std::sort(code_ranges.begin(), code_ranges.end(),
-                [](auto const& lhs, auto const& rhs) noexcept { return lhs.begin < rhs.begin; });
-            ::std::size_t merged{};
-            for(::std::size_t index{}; index != code_ranges.size(); ++index)
-            {
-                auto const range{code_ranges.index_unchecked(index)};
-                if(merged == 0u || range.begin > code_ranges.index_unchecked(merged - 1u).end)
-                { code_ranges.index_unchecked(merged++) = range; }
-                else if(range.end > code_ranges.index_unchecked(merged - 1u).end)
-                { code_ranges.index_unchecked(merged - 1u).end = range.end; }
-            }
-            code_ranges.resize(merged);
-            ::std::sort(native_ranges.begin(), native_ranges.end(),
-                [](auto const& lhs, auto const& rhs) noexcept
-                { return lhs.begin < rhs.begin || (lhs.begin == rhs.begin && lhs.end < rhs.end); });
-            ::std::size_t unique{};
-            for(::std::size_t index{}; index != native_ranges.size(); ++index)
-            {
-                auto const range{native_ranges.index_unchecked(index)};
-                if(unique == 0u || range.begin != native_ranges.index_unchecked(unique - 1u).begin)
-                { native_ranges.index_unchecked(unique++) = range; }
-            }
-            native_ranges.resize(unique);
+            merge_llvm_jit_code_ranges(code_ranges);
+            sort_llvm_jit_native_function_ranges(native_ranges);
 
             auto& entries{transaction.prepared_unwind_entries};
             auto const append_entry{[&](::std::uintptr_t entry, bool raw, bool wrapper) noexcept
@@ -14587,15 +14620,7 @@ namespace uwvm2::runtime::lib
             append_entry(transaction.native_entry_code_addresses[1u], true, true);
             append_entry(transaction.native_entry_code_addresses[2u], false, false);
             append_entry(transaction.native_entry_code_addresses[3u], true, true);
-            ::std::sort(entries.begin(), entries.end(),
-                [](auto const& lhs, auto const& rhs) noexcept { return lhs.address < rhs.address; });
-            for(auto& entry: entries)
-            {
-                auto const found{::std::lower_bound(native_ranges.begin(), native_ranges.end(), entry.address,
-                    [](auto const& range, auto address) noexcept { return range.begin < address; })};
-                entry.end = found != native_ranges.end() && found->begin == entry.address
-                    ? found->end : entry.address;
-            }
+            sort_llvm_jit_unwind_entries(entries, native_ranges);
             transaction.metadata_ready = true;
         }
 
@@ -14824,7 +14849,7 @@ namespace uwvm2::runtime::lib
 
             translator::compile_option option{};
             option.curr_wasm_id = transaction->module_id;
-            option.execute_memtag = runtime_module->memory_policy.check_tags;
+            option.execute_memtag = runtime_module->memory_policy.check_tags();
             option.compilation_mode = translator::llvm_jit_compilation_mode::full;
             option.emit_debug_safe_points = true;
             option.debug_compiled_function_generation = static_cast<::std::uint64_t>(generation + 1u);

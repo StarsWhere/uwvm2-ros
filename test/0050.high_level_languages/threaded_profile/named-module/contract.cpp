@@ -34,6 +34,13 @@ namespace threads=::uwvm2::runtime::wasm_threads;
 namespace ros=::uwvm2::uwvm::imported::ros;
 static_assert(sizeof(threads::threaded_llvm_ir_limits)==sizeof(::std::size_t));
 static_assert(sizeof(threads::threaded_llvm_module_limits)==2u*sizeof(::std::size_t));
+static_assert(sizeof(threads::threaded_llvm_limits)==3u*sizeof(::std::size_t));
+static_assert(::std::is_trivially_copyable_v<threads::threaded_llvm_limits>);
+static_assert(threads::threaded_llvm_limits{}.valid(128u));
+static_assert(threads::threaded_llvm_limits{.relocations=65536u}.valid(128u));
+static_assert(!threads::threaded_llvm_limits{.relocations=131072u}.valid(67108863u));
+static_assert(threads::threaded_llvm_limits{.relocations=131072u}.valid(67108864u));
+static_assert(!threads::threaded_llvm_limits{.relocations=SIZE_MAX}.valid(SIZE_MAX));
 static_assert(threads::threaded_llvm_ir_limits::maximum_blocks==262144u);
 static_assert(!::std::is_default_constructible_v<::uwvm2::uwvm::runtime::initializer::ThreadedChildWorld>);
 static_assert(!::std::is_default_constructible_v<::uwvm2::runtime::compiler::uwvm_int::threaded::engine>);
@@ -85,14 +92,17 @@ int main()
     for(auto legacy : legacy_budgets)
     {
         assert(detail::wasi_threads_parse_code_budget(legacy,code,full));
-        assert(code==536870912u && full.relocations==65536u);
+        assert(code==536870912u && full.relocations==131072u);
     }
+    assert(detail::wasi_threads_parse_code_budget(u8"128",code,full));
+    assert(code==128u && full.relocations==131072u);
     assert(detail::wasi_threads_parse_code_budget(u8"128,relocations=1",code,full));
     assert(code==128u && full.ir.instructions==1048576u && full.ir.blocks==262144u && full.relocations==1u);
     assert(detail::wasi_threads_parse_code_budget(u8"33554944:7:3,relocations=65537",code,full));
     assert(code==33554944u && full.ir.instructions==7u && full.ir.blocks==3u && full.relocations==65537u);
     constexpr ::uwvm2::utils::container::u8string_view invalid_relocations[]{
-        u8"33554943,relocations=65537",u8"128,relocations=0",u8"128,relocations=",u8"128,relocations=+1",
+        u8"33554943,relocations=65537",u8"67108863,relocations=131072",
+        u8"128,relocations=0",u8"128,relocations=",u8"128,relocations=+1",
         u8"128,relocations=-1",u8"128,relocations=18446744073709551616",u8"128,relocations=unlimited",
         u8"128,relocations=1,relocations=2",u8"128,",u8"128,unknown=1",u8"128::1,relocations=1"};
     for(auto argument : invalid_relocations)

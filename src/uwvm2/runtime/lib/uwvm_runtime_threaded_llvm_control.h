@@ -66,7 +66,7 @@
                 return;
             }
             auto* caller=e->child;auto const saved_function=e->function;auto const saved_crossing=e->cross_module;
-            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{callee->module_->memory_policy.check_tags};
+            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{callee->module_->memory_policy.check_tags()};
             e->child=callee;e->cross_module|=callee!=caller;
             using entry=void(UWVM2_RUNTIME_LLVM_JIT_RAW_ENTRY_PTR_ABI*)(::std::uintptr_t,::std::uintptr_t,::std::size_t,::std::uintptr_t,::std::size_t);
             auto const raw=callee->entries_[function-callee->imports_].raw;
@@ -383,7 +383,7 @@
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
         static constexpr char ros_poll_name[]{"uwvm.threaded.poll.ros.v1"},ros_enter_name[]{"uwvm.threaded.enter.ros.v1"};
 #endif
-        [[nodiscard]] bool add_control(::llvm::Module& module)
+        [[nodiscard]] bool add_control(::llvm::Module& module,bool plain_memory)
         {
             namespace emit=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
             for(auto const& global:module.globals())if(global.isThreadLocal())return false;
@@ -406,6 +406,11 @@
             bool const debug_function_boundaries{
                 admission.debug_observation() != ::uwvm2::runtime::wasm_threads::threaded_debug_observation::none &&
                 !admission.instruction_control()};
+            // ADM and tagged owners have separate region lowering. Keep
+            // their existing control placement while optimizing plain memory.
+            bool const place_cycle_checks{plain_memory &&
+                admission.debug_observation() == ::uwvm2::runtime::wasm_threads::threaded_debug_observation::none &&
+                !admission.instruction_control()};
             auto* poll_fn=declare(poll_name,poll_type,debug_function_boundaries?address(&poll):address(&cancellation_poll));
             auto* enter_fn=declare(enter_name,poll_type,debug_function_boundaries?address(&enter):address(&cancellation_enter));
             auto* leave_fn=declare("uwvm.threaded.leave.v1",leave_type,address(&leave));
@@ -414,7 +419,7 @@
             auto* ros_poll_type=::llvm::FunctionType::get(word,{word,word},false);
             auto* ros_leave_type=::llvm::FunctionType::get(::llvm::Type::getVoidTy(c),{word},false);
             auto* ros_poll_fn=declare(ros_poll_name,ros_poll_type,debug_function_boundaries?
-                address(&ros_control_probe<&poll>):address(&ros_control_probe<&cancellation_poll>));
+                address(&ros_control_probe<&poll>):address(&ros_cancellation_poll));
             auto* ros_enter_fn=declare(ros_enter_name,ros_poll_type,debug_function_boundaries?
                 address(&ros_control_probe<&enter>):address(&ros_control_probe<&cancellation_enter>));
             auto* ros_leave_fn=declare("uwvm.threaded.leave.ros.v1",ros_leave_type,address(&ros_control_leave));
@@ -478,7 +483,8 @@
                         if(call->isInlineAsm())
                         {
                             auto* a=::llvm::cast<::llvm::InlineAsm>(call->getCalledOperand());
-                            if(!a->getAsmString().empty()||a->getConstraintString()!="~{memory}")return false;
+                            if(!emit::is_threaded_scalar_move(*call) &&
+                               (!a->getAsmString().empty()||a->getConstraintString()!="~{memory}"))return false;
                             continue;
                         }
                         if(target!=nullptr&&target->isIntrinsic())
@@ -555,8 +561,35 @@
                     // sole continuing case; every other value takes stop_exit.
                     b.CreateSwitch(observed,stop_exit,1u)->addCase(::llvm::ConstantInt::get(word,0u),continued);
                 };
+                auto const cycle_blocks=place_cycle_checks ? cancellation_cycle_blocks(f) : decltype(cancellation_cycle_blocks(f)){};
+                // Some generated blocks already prohibit a stop point inside
+                // one Wasm operation. Retain existing placement if a chosen
+                // cycle entry falls in one of those blocks.
+                bool const check_cycles_only=place_cycle_checks && ::std::none_of(cycle_blocks.begin(),cycle_blocks.end(),[](auto const& site){
+                    auto const* end=site.first->getTerminator();
+                    return end->getMetadata("uwvm.threaded.scalar.bounds") || end->getMetadata("uwvm.gc.scalar.local.region");
+                });
                 for(auto* block:blocks)
                 {
+                    if(block->getTerminator()->getMetadata("uwvm.threaded.scalar.bounds"))
+                    {
+                        // This additional edge of one scalar's bounds check
+                        // only reads the live extent. Its original trap and
+                        // continuation still receive their original probes.
+                        if(block==&entry || !::llvm::isa<::llvm::CondBrInst>(block->getTerminator()))return false;
+                        unsigned extents{};
+                        for(auto& inst:*block)
+                        {
+                            if(auto* load=::llvm::dyn_cast<::llvm::LoadInst>(&inst))
+                            {
+                                if(load->getType()!=word || load->isVolatile() || load->getOrdering()!=::llvm::AtomicOrdering::Acquire)return false;
+                                ++extents;
+                            }
+                            else if(!::llvm::isa<::llvm::BinaryOperator,::llvm::CastInst,::llvm::ICmpInst,::llvm::CondBrInst>(inst))return false;
+                        }
+                        if(extents!=1u)return false;
+                        continue;
+                    }
                     if(block->getTerminator()->getMetadata("uwvm.gc.scalar.local.region")!=nullptr)
                     {
                         // One finite checked numeric instruction. No raw GC
@@ -571,6 +604,7 @@
                         continue;
                     }
                     bool const entry_block=block==::std::addressof(f.getEntryBlock());
+                    if(check_cycles_only && !entry_block && !cycle_blocks.contains(block))continue;
                     auto first=entry_block?body_begin->getIterator():block->getFirstInsertionPt();
                     if(first==block->end())return false;
                     probe(::std::addressof(*first),entry_block?entry_control:poll_control);
@@ -642,7 +676,7 @@
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
                    &&binding.address!=address(&publish_ros_provenance)
                    &&binding.address!=address(&ros_control_probe<&poll>)
-                   &&binding.address!=address(&ros_control_probe<&cancellation_poll>)
+                   &&binding.address!=address(&ros_cancellation_poll)
 #endif
                 )continue;
                 auto* target=module.getFunction(::uwvm2::runtime::compiler::llvm_jit::fast_io_support::ref(binding.name));
@@ -664,11 +698,12 @@
             return target!=nullptr&&target->isDeclaration()&&target->getFunctionType()==call.getFunctionType()&&
                 target->getCallingConv()==call.getCallingConv()?target:nullptr;
         }
-        [[nodiscard]] static bool prove_stop_cycles(::llvm::Module const& module)
+#include "uwvm_runtime_threaded_llvm_native_poll.h"
+        [[nodiscard]] static bool prove_stop_cycles(::llvm::Module const& module,native_poll_witnesses const& native_polls)
         {
-            // After the actual optimizer: remove blocks with real poll/enter
-            // calls. Kahn's algorithm must consume the remaining entire CFG,
-            // including unreachable / irreducible cycles, without recursion.
+            // Remove real checked calls and the exact acquire instructions
+            // inserted after optimization. Kahn must consume the remaining
+            // CFG, including unreachable and irreducible cycles.
             for(auto const& f:module)
             {
                 if(f.isDeclaration())continue;
@@ -676,7 +711,24 @@
                 for(auto const& block:f)
                 {
                     bool has_probe{};
-                    for(auto const& i:block)if(auto const* call=::llvm::dyn_cast<::llvm::CallInst>(&i))
+                    for(auto const& i:block)
+                    {
+                        if(auto const* load=::llvm::dyn_cast<::llvm::LoadInst>(&i))
+                            if(auto const it=native_polls.find(load);it!=native_polls.end())
+                            {
+                                auto const* cmp=::llvm::dyn_cast_or_null<::llvm::ICmpInst>(load->getNextNode());
+                                auto const* branch=::llvm::dyn_cast<::llvm::CondBrInst>(block.getTerminator());
+                                auto const* slow=it->second;
+                                auto const* zero=cmp ? ::llvm::dyn_cast<::llvm::ConstantInt>(cmp->getOperand(1u)) : nullptr;
+                                if(!load->isVolatile()||load->getOrdering()!=::llvm::AtomicOrdering::Acquire||
+                                   !load->getType()->isIntegerTy(8u)||!cmp||cmp->getPredicate()!=::llvm::CmpInst::ICMP_EQ||
+                                   cmp->getOperand(0u)!=load||!zero||!zero->isZero()||!branch||
+                                   branch->getCondition()!=cmp||branch->getSuccessor(1u)!=slow->getParent()||
+                                   fixed_call_target(*slow)==nullptr)return false;
+                                has_probe=true;
+                            }
+                        auto const* call=::llvm::dyn_cast<::llvm::CallInst>(&i);
+                        if(!call)continue;
                         if(auto const* target=fixed_call_target(*call))
                         {
                             auto const name=target->getName();
@@ -685,6 +737,7 @@
                             has_probe|=name==ros_poll_name||name==ros_enter_name;
 #endif
                         }
+                    }
                     if(!has_probe)nodes.push_back(&block);
                 }
                 ::llvm::DenseMap<::llvm::BasicBlock const*,::std::size_t> degree;

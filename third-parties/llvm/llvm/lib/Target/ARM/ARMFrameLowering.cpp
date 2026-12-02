@@ -346,7 +346,8 @@ bool ARMFrameLowering::hasFPImpl(const MachineFunction &MF) const {
     return true;
 
   // Frame pointer required for use within this function.
-  return (RegInfo->hasStackRealignment(MF) || MFI.hasVarSizedObjects() ||
+  return (MF.getInfo<ARMFunctionInfo>()->hasTailCCStackCall() ||
+          RegInfo->hasStackRealignment(MF) || MFI.hasVarSizedObjects() ||
           MFI.isFrameAddressTaken());
 }
 
@@ -362,6 +363,12 @@ bool ARMFrameLowering::isFPReserved(const MachineFunction &MF) const {
 /// add/sub sp brackets around call sites.  Returns true if the call frame is
 /// included as part of the stack frame.
 bool ARMFrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
+  // Normal calls to callee-pop guaranteed-tail functions must use a dynamic
+  // call frame so unwinding across any subsequent cross-arity tail call
+  // restores the caller's steady-state SP.
+  if (MF.getInfo<ARMFunctionInfo>()->hasTailCCStackCall())
+    return false;
+
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   unsigned CFSize = MFI.getMaxCallFrameSize();
   // It's not always a good idea to include the call frame as part of the
@@ -1394,10 +1401,10 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
           .add(predOps(ARMCC::AL));
   }
 
-  // If the frame has variable sized objects then the epilogue must restore
-  // the sp from fp. We can assume there's an FP here since hasFP already
-  // checks for hasVarSizedObjects.
-  if (MFI.hasVarSizedObjects())
+  // If the frame has variable sized objects or dynamic callee-pop call frames
+  // then the epilogue must restore the sp from fp. We can assume there's an FP
+  // here since hasFP already checks both conditions.
+  if (MFI.hasVarSizedObjects() || AFI->hasTailCCStackCall())
     AFI->setShouldRestoreSPFromFP(true);
 }
 
@@ -2805,7 +2812,10 @@ bool ARMFrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
   // Every normal return must release callee-popped arguments, including an
   // early return that never enters the callee-save region. Shrink wrapping
   // currently emits no epilogue on that path and would leave SP unbalanced.
-  if (MF.getInfo<ARMFunctionInfo>()->getArgumentStackToRestore() != 0)
+  // Likewise keep the full FP-backed frame active around normal TailCC stack
+  // calls.
+  if (MF.getInfo<ARMFunctionInfo>()->getArgumentStackToRestore() != 0 ||
+      MF.getInfo<ARMFunctionInfo>()->hasTailCCStackCall())
     return false;
 
   // For CMSE entry functions, we want to save the FPCXT_NS immediately
@@ -2905,7 +2915,8 @@ void ARMFrameLowering::determineCalleeSaves(MachineFunction &MF,
   // instruction.
   // FIXME: It will be better just to find spare register here.
   if (AFI->isThumb2Function() &&
-      (MFI.hasVarSizedObjects() || RegInfo->hasStackRealignment(MF)))
+      (MFI.hasVarSizedObjects() || AFI->hasTailCCStackCall() ||
+       RegInfo->hasStackRealignment(MF)))
     SavedRegs.set(ARM::R4);
 
   // If a stack probe will be emitted, spill R4 and LR, since they are

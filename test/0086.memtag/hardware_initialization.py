@@ -108,7 +108,7 @@ def main():
                         if engine == 'aot':
                             command += ['--runtime-llvm-jit-cache-path', 'disable']
                         if not checked:
-                            command += ['--wasm-policy-single', 'main', 'runtime.memtag-checks', 'off']
+                            command += ['--wasm-policy-single', 'main', 'runtime.memtag', 'unchecked']
                         command += ['--run', str(file)]
                         done = subprocess.run(command, capture_output=True, timeout=90)
                         log = (done.stdout + done.stderr).decode('utf8', 'replace')

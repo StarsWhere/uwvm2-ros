@@ -192,6 +192,36 @@ template <typename Visit>
             reservation::outer_guard(default_linear_memory_page_size_bytes(), result.os_page), u8").");
         return false;
     }
+#if defined(UWVM_RUNTIME_LLVM_JIT)
+    if constexpr(reservation::host_bits == 32u)
+    {
+        namespace mode = ::uwvm2::uwvm::runtime::runtime_mode;
+        if(!mmap_reservation_pool_specified && !mmap_reservation_participants && !result.reserve_restore_peer && !result.live_predecessor &&
+           mode::global_runtime_mode == mode::runtime_mode_t::full_compile &&
+           mode::global_runtime_compiler == mode::runtime_compiler_t::llvm_jit_only)
+        {
+            // LLVM materializes native code while the guest mappings are live.
+            // Give it address space out of the automatic pool before distributing
+            // optional growth. ARM materialization can still exhaust its address
+            // space with a 1 GiB guest reservation. Keep at least 1.5 GiB of
+            // the default 2 GiB pool for non-guest mappings when the minima fit.
+            constexpr reservation::bytes_type aot_headroom{reservation::bytes_type{3} << 29u};
+            auto const required{budget.bytes - census.shares[0].remaining.bytes};
+            auto const optional{budget.bytes > aot_headroom ? budget.bytes - aot_headroom : 0u};
+            auto const planning_bytes{(::std::max)(required, optional)};
+            if(planning_bytes < budget.bytes)
+            {
+                census = reservation::census{{planning_bytes, false}};
+                if(!visit(collect) || !census.fits_minimum()) { return false; }
+                if(::uwvm2::uwvm::io::show_verbose)
+                {
+                    verbose_info(u8"initializer: automatic AOT mmap budget (available_bytes=", budget.bytes,
+                                 u8", guest_planning_bytes=", planning_bytes, u8", headroom_bytes=", budget.bytes-planning_bytes, u8").");
+                }
+            }
+        }
+    }
+#endif
     result.share = census.common_share();
     return true;
 }

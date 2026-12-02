@@ -59,7 +59,7 @@ effective limits and each defined memory's resolved tag backend. [Production upd
 | `init.element-expressions` | Total expression-form entries in all element segments of one module. The process default is 1,048,576. Index-form entries borrow parser storage. |
 | `init.allocation-bytes` | Initial backing bytes per locally defined memory or table, at most the process `initializer allocation-bytes` ceiling. Applies to the defining module and to restored extents. |
 | `runtime.memory-pages` | `MIN` or `MIN:MAX` in the defined memory’s Wasm pages. Each count is a nonnegative decimal `size_t`, with `MAX >= MIN`. |
-| `runtime.memtag-checks` | `on` (default) or `off`. The accessing module controls ordinary pointer/allocation-tag comparisons, including access through imports. |
+| `runtime.memtag` | `checked` and `unchecked` select module access checks. `on` and `no` select default tag storage for the module's local WasmMTE definitions. Implicit checks and tag storage are enabled by default. |
 | `runtime.memtag-backend` | `auto` (default), `software`, `arm-mte`, `x86-mtt`. Supplies the backend for tagged memories defined by this module. |
 | `runtime.interpreter.loop-unwind`, `runtime.interpreter.delay-local`, `runtime.interpreter.instruction-reorder` | `on` or `off` for the corresponding compiled interpreter optimization. |
 | `runtime.interpreter.loop-unwind-max-size` | Nonnegative decimal maximum loop body size in Wasm bytes. |
@@ -75,13 +75,17 @@ uwvm2-ros \
   --wasm-policy-group sensors parser.custom-page-sizes on \
   --wasm-policy-group sensors init.local-defined-memories 2 \
   --wasm-policy-group-add-module sensors camera \
-  --wasm-policy-single camera runtime.memtag-checks off \
+  --wasm-policy-single camera runtime.memtag unchecked \
   --wasm-policy-memory-backend camera 0 software \
   --wasm-preload-library camera.wasm camera \
   --run app.wasm
 ```
 
 Here `camera` must define an MTE memory at local definition index zero. The index excludes imports. The per-memory choice overrides the owner's module default. All aliases share the owner's backend, tag field and allocation state. The calling module still masks addresses, checks bounds and executes explicit tag and zeroing operations when ordinary comparisons are off. Another module can check tags on the same memory.
+
+`--wasm-policy-memory camera 0 runtime.memtag no` turns off storage on that definition. Use `on` to override an inherited `no`. Global, group and single-module storage settings apply to the definitions owned by the selected modules. They follow the same precedence as access settings. The per-memory override has the highest precedence for storage. Every import and re-export follows the defining owner's storage policy.
+
+A scope can specify one storage setting and one access setting. The initializer checks each memory after resolving imports and rejects a disabled owner reached by an explicit `checked` or `unchecked` request. An implicit check applies wherever the resolved owner stores tags. Explicit access policies on other memories can coexist in the same VM.
 
 WasmMTE needs at least four ADM bits. New software owners use the highest four guest pointer bits. A full snapshot records the field. A restored owner keeps any saved four-bit field inside its ADM bits, including when the receiving VM selects Arm hardware. For memory64 with 16 ADM bits, the saved start can be 48 through 60.
 
@@ -114,7 +118,7 @@ The global **scope** applies settings across Wasm modules. Individual Wasm globa
 
 A tagged load or store uses the original pointer in two ways. WasmADM masks its ignored high bits to obtain the dynamic offset. WasmMTE extracts the logical tag from the owner's four-bit field in the original pointer and compares it with the allocation tag of each 16-byte granule touched. With synchronous checking and the default crash action, a pointer tagged zero accessing a granule tagged `0xA` faults before it reads or writes the data.
 
-A module built without tag instrumentation can forward a tagged pointer to another module that shares the owner. The interface must carry the complete `i32` or `i64` value, including the tag. Setting `runtime.memtag-checks off` for the forwarding module preserves this pointer ABI. The receiving module applies its own access policy when it dereferences the pointer.
+A module built without tag instrumentation can forward a tagged pointer to another module that shares the owner. The interface must carry the complete `i32` or `i64` value, including the tag. Setting `runtime.memtag unchecked` for the forwarding module preserves this pointer ABI. The receiving module applies its own access policy when it dereferences the pointer.
 
 For an ordinary 4 GiB memory32, `0xA0001234` is byte offset `0xA0001234`. For a tagged memory32 with four ignored bits, the same pointer carries tag `0xA` and dynamic offset `0x1234`. Its dynamic address domain is 256 MiB. Passing offsets between these two layouts requires an interface that accounts for their different meanings.
 

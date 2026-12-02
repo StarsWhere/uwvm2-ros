@@ -140,12 +140,12 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
             auto const* e=world_->module(expected_module);auto const* a=world_->module(actual.module);
             if(!e||!a)return false;
             auto const ei=type_index(*e,expected),ai=type_index(*a,actual.type);
-            if(ei>UINT32_MAX||ai>UINT32_MAX)return false;
-            // Heap identity and declared function subtyping matter even when
-            // the flattened ABI happens to be equal. Never compare just the
-            // reference carrier bytes or module-local type indices.
-            return storage::gc_object_store::canonical_function_type_matches(
-                a->gc_store.get(),static_cast<::std::uint32_t>(ai),e->gc_store.get(),static_cast<::std::uint32_t>(ei));
+            if(ei==SIZE_MAX||ai==SIZE_MAX)return false;
+            // GC-off modules may have only structural function signatures.
+            // Reuse the linker's matching rules, including rich heap identity
+            // when either module declares recursive types.
+            return ::uwvm2::uwvm::runtime::initializer::details::wasm1_function_type_matches_at_locations(
+                expected,actual.type,{e,ei},{a,ai});
         }
         [[nodiscard]] bool reference_target(storage::gc_reference const& reference,target& out) const noexcept
         {
@@ -319,7 +319,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
                 {host_results_.data(),out},{host_parameters_.data(),in},caller.cross_module||caller.module!=target.module,target.module)};
             if(result==threads::host_dispatch_status::group_stopped) { return fail(status::cancelled); }
             if(result!=threads::host_dispatch_status::returned) { return fail(status::host_denied); }
-            if(lease.cancellation().stop_requested()) { return fail(status::cancelled); }
+            if(lease.stop_requested()) { return fail(status::cancelled); }
             value_top_=base;out=0;
             for(::std::size_t i{};i<results;++i)
             {
@@ -501,7 +501,39 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
         [[nodiscard]] bool floating(unsigned op) noexcept;
         [[nodiscard]] bool raise(threads::ThreadedGroup::ChildLease&,::std::uint64_t) noexcept;
         [[nodiscard]] bool throw_tag(threads::ThreadedGroup::ChildLease&,::std::size_t) noexcept;
-        [[nodiscard]] bool step(threads::ThreadedGroup::ChildLease&, instruction const&) noexcept;
+        [[nodiscard]] bool step(threads::ThreadedGroup::ChildLease&, instruction const&, activation&, bound_module&) noexcept;
+        // A prepared world pins the program and the fixed activation storage.
+        // A tail call can replace the function without changing the depth.
+        [[nodiscard]] bool run_frame(threads::ThreadedGroup::ChildLease& lease) noexcept
+        {
+            auto const depth{call_top_};
+            auto& frame{calls_[depth-1uz]};
+            auto const module{frame.module}, function{frame.function};
+            auto& bound{modules_[module]};
+            auto const& instance{*bound.program.instance};
+            auto const& source{bound.program.functions[function-instance.imported_function_vec_storage.size()]};
+            ::std::span<instruction const> const code{source.instructions.data(),source.instructions.size()};
+            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{instance.memory_policy.check_tags()};
+            result_.module=module;
+            result_.function=function;
+            do
+            {
+                if(frame.pc>=code.size()) { return fail(status::invariant_failure); }
+                auto const& ins{code[frame.pc++]};
+                result_.wasm_offset=ins.offset;
+                if(execute_memtag_ && (::uwvm2::extension::memtag::asynchronous_requested() || ::uwvm2::extension::memtag::logging_requested()))
+                {
+                    ::uwvm2::runtime::memtag::deferred::boundary(module,function,source.expression_offset(ins.offset),
+                        ::uwvm2::runtime::memtag::deferred::draining_opcode(ins.primary_opcode())?1u:0u);
+                }
+                if(lease.stop_requested()) { return fail(status::cancelled); }
+                if(!lease.debug_safepoint(threads::debug_stop_site::before_instruction,module,function,ins.offset,frame.pc-1u))
+                { return fail(lease.stop_requested()?status::cancelled:status::invariant_failure); }
+                if(!step(lease,ins,frame,bound)) { return false; }
+            }
+            while(call_top_==depth && frame.module==module && frame.function==function && result_.normal());
+            return true;
+        }
         [[nodiscard]] status prepare(::uwvm2::validation::error::code_validation_error_impl&);
     public:
         engine(engine const&)=delete;engine& operator=(engine const&)=delete;
@@ -594,7 +626,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
             ::uwvm2::runtime::memtag::deferred::entry_scope memtag_delivery{};
             if(execute_memtag_ && !memtag_delivery.enter()) { return {status::resource_limit}; }
             clear_activation();result_={};last_grow_={};
-            if(lease.cancellation().stop_requested()) { result_.code=status::cancelled;return result_; }
+            if(lease.stop_requested()) { result_.code=status::cancelled;return result_; }
             ::std::size_t offset{};
             for(auto i{type->parameter.begin};i!=type->parameter.end;++i)
             {
@@ -610,21 +642,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
             {
                 while(call_top_ && result_.normal())
                 {
-                    auto& frame{calls_[call_top_-1uz]};auto const* instance{world_->module(frame.module)};
-                    ::uwvm2::extension::memtag::scoped_access_checks tag_checks{instance->memory_policy.check_tags};
-                    auto const& source_function{modules_[frame.module].program.functions[frame.function-instance->imported_function_vec_storage.size()]};
-                    auto const& code{source_function.instructions};
-                    result_.module=frame.module;result_.function=frame.function;
-                    if(frame.pc>=code.size()) { static_cast<void>(fail(status::invariant_failure));break; }
-                    auto const& ins{code[frame.pc++]};result_.wasm_offset=ins.offset;
-                    if(execute_memtag_ && (::uwvm2::extension::memtag::asynchronous_requested() || ::uwvm2::extension::memtag::logging_requested()))
-                    { ::uwvm2::runtime::memtag::deferred::boundary(frame.module,frame.function,source_function.expression_offset(ins.offset),
-                        ::uwvm2::runtime::memtag::deferred::draining_opcode(ins.primary_opcode())?1u:0u); }
-                    if(lease.cancellation().stop_requested()) { static_cast<void>(fail(status::cancelled));break; }
-                    if(!lease.debug_safepoint(threads::debug_stop_site::before_instruction,
-                        frame.module,frame.function,ins.offset,frame.pc-1u))
-                    {static_cast<void>(fail(lease.cancellation().stop_requested()?status::cancelled:status::invariant_failure));break;}
-                    if(!step(lease,ins)) { break; }
+                    if(!run_frame(lease)) { break; }
                 }
             }
             memtag_delivery.finish();
@@ -639,6 +657,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
                 case status::trap_allocation:category=crash::category::memtag;reason="managed memory allocation rejected";break;
                 case status::trap_memtag:category=crash::category::memtag;reason="memory tag mismatch";break;
                 case status::trap_memory:reason="memory access out of bounds";break;
+                case status::trap_signature:reason="function type mismatch";break;
                 case status::trap_divide_by_zero:reason="integer divide by zero";break;
                 case status::trap_integer_overflow:reason="integer overflow";break;
                 case status::trap_invalid_conversion:reason="invalid conversion to integer";break;

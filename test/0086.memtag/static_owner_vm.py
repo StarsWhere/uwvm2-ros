@@ -74,7 +74,7 @@ def main():
                            "--wasm-policy-global", "parser.memory64", "on","--wasm-preload-library",str(cohort/"owner.wasm"),"owner",
                            "--wasm-preload-library",str(cohort/"alias.wasm"),"alias"]
                 if disabled:
-                    command.extend(['--wasm-policy-global', 'runtime.memtag-checks', 'off'])
+                    command.extend(['--wasm-policy-global', 'runtime.memtag', 'unchecked'])
                 command += ["--run", str(cohort/"main.wasm")]
                 result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
                 (cohort / f"{engine}.log").write_bytes(result.stdout)

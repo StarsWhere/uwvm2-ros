@@ -65,6 +65,9 @@
 # include <type_traits>
 # include <utility>
 # include <vector>
+# if defined(__GLIBC__)
+#  include <malloc.h>
+# endif
 // macro
 # include <uwvm2/utils/macro/push_macros.h>
 # include <uwvm2/uwvm/utils/ansies/uwvm_color_push_macro.h>
@@ -1241,6 +1244,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         return false;
     }
 
+    inline void reclaim_full_compiler_heap() noexcept
+    {
+#if defined(__GLIBC__) && defined(UWVM_RUNTIME_LLVM_JIT)
+        if(::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compiler ==
+           ::uwvm2::uwvm::runtime::runtime_mode::runtime_compiler_t::llvm_jit_only)
+        {
+            // The CLI has finished compiling its initial graph. Return unused
+            // compiler heap pages before running or launching the guests.
+            static_cast<void>(::malloc_trim(0u));
+        }
+#endif
+    }
+
     /**
      * @brief Execute preloaded start sections and the selected main entry using the full backend.
      * @details Runtime storage and imports are already initialized. Eager compilation is cached across these entries.
@@ -1282,6 +1298,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                     ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL));
                 ::fast_io::fast_terminate();
             }
+            reclaim_full_compiler_heap();
         }
         using start_section_t = ::uwvm2::parser::wasm::standard::wasm1::features::start_section_storage_t;
         // Preloaded Wasm modules are instances too: run each actual start section once, in preload order.
@@ -1394,6 +1411,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         // construction, actual parent active once, private table-view refresh,
         // then native launch. No ordinary module-start/command runs here.
         if(!runtime::full_compile_prepare_host_api()) { return completion; }
+        reclaim_full_compiler_heap();
         if(signal)
         {
             completion.prelaunch_signal_code = signal->pending_before_launch();
@@ -2578,12 +2596,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             auto const& file{::uwvm2::uwvm::wasm::storage::active_execute_wasm()};
             using start_section = ::uwvm2::parser::wasm::standard::wasm1::features::start_section_storage_t;
             auto const& start{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<start_section>(file.wasm_module_storage.wasm_binfmt_ver1_storage.sections)};
-            // Active segments are initialized once before opening the manager.
-            // A start-section handoff has a different execution contract; reject.
-            if(start.sec_span.sec_begin != nullptr || !owned_full_prepared ||
-               !::uwvm2::uwvm::wasm::storage::preloaded_wasm.empty())
+            bool const has_start{start.sec_span.sec_begin != nullptr};
+            if(!owned_full_prepared || !::uwvm2::uwvm::wasm::storage::preloaded_wasm.empty())
             {
-                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] production update profile requires a single owned module without a start section");
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] production update profile requires a single owned module");
                 return static_cast<int>(retval::parameter_error);
             }
             update::configuration config{options::update_public_key, options::update_contract, options::update_scope};
@@ -2620,7 +2636,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                 ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] production update configuration refused: ", static_cast<unsigned>(configured));
                 return static_cast<int>(retval::parameter_error);
             }
-            if(!apply_active_segments_or_report(file.module_name)) [[unlikely]]
+            // A supported Start was consumed under the manager's cold fence,
+            // after applying its active segments. Other modules initialize here.
+            if(!has_start && !apply_active_segments_or_report(file.module_name)) [[unlikely]]
             {
                 ::uwvm2::runtime::diagnostic::crash::crash_unless_stable_exit();
                 return static_cast<int>(::uwvm2::runtime::diagnostic::crash::exit_status());
@@ -2648,7 +2666,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                         {
                             auto const index{static_cast<::std::size_t>(ex->storage.func_idx)};
                             auto const imports{found->second.imported_function_vec_storage.size()};
-                            if(index <= UINT32_MAX && index >= imports && index - imports < found->second.local_defined_function_vec_storage.size())
+                            if(index <= UINT32_MAX && index >= imports && index - imports < found->second.local_defined_function_vec_storage.size() &&
+                               !(has_start && index == start.start_idx))
                             {
                                 auto const* type{found->second.local_defined_function_vec_storage.index_unchecked(index - imports).function_type_ptr};
                                 auto bytes{[](auto const& values, ::std::uint32_t& size) noexcept
@@ -2690,8 +2709,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             entry_config.entry_admitted = ::std::addressof(admitted);
             auto execute_entry{[&]() noexcept
             {
-                runtime::full_compile_and_run_main_module(file.module_name, entry_config);
-                if(runtime::guest_exit::last.requested) { entry_code = static_cast<int>(runtime::guest_exit::last.code & 255u); }
+                // A pure reactor can select its already-consumed initializer as
+                // the default entry. A distinct exported command runs once.
+                if(!(has_start && entry_config.entry_function_index == start.start_idx))
+                {
+                    runtime::full_compile_and_run_main_module(file.module_name, entry_config);
+                    if(runtime::guest_exit::last.requested) { entry_code = static_cast<int>(runtime::guest_exit::last.code & 255u); }
+                }
                 finished.store(true, ::std::memory_order_release);
             }};
             ::fast_io::native_thread worker{}, debugger_worker{};

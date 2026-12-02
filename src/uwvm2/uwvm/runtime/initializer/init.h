@@ -3566,7 +3566,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
         [[nodiscard]] inline bool configure_owner_addressing(
             ::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t& record,
-            ::uwvm2::utils::container::u8string_view module_name, bool caller_checks = true,
+            ::uwvm2::utils::container::u8string_view module_name,
+            ::uwvm2::extension::memtag::module_memory_policy caller_policy,
             ::std::optional<unsigned> saved_tag_start = {}) noexcept;
 
         template<bool Fallible = false, typename Memory>
@@ -3742,9 +3743,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             return locate_linked_function_type_in_context(world, pointer, owner);
         }
 
-        template <initialization_purpose Purpose>
-        inline bool wasm1_function_type_equal_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
-                                             ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
+        inline bool wasm1_function_type_equal_at_locations(
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual,
+            linked_function_type_location expected_owner, linked_function_type_location actual_owner) noexcept
         {
             if(expected == actual) { return true; }
             if(expected == nullptr || actual == nullptr) { return false; }
@@ -3769,8 +3771,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
             using owned = ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_owned_signature_t;
             using view = ::uwvm2::validation::standard::wasm3::core3_signature_view<owned>;
-            auto const expected_owner{locate_linked_function_type_in_context(world, expected)};
-            auto const actual_owner{locate_linked_function_type_in_context(world, actual)};
             auto const rich_view{[](linked_function_type_location location) noexcept -> view
             {
                 if(location.module == nullptr) { return {}; }
@@ -3827,6 +3827,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             return true;
         }
 
+        template <initialization_purpose Purpose>
+        inline bool wasm1_function_type_equal_in_context(initialization_context<Purpose>& world,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
+        {
+            if(expected == actual) { return true; }
+            return wasm1_function_type_equal_at_locations(expected, actual,
+                locate_linked_function_type_in_context(world, expected),
+                locate_linked_function_type_in_context(world, actual));
+        }
+
         inline bool wasm1_function_type_equal(::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
                                              ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
         {
@@ -3837,18 +3848,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         // Function import admission uses actual <= expected (Core 3 defined-type
         // matching), independently of the exact ABI identity used by tags and
         // replacement. Do not reduce a recursive declaration to carrier bytes.
-        template <initialization_purpose Purpose>
-        [[nodiscard]] inline bool wasm1_function_type_matches_in_context(initialization_context<Purpose>& world,
+        [[nodiscard]] inline bool wasm1_function_type_matches_at_locations(
             ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
-            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual,
+            linked_function_type_location expected_location, linked_function_type_location actual_location) noexcept
         {
             if(expected == nullptr || actual == nullptr) { return false; }
-            // [retained module type arrays] respective one-past bounds
-            // [safe                       ] unsafe (one-past)
-            // ^^ expected/actual: borrowed signatures. Location recovery checks
-            // exact element identity without subtracting unrelated pointers.
-            auto const expected_location{locate_linked_function_type_in_context(world, expected)};
-            auto const actual_location{locate_linked_function_type_in_context(world, actual)};
             auto const has_recursive_declaration{[](linked_function_type_location location) noexcept
             {
                 return location.module != nullptr &&
@@ -3920,7 +3925,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 // outer identity cannot become equivalent through projection.
                 if(!lossless_legacy_declaration) { return false; }
             }
-            return wasm1_function_type_equal_in_context(world, expected, actual);
+            return wasm1_function_type_equal_at_locations(expected, actual, expected_location, actual_location);
+        }
+
+        template <initialization_purpose Purpose>
+        [[nodiscard]] inline bool wasm1_function_type_matches_in_context(initialization_context<Purpose>& world,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
+        {
+            return wasm1_function_type_matches_at_locations(expected, actual,
+                locate_linked_function_type_in_context(world, expected),
+                locate_linked_function_type_in_context(world, actual));
         }
 
         [[nodiscard]] inline bool wasm1_function_type_matches(
@@ -5849,7 +5864,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             using table_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::table_section_storage_t<Fs...>;
             using memory_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::memory_section_storage_t<Fs...>;
             using global_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::global_section_storage_t<Fs...>;
-            using export_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::export_section_storage_t<Fs...>;
             using element_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::element_section_storage_t<Fs...>;
             using code_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::code_section_storage_t<Fs...>;
             using data_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::data_section_storage_t<Fs...>;
@@ -5862,7 +5876,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             auto const& tablesec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<table_section_storage_t>(module_storage.sections)};
             auto const& memorysec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<memory_section_storage_t>(module_storage.sections)};
             auto const& globalsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<global_section_storage_t>(module_storage.sections)};
-            auto const& exportsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<export_section_storage_t>(module_storage.sections)};
             auto const& elemsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<element_section_storage_t>(module_storage.sections)};
             auto const& codesec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<code_section_storage_t>(module_storage.sections)};
             auto const& datasec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<data_section_storage_t>(module_storage.sections)};
@@ -6883,7 +6896,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 {
                     auto const local_defined_memory_limit_override{resolve_configured_local_defined_memory_limit(module_memory_limit_override, memory_idx, module_pages)};
                     // A private reconstruction inherits the accepted parent owner, including indexed overrides.
-                    auto const effective_limits{source_owners ? source_owners->local_defined_memory_vec_storage.index_unchecked(memory_idx).effective_limits :
+                    auto const* source_record{source_owners ?
+                        ::std::addressof(source_owners->local_defined_memory_vec_storage.index_unchecked(memory_idx)) : nullptr};
+                    auto const effective_limits{source_record ? source_record->effective_limits :
                         limit_pages_to_memory_domain(memory_type, resolve_effective_runtime_memory_limits_in_context(
                             world, memory_type.limits, local_defined_memory_limit_override.limits, u8"local-defined", memory_idx))};
 
@@ -6916,8 +6931,18 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     rec.memory_type_ptr = ::std::addressof(memory_type);
                     rec.memory.custom_page_size_log2 = ::uwvm2::extension::adm::page_shift(memory_type);
                     rec.effective_limits = effective_limits;
-                    rec.backend = ::uwvm2::uwvm::wasm::storage::module_policy::resolve_backend(
-                        world.current_module(), memory_idx, out.memory_policy.backend);
+                    rec.maintain_tags = source_record ? source_record->maintain_tags : out.memory_policy.store_tags_by_default;
+                    rec.backend = source_record ? source_record->backend : out.memory_policy.backend;
+                    if(!source_record)
+                    {
+                        namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
+                        if(auto const* settings{policy::find_owner_override(world.current_module(), memory_idx)})
+                        {
+                            if(!::uwvm2::extension::memtag::is_tagged_memory(memory_type)) { initializer_metadata_failure<Purpose>(); }
+                            rec.maintain_tags = settings->store_tags.value_or(rec.maintain_tags);
+                            rec.backend = settings->tag_backend.value_or(rec.backend);
+                        }
+                    }
 
                     auto const runtime_page_size_bytes{linear_memory_page_size_bytes_from_log2(rec.memory.custom_page_size_log2)};
                     emit_local_memory_init_verbose_in_context(world, u8"construct record done", memory_idx, memory_type.limits, rec.effective_limits, runtime_page_size_bytes);
@@ -6942,7 +6967,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         {
                             initialize_native_memory(rec.memory, rec.effective_limits, out.imported_memory_vec_storage.size() + memory_idx,
                                                      wasm_memory_is_shared(memory_type), wasm_memory_is_address64(memory_type));
-                            if(!configure_owner_addressing(rec, world.current_module(), out.memory_policy.check_tags)) { exit_invalid_runtime_configuration(); }
+                            if(!configure_owner_addressing(rec, world.current_module(), out.memory_policy)) { exit_invalid_runtime_configuration(); }
                             report_mmap_owner(rec.memory, memory_type.limits, world.current_module(), memory_idx);
                         }
                     }
@@ -6953,45 +6978,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 }
             }
 
-            // Declared refs for wasm1.1 `ref.func` validation. This mirrors the standard validator's export/global/element collection.
+            // The parser already merged function-reference declarations.
+            // Keep the runtime list ordered for the emitters' membership checks.
+            out.declared_ref_funcidx_vec_storage.clear();
+            if(!elemsec.declared_refs.words.empty())
             {
-                out.declared_ref_funcidx_vec_storage.clear();
-                auto append_declared_ref{[&](::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 func_idx)
+                using wasm_u32 = ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32;
+                auto const function_count{out.imported_function_vec_storage.size() + out.local_defined_function_vec_storage.size()};
+                for(::std::size_t i{}; i != function_count; ++i)
                 {
-                    for(auto const declared_idx: out.declared_ref_funcidx_vec_storage)
+                    auto const index{static_cast<wasm_u32>(i)};
+                    if(elemsec.declared_refs.contains(index,true))
                     {
-                        if(declared_idx == func_idx) { return; }
+                        grow_initializer_records(world, out.declared_ref_funcidx_vec_storage);
+                        out.declared_ref_funcidx_vec_storage.push_back_unchecked(index);
                     }
-                    grow_initializer_records(world, out.declared_ref_funcidx_vec_storage);
-                    out.declared_ref_funcidx_vec_storage.push_back_unchecked(func_idx);
-                }};
-                auto collect_const_expr_refs{[&](auto const& expr)
-                {
-                    for(auto const& op: expr.opcodes)
-                    {
-                        if(op.opcode == static_cast<::uwvm2::parser::wasm::standard::wasm1::opcode::op_basic>(0xD2u))
-                        {
-                            append_declared_ref(op.storage.ref_func_idx);
-                        }
-                    }
-                }};
-
-                for(auto const& exp: exportsec.exports)
-                {
-                    if(exp.exports.type == ::uwvm2::parser::wasm::standard::wasm1::type::external_types::func)
-                    {
-                        append_declared_ref(exp.exports.storage.func_idx);
-                    }
-                }
-
-                for(auto const& local_global: globalsec.local_globals) { collect_const_expr_refs(local_global.expr); }
-                for(auto const& expr: tablesec.initializers) { collect_const_expr_refs(expr); }
-
-                for(auto const& elem: elemsec.elems)
-                {
-                    auto const& elem_segment{elem.storage.segment};
-                    for(auto const func_idx: elem_segment.vec_funcidx) { append_declared_ref(func_idx); }
-                    for(auto const& expr: elem_segment.vec_expr) { collect_const_expr_refs(expr); }
                 }
             }
 

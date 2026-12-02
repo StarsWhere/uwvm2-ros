@@ -231,6 +231,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             static constexpr unsigned maximum_count{2u * sizeof(::std::uint32_t)};
             [[nodiscard]] static constexpr bool supports(Address input, Address bytes) noexcept
             { return bytes && bytes <= granule_size*maximum_count && !((input | bytes) & (granule_size-1u)); }
+            // Each byte of this slice covers one complete committed data granule.
+            [[nodiscard]] static short_allocation_tags from_committed_slice(::std::span<::std::uint8_t> tags) noexcept
+            {
+                if(tags.empty() || tags.size()>maximum_count) { return {nullptr,0u}; }
+                return {tags.data(),tags.size()};
+            }
             [[nodiscard]] explicit operator bool() const noexcept { return tags_ != nullptr; }
             [[nodiscard]] bool matches(::std::uint8_t expected) const noexcept
             {
@@ -284,33 +290,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         static constexpr ::std::size_t allocation_vector_tags{768u}, access_vector_tags{1536u};
 
         // The caller proved a nonempty range of private, full-byte tags.
-        [[nodiscard,gnu::always_inline]] access_result check_allocation_tags(access_result result, ::std::size_t first,
-            ::std::size_t count) const noexcept requires (!Shared)
+        [[nodiscard,gnu::always_inline]] static ::std::size_t matching_private_tags(
+            ::std::uint8_t const* tags, ::std::size_t count, ::std::uint8_t expected) noexcept requires (!Shared)
         {
-            auto const* tags{tags_+first};
-            auto const expected{result.pointer_tag};
             ::std::size_t matched{};
             if(count <= short_allocation_tags::halfword_pair_count)
             {
-                matched = count == 1u ? static_cast<::std::size_t>(*tags == expected) :
-                                       matching_pair<::std::uint16_t>(tags,count,expected);
-                if(matched != count) [[unlikely]] { return mismatch(result,first+matched,tags[matched]); }
-                return result;
+                return count == 1u ? static_cast<::std::size_t>(*tags == expected) :
+                                    matching_pair<::std::uint16_t>(tags,count,expected);
             }
             if(count >= 16u)
             {
-                auto const initial{tags[0]};
-                if(initial != expected) [[unlikely]] { return mismatch(result,first,initial); }
+                if(tags[0] != expected) [[unlikely]] { return 0u; }
                 if constexpr(software_x86::has_vector_kernels)
                 {
                     if(count >= allocation_vector_tags && software_x86::host_features.avx2)
                     {
                         matched = software_x86::matching_vector_prefix(tags,count,expected);
-                        if(matched == count) { return result; }
+                        if(matched == count) { return matched; }
                         // The prefix ends at a known bad lane or the first
                         // unchecked tail byte. Inspect just that byte to decide.
-                        auto const actual{tags[matched]};
-                        if(actual != expected) [[unlikely]] { return mismatch(result,first+matched,actual); }
+                        if(tags[matched] != expected) [[unlikely]] { return matched; }
                         ++matched;
                     }
                 }
@@ -319,13 +319,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
                 {
                     auto const step{matching_four_words(tags+matched,32u,repeated)};
                     matched += step;
-                    if(step != 32u) [[unlikely]] { return mismatch(result,first+matched,tags[matched]); }
+                    if(step != 32u) [[unlikely]] { return matched; }
                 }
                 if(count-matched >= 16u)
                 {
-                    matched += matching_four_words(tags+matched,count-matched,repeated);
-                    if(matched != count) [[unlikely]] { return mismatch(result,first+matched,tags[matched]); }
-                    return result;
+                    return matched+matching_four_words(tags+matched,count-matched,repeated);
                 }
             }
             auto const tail{count-matched};
@@ -333,6 +331,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             else if(tail >= 8u) { matched += matching_pair<::std::uint64_t>(tags+matched,tail,expected); }
             else if(tail >= 4u) { matched += matching_pair<::std::uint32_t>(tags+matched,tail,expected); }
             else if(tail >= 2u) { matched += matching_pair<::std::uint16_t>(tags+matched,tail,expected); }
+            return matched;
+        }
+
+        [[nodiscard,gnu::always_inline]] access_result check_allocation_tags(access_result result, ::std::size_t first,
+            ::std::size_t count) const noexcept requires (!Shared)
+        {
+            auto const* tags{tags_+first};
+            auto const matched{matching_private_tags(tags,count,result.pointer_tag)};
             if(matched != count) [[unlikely]] { return mismatch(result,first+matched,tags[matched]); }
             return result;
         }
@@ -461,6 +467,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         }
 
     public:
+        // The native caller has proved the complete shadow interval against
+        // the owner's acquired data length and excludes concurrent tag writes.
+        [[nodiscard]] static bool matches_committed_private_tags(::std::span<::std::uint8_t const> tags,
+            ::std::uint8_t expected) noexcept requires (!Shared)
+        {
+            return tags.empty() || matching_private_tags(tags.data(),tags.size(),expected) == tags.size();
+        }
+
         // Bind a lifecycle instruction's bounds proof to its actual view and
         // length. Recoloring the pointer preserves both interval endpoints.
         class allocation_range

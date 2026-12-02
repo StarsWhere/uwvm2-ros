@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <span>
 #include <uwvm2/extension/memtag/allocation_neighborhood.h>
 
 namespace mt=uwvm2::extension::memtag;
@@ -20,6 +21,31 @@ static void check_word(mt::allocation_neighborhood const& policy,
 
 int main()
 {
+    // Cover empty, one-sided, overlapping byte positions and the two tail
+    // bytes. Garbage above a tag nibble has the same scalar interpretation.
+    for(unsigned left_bits=0;left_bits<32u;++left_bits)
+    for(unsigned right_bits=0;right_bits<32u;++right_bits)
+    for(unsigned color=0;color<16u;++color)
+    {
+        mt::allocation_neighborhood policy{mt::address_width::i64};
+        std::array<std::uint8_t,5> left{},right{};
+        unsigned allowed=0xfffeu;
+        for(unsigned i=0;i<5u;++i)
+        {
+            if(left_bits & (1u<<i)) { left[i]=static_cast<std::uint8_t>(0x80u+color+i); }
+            if(right_bits & (1u<<i)) { right[i]=static_cast<std::uint8_t>(0x30u+color+3u*i); }
+            allowed &= ~(1u<<(left[i]&15u));
+            allowed &= ~(1u<<(right[i]&15u));
+        }
+        policy.forbid_tags(std::span<const std::uint8_t,5>{left},std::span<const std::uint8_t,5>{right});
+        std::array<unsigned char,15> ordered{};
+        unsigned count{};
+        for(unsigned i=1;i<=15u;++i)
+            if(allowed & (1u<<i)) { ordered[count++]=static_cast<unsigned char>(i); }
+        for(unsigned rank=0;rank<count;++rank)
+            check_word(policy,ordered,count,((rank+1u)*65536u-1u)/count);
+    }
+
     // Spread each whitelist across both halves of the four-bit palette.
     for(unsigned count=1;count<=15;++count)
     {

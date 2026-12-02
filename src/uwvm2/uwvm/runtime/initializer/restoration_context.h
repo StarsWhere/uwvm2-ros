@@ -505,7 +505,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 namespace mt=::uwvm2::extension::memtag;
                 namespace ml=::uwvm2::runtime::checkpoint::memory_layout;
                 if(!ml::valid(layout_word,address_bits,tag_bits) || ml::ignored_bits(layout_word) != declaration.adm_bits ||
-                    (tag_bits != 0u) != declaration.memtag || !image.valid(address_bits,tag_bits,bytes) || image.tags.size()>maximum_native_bytes-bytes ||
+                    (tag_bits != 0u) != actual.stores_memory_tags() || !image.valid(address_bits,tag_bits,bytes) || image.tags.size()>maximum_native_bytes-bytes ||
                     image.records.size()/mt::checkpoint_extent_bytes >
                         (maximum_native_bytes-bytes-image.tags.size())/mt::managed_allocations::bytes_per_extent) { return false; }
                 ::std::uint64_t last_end{}; bool seen{};
@@ -552,7 +552,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             chunk.bytes.data(), chunk.bytes.size());
                     }
                     auto const saved_tag_start{tag_bits ? ::std::optional<unsigned>{ml::tag_start(layout_word)} : ::std::nullopt};
-                    if(!details::configure_owner_addressing(actual, name, module->memory_policy.check_tags, saved_tag_start) ||
+                    if(!details::configure_owner_addressing(actual, name, module->memory_policy, saved_tag_start) ||
                        ml::encode(memory.memtag_shadow) != layout_word) { return false; }
                     if(tag_bits!=0u)
                     {

@@ -1580,16 +1580,8 @@ namespace details
 
                 auto const runtime_module_ptr{local_func_storage.runtime_module_ptr};
                 if(runtime_module_ptr == nullptr) [[unlikely]] { runtime_storage_bug(); }
-                bool declared{};
-                for(auto const declared_function_index: runtime_module_ptr->declared_ref_funcidx_vec_storage)
-                {
-                    if(declared_function_index == function_index)
-                    {
-                        declared = true;
-                        break;
-                    }
-                }
-                if(!declared) [[unlikely]]
+                auto const& declared{runtime_module_ptr->declared_ref_funcidx_vec_storage};
+                if(!::std::binary_search(declared.begin(), declared.end(), function_index)) [[unlikely]]
                 {
                     // [caller-saved opcode/prefix] immediate bytes ... | code_end
                     // [dispatch-proven byte, where present       ] | one-past is not dereferenced

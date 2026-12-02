@@ -1054,7 +1054,7 @@ Explicit Linux CLI SIGINT/SIGTERM delivery to the Source-owned WASI pipe; separa
 [--wasi-threads] <max-active> <max-spawns> <native-stack-bytes> <per-child-storage> <per-child-code[:llvm-ir-instructions[:llvm-basic-blocks]][,relocations=N]> <shared-memory-bytes>
 ```
 
-Select WASI Threads. Both counts accept unlimited. Stack bytes include guards. Code-budget suffixes set LLVM instruction and basic-block limits per module (defaults 1048576 and 262144, maxima 4194304 and 1048576) and relocations per ELF object (default 65536, charged 512 bytes each).
+Select WASI Threads. Both counts accept unlimited. Stack bytes include guards. Code-budget suffixes set LLVM instruction and basic-block limits per module (defaults 1048576 and 262144, maxima 4194304 and 1048576). The default ELF relocation limit is 131072. An explicit count above 65536 requires 512 code bytes per requested relocation.
 
 ## `--wasip1-allow-overlapping-mount-paths`
 
@@ -1919,6 +1919,15 @@ Bind a Wasm module name to one policy group. Membership is independent of WASI.
 ```
 
 Select the tag backend for one local memory definition of its owner module.
+
+## `--wasm-policy-memory`
+
+```text
+[--wasm-policy-memory] <module> <local-definition-index> runtime.memtag <on|no>
+```
+
+Override tag storage for one local WasmMTE definition. All imports and
+re-exports use the defining owner's policy.
 
 ## `--wasm-policy-single`
 

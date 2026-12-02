@@ -379,7 +379,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::memtag
         auto apply = [&](::std::span<::std::byte> data) noexcept
         {
             return mt::execute_operation<false,Address,Shared>(descriptor.operation,arguments,data,
-                mt::shadow_view<Address,Shared>{nullptr,0u,0u},[]() noexcept { return 0u; });
+                mt::shadow_view<Address,Shared>{nullptr,0u,0u},[]() noexcept { return 0u; },
+                static_cast<Address>(memory.memtag_shadow.address_mask()));
         };
         return {.operation = descriptor.zeroes_memory ? details::with_snapshot(memory,apply) : apply({})};
     }
@@ -400,6 +401,50 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::memtag
             return mt::allocation_details::try_short_private_transition<Operation>(memory.memtag_shadow.allocation_directory(),
                 input,length,data,(*make_view)(data.size()),buffered_entropy,value);
         });
+    }
+
+    // The ordinary AOT emitter admits only a local, stable software memory64
+    // with 16 ignored bits and its tag in the high nibble. The declared minimum
+    // stays committed across growth and restore. A window beyond it borrows the
+    // current data length and prepared shadow from this same owner. Each shadow
+    // byte in the prefix covers a full granule, including both ends of the window.
+    template<::uwvm2::extension::memtag::opcode Operation, typename Memory>
+    [[nodiscard,gnu::always_inline]] inline bool try_short_adm16_private_allocation(
+        Memory const& memory, ::std::uint64_t input, ::std::uint64_t length,
+        ::std::size_t minimum, ::std::uint64_t& value) noexcept
+    {
+        namespace mt=::uwvm2::extension::memtag;
+        using view_type=mt::shadow_view<::std::uint64_t,false>;
+        static_assert(Memory::can_mmap);
+        constexpr auto geometry{mt::make_tag_geometry(mt::address_width::i64,16u,60u)};
+        using tags_type=view_type::short_allocation_tags;
+        if(!tags_type::supports(input,length)) { return false; }
+        auto const address{input & geometry.address_mask};
+        constexpr bool needs_neighbors{Operation!=mt::opcode::activate && Operation!=mt::opcode::release};
+        constexpr ::std::size_t granule_bytes{mt::granule_size}, neighbor_count{mt::allocation_details::reach};
+        constexpr auto right{needs_neighbors ? neighbor_count*granule_bytes : 0u};
+        // The 48-bit address and bounded length cannot overflow. Prove the
+        // whole window once before deriving either the central or adjacent tags.
+        auto const end{address+length+right};
+        if constexpr(needs_neighbors) { if(address < right) { return false; } }
+        auto bytes{minimum};
+        if(end>minimum)
+        {
+            bytes=memory.memory_length_p->load(::std::memory_order_acquire);
+            if(end>bytes || bytes>memory.memtag_shadow.prepared_memory_bytes()) { return false; }
+        }
+        auto* const shadow{static_cast<::std::uint8_t*>(memory.memtag_shadow.tag_data())};
+        if(!shadow) { return false; }
+        auto* const center{shadow+static_cast<::std::size_t>(address/granule_bytes)};
+        auto const count{static_cast<::std::size_t>(length/granule_bytes)};
+        auto const tags{tags_type::from_committed_slice({center,count})};
+        ::std::span<::std::uint8_t const> neighbors{};
+        if constexpr(needs_neighbors)
+        { neighbors={center-neighbor_count,count+2u*neighbor_count}; }
+        auto const view{view_type{shadow,bytes/granule_bytes,bytes,nullptr,nullptr,geometry.address_mask,geometry.start_bit}};
+        auto buffered_entropy{[] [[gnu::always_inline]] (auto&& accept) noexcept { return try_buffered_allocation_entropy_if(accept); }};
+        return mt::allocation_details::transition_in_short_window<Operation>(memory.memtag_shadow.allocation_directory(),
+            input,length,::std::span<::std::byte>{memory.memory_begin,bytes},view,address,tags,neighbors,buffered_entropy,value);
     }
 
     // Compiled private lifecycle instructions carry a fixed opcode and two
@@ -460,12 +505,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::memtag
     }
 
     template<bool Enabled, ::std::unsigned_integral Address, bool Shared, typename Memory,
-        typename Random=decltype(&next_random_tag)>
+        typename Random=decltype(&next_random_tag), typename Operation=::uwvm2::extension::memtag::opcode>
     [[nodiscard]] inline execution_result<Address> execute(
-        Memory const& memory, ::uwvm2::extension::memtag::opcode operation,
+        Memory const& memory, Operation selected,
         ::std::span<Address const> arguments,Random random_source=&next_random_tag) noexcept
     {
         namespace mt = ::uwvm2::extension::memtag;
+        mt::opcode const operation{selected};
         using view_type = mt::shadow_view<Address,Shared>;
         execution_result<Address> result{};
         auto const* descriptor{mt::find_instruction(static_cast<::std::uint32_t>(operation))};
@@ -528,7 +574,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::memtag
                         return memory.memtag_shadow.template with_shared_tag_lease<Shared,true>([&]() noexcept
                         {
                             return mt::transition_allocation(memory.memtag_shadow.allocation_directory(),
-                                memory.memtag_shadow.hardware_selected(),operation,arguments,data,
+                                memory.memtag_shadow.hardware_selected(),selected,arguments,data,
                                 memory.memtag_shadow.template view_under_tag_lease<Address,Shared>(data.size()),word,retry);
                         });
                     });

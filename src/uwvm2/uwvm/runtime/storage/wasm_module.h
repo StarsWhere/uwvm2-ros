@@ -511,6 +511,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
         wasm_binfmt1_final_memory_type_t const* memory_type_ptr{};
         ::uwvm2::uwvm::wasm::type::module_memory_limit_t effective_limits{};
         ::uwvm2::extension::memtag::owner_backend backend{::uwvm2::extension::memtag::default_owner_backend};
+        bool maintain_tags{true};
+
+        [[nodiscard]] constexpr bool stores_memory_tags() const noexcept
+        { return memory_type_ptr != nullptr && memory_type_ptr->memtag && maintain_tags; }
     };
 
     struct imported_memory_storage_t

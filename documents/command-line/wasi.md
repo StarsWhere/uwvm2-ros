@@ -412,7 +412,7 @@ This option runs the initial entry and every spawned child in the WASI Threads e
 
 The stack value bounds each Guest and compiler mapping, including guards. A plain code byte count allows up to 1,048,576 LLVM instructions and 262,144 basic blocks per module. A second field sets the instruction limit from 1 through 4,194,304. An optional third field sets the block limit from 1 through 1,048,576. For example, `536870912:4194304` retains the default block limit, while `536870912:4194304:1048576` grants 1,048,576 blocks. Both grant 512 MiB of code storage per child.
 
-The default per-object relocation limit is 65,536. Append `,relocations=N` to any code budget to grant a positive decimal count. For a count above 65,536 the code budget must cover at least 512 bytes per granted relocation. The loader also charges section bytes, alignment and arena rounding. For example, `536870912:4194304:1048576,relocations=104113` grants the count measured for the x86_64 wasm32 threaded, no-exceptions MemTag `find.pass.cpp` object.
+The default per-object limit is 131,072 relocations. The loader charges the actual relocation count at 512 bytes each, plus section storage and arena rounding, against the per-child code budget. Append `,relocations=N` to any code budget to request a positive decimal count. Every explicit count above 65,536 requires at least `N × 512` code bytes up front. For example, `67108864,relocations=131072` passes this configuration check at exactly 64 MiB. Each object must still fit its full rounded arena in the available code bytes.
 
 ### `--wasip1-allow-overlapping-mount-paths`
 

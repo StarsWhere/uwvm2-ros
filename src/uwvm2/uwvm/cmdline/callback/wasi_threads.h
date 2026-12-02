@@ -79,8 +79,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         {
             constexpr ::uwvm2::utils::container::u8string_view key{u8"relocations="};
             auto const field{text.subview(comma+1u)};
-            if(!field.starts_with(key) || !wasi_threads_parse_positive(field.subview(key.size()),parsed.relocations))
+            ::std::size_t count{};
+            if(!field.starts_with(key) || !wasi_threads_parse_positive(field.subview(key.size()),count))
             { return false; }
+            parsed.relocations=count;
             text=text.subview(0u,comma);
         }
         ::std::size_t bytes{};
@@ -208,9 +210,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         auto usage=[]() noexcept
         {::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,u8"uwvm: [error] --wasi-threads requires max-active/max-spawns (positive decimal or unlimited), followed by four positive finite byte capacities. The code capacity accepts CODE[:INSTRUCTIONS[:BLOCKS]][,relocations=N], with instructions in 1..",
             ::uwvm2::runtime::wasm_threads::threaded_llvm_ir_limits::maximum_instructions,u8" and basic blocks in 1..",
-            ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits::maximum_blocks,u8". N must be positive. Raising the default ",
-            ::uwvm2::runtime::wasm_threads::threaded_llvm_limits::default_relocations,u8" requires at least ",
-            ::uwvm2::runtime::wasm_threads::threaded_llvm_limits::bytes_per_relocation,u8" code bytes per relocation. Usage: ",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits::maximum_blocks,u8". The default relocation limit is ",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_limits::default_relocations,u8". An explicit N must be positive. Above ",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_limits::maximum_unreserved_relocations,u8" it requires at least ",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_limits::bytes_per_relocation,u8" code bytes per requested relocation. Usage: ",
             ::uwvm2::utils::cmdline::print_usage(::uwvm2::uwvm::cmdline::params::wasi_threads),u8"\n\n");};
         ::std::array<::std::size_t,6> numbers{};auto next=current+1u;
         ::uwvm2::runtime::wasm_threads::threaded_llvm_limits llvm_limits{};

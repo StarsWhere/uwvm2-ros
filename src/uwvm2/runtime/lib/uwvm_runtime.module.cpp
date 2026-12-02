@@ -187,6 +187,7 @@ module;
 # include <llvm/Transforms/Scalar/GVN.h>
 # include <llvm/Transforms/Scalar/SimplifyCFG.h>
 # include <uwvm2/runtime/compiler/llvm_jit/memory_minimum_proof.h>
+# include <uwvm2/runtime/compiler/llvm_jit/memtag_projection.h>
 # include <llvm/Transforms/Utils.h>
 #endif
 

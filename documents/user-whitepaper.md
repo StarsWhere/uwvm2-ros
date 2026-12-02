@@ -224,7 +224,7 @@ architectures. Instruction-based exception dispatch is unavailable. A compile
 success alone is insufficient: nested exceptions, host transitions, traps and
 replacement generations need execution tests with the matching unwind provider.
 
-WasmMTE stores one allocation tag per 16-byte granule of an ADM memory with at least four ignored address bits. The owner fixes the four tag bits when initialized. `parser.memtag` controls admission for a module. `runtime.memtag-checks` controls the accessing module's ordinary tag comparisons. Explicit tag operations and zeroing retain their effects. A software owner can serve both checked and unchecked callers. [Wasm module policies](command-line/wasm-module-policy.md)
+WasmMTE stores one allocation tag per 16-byte granule of an ADM memory with at least four ignored address bits. The owner fixes the four tag bits when initialized. `parser.memtag` controls admission for a module. `runtime.memtag` selects checked execution, unchecked execution with tags, or plain ADM execution. A software tag owner can serve both checked and unchecked callers. [Wasm module policies](command-line/wasm-module-policy.md)
 
 Finite tags can collide, and accesses within one granule can retain a matching tag. Concurrent retagging needs an allocation lifetime protocol. The SDK's instrumented guest ABI is `wasm64_adm16`.
 
@@ -433,7 +433,7 @@ outstanding execution, lifecycle and performance evidence.
 
 ### WasmMTE launch policy
 
-Use `--wasm-policy-global parser.memtag off` to reject the extension in parsing. `--wasm-policy-single MODULE runtime.memtag-checks off` skips ordinary comparisons by that module. `runtime.memtag-backend` on the owner and the per-memory override select the backend. Process-wide `--runtime-memtag-mode sync|async` selects delivery. Defaults are automatic backend selection, synchronous delivery and crash. A required hardware owner needs a supported checked mapping.
+Use `--wasm-policy-global parser.memtag off` to reject the extension in parsing. `--wasm-policy-single MODULE runtime.memtag unchecked` skips ordinary comparisons by that module. `--wasm-policy-memory MODULE INDEX runtime.memtag no` disables tag storage and operations for one local definition. The initializer rejects a conflict between that storage policy and an explicit access policy on the same owner. `runtime.memtag-backend` on the owner and the per-memory override select the backend. Process-wide `--runtime-memtag-mode sync|async` selects delivery. Defaults enable storage and implicit checked access, with automatic backend selection, synchronous delivery and crash. A required hardware owner needs a supported checked mapping.
 
 The action is `--runtime-memtag-action crash`, or explicitly
 `--runtime-memtag-action silent-log out`, `silent-log err`, or

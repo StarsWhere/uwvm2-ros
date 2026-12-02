@@ -721,16 +721,8 @@ auto const check_ref_func_index{[&](::std::byte const* op_begin, wasm_u32 func_i
                                         ::uwvm2::parser::wasm::base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
                                     }
 
-                                    bool declared{};
-                                    for(auto const declared_index: curr_module.declared_ref_funcidx_vec_storage)
-                                    {
-                                        if(declared_index == func_index)
-                                        {
-                                            declared = true;
-                                            break;
-                                        }
-                                    }
-                                    if(!declared) [[unlikely]]
+                                    auto const& declared{curr_module.declared_ref_funcidx_vec_storage};
+                                    if(!::std::binary_search(declared.begin(), declared.end(), func_index)) [[unlikely]]
                                     {
                                         // [caller-saved opcode/prefix] immediate bytes ... | code_end
                                         // [dispatch-proven byte, where present       ] | one-past is not dereferenced
@@ -4797,6 +4789,13 @@ bool finished_current_func{};
 bool const memtag_software_async{::uwvm2::extension::memtag::asynchronous_requested() &&
     !::uwvm2::extension::memtag::hardware_checked_access_requested()};
 bool const memtag_sync_log{!::uwvm2::extension::memtag::asynchronous_requested() && ::uwvm2::extension::memtag::logging_requested()};
+#if defined(UWVM_ENABLE_UWVM_INT_COMBINE_OPS) && defined(UWVM_SUPPORT_MMAP)
+// A pending i64 local may reach its immediately following integer load. The resolved
+// memory and validated memarg still decide whether that load can consume it.
+bool const allow_adm16_local_load{module_has_memtag_memory && requested_opcode_combine != runtime_uwvm_int_opcode_conbination_level_t::disable &&
+    curr_module.translation.delay_local.value_or(!::uwvm2::uwvm::runtime::runtime_mode::runtime_uwvm_int_disable_delay_local) &&
+    !runtime_log_on && !::uwvm2::extension::memtag::asynchronous_requested() && !::uwvm2::extension::memtag::logging_requested()};
+#endif
 auto const emit_memtag_origin_boundary{[&](unsigned flags) constexpr
 {
     emit_opfunc_to(bytecode,::uwvm2::runtime::compiler::uwvm_int::optable::translate::
@@ -4842,18 +4841,42 @@ auto const emit_memory64_scalar_if_selected{[&]<typename Value, ::std::size_t By
 {
     if(resolved_memory.memory_p->memtag_shadow.ignored_bits())
     {
-#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
-        flush_conbine_pending();
-#endif
         namespace mtopt=::uwvm2::runtime::compiler::uwvm_int::optable;
         auto const& memory{*resolved_memory.memory_p};
         constexpr bool integer{::std::same_as<Value,::uwvm2::parser::wasm::standard::wasm1::type::wasm_i32> ||
                                ::std::same_as<Value,::uwvm2::parser::wasm::standard::wasm1::type::wasm_i64>};
+        constexpr bool cached_float{sizeof(::std::size_t) >= 8u &&
+                                    (::std::same_as<Value,wasm_f32> || ::std::same_as<Value,wasm_f64>)};
 #if defined(UWVM_SUPPORT_MMAP)
         using bounds=mtopt::memtag_details::adm_scalar_bounds;
         auto const adm_bounds{select_adm_scalar_bounds(offset,Bytes)};
+        bool const adm16_owner{current_memory_address64 &&
+                               memory.memtag_shadow.address_mask() == mtopt::memtag_details::wasm64_adm16_mask};
+        bool const adm16_live{adm16_owner && adm_bounds == bounds::live_length};
+# if defined(UWVM_ENABLE_UWVM_INT_COMBINE_OPS)
+        if constexpr(!Store && !Signed && ((::std::same_as<Value,wasm_i64> && Bytes == 8u) || (::std::same_as<Value,wasm_i32> && Bytes == 1u)))
+        {
+            if(adm16_live && allow_adm16_local_load && conbine_pending.kind == conbine_pending_kind::local_get &&
+               conbine_pending.vt == curr_operand_stack_value_type::i64)
+            {
+                // The delayed address never occupied a ring slot. Prepare and commit only the result push.
+                stacktop_prepare_push1_if_reachable(bytecode,value_type);
+                emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_scalar_cached_from_tuple<::std::uint64_t,Value,Bytes,false,false,
+                    mtopt::memtag_details::scalar_policy::adm16_live_local,CompileOption>(curr_stacktop,memory,interpreter_tuple));
+                emit_imm_to(bytecode,resolved_memory.memory_p);
+                emit_imm_to(bytecode,static_cast<::std::uint64_t>(offset));
+                emit_imm_to(bytecode,conbine_pending.off1);
+                conbine_pending.kind = conbine_pending_kind::none;
+                stacktop_commit_push1_typed_if_reachable(value_type);
+                return true;
+            }
+        }
+# endif
 #endif
-        if constexpr(integer)
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+        flush_conbine_pending();
+#endif
+        if constexpr(integer || cached_float)
         {
             [[maybe_unused]] auto const emit_cached{[&](auto select) constexpr
             {
@@ -4865,12 +4888,22 @@ auto const emit_memory64_scalar_if_selected{[&]<typename Value, ::std::size_t By
                     if(stacktop_enabled_for_vt(value_type) && !stacktop_ranges_merged_for(address_type,value_type))
                     { stacktop_prepare_push1_if_reachable(bytecode,value_type); }
                 }
-                emit_opfunc_to(bytecode,current_memory_address64 ? select.template operator()<::std::uint64_t>() :
-                                                                  select.template operator()<::std::uint32_t>());
+                auto const handler{[&]() constexpr
+                {
+                    if constexpr(integer)
+                    {
+                        if(!current_memory_address64) { return select.template operator()<::std::uint32_t>(); }
+                    }
+                    return select.template operator()<::std::uint64_t>();
+                }()};
+                emit_opfunc_to(bytecode,handler);
                 emit_imm_to(bytecode,resolved_memory.memory_p);
                 emit_imm_to(bytecode,static_cast<::std::uint64_t>(offset));
 #if defined(UWVM_SUPPORT_MMAP)
-                if(adm_bounds != bounds::unavailable) { emit_imm_to(bytecode,adm_bounds); }
+                if(adm_bounds != bounds::unavailable)
+                {
+                    if(!adm16_live) { emit_imm_to(bytecode,adm_bounds); }
+                }
                 else
 #endif
                 if(memtag_sync_log || memtag_software_async)
@@ -4883,37 +4916,57 @@ auto const emit_memory64_scalar_if_selected{[&]<typename Value, ::std::size_t By
                 else { stacktop_after_pop_n_push1_typed_if_reachable(bytecode,1uz,value_type); }
             }};
 #if defined(UWVM_SUPPORT_MMAP)
-            if(adm_bounds != bounds::unavailable)
+            if(adm_bounds != bounds::unavailable && (integer || adm16_owner))
             {
                 emit_cached([&]<typename Address>() constexpr
                 {
+                    if constexpr(::std::same_as<Address,::std::uint64_t>)
+                    {
+                        if(adm16_live)
+                        {
+                            return mtopt::translate::get_uwvmint_memtag_scalar_cached_from_tuple<Address,Value,Bytes,Signed,Store,
+                                mtopt::memtag_details::scalar_policy::adm16_live,CompileOption>(curr_stacktop,memory,interpreter_tuple);
+                        }
+                    }
                     return mtopt::translate::get_uwvmint_memtag_scalar_cached_from_tuple<Address,Value,Bytes,Signed,Store,
                         mtopt::memtag_details::scalar_policy::adm,CompileOption>(curr_stacktop,memory,interpreter_tuple);
                 });
                 return true;
             }
 #endif
+            if constexpr(integer)
+            {
 #if defined(__x86_64__) || defined(_M_X64) || \
     (defined(__linux__) && defined(__aarch64__) && defined(UWVM_STUDY_AARCH64_MEMTAG_SCALAR))
-            if(options.execute_memtag && memory.memtag_shadow.enabled() && !memory.memtag_shadow.shared())
-            {
-                emit_cached([&]<typename Address>() constexpr
+                if(options.execute_memtag && memory.memtag_shadow.enabled() && !memory.memtag_shadow.shared())
                 {
-                    using policy=mtopt::memtag_details::scalar_policy;
-                    auto const get{[&]<policy Policy>() constexpr
+                    emit_cached([&]<typename Address>() constexpr
                     {
-                        return mtopt::translate::get_uwvmint_memtag_scalar_cached_from_tuple<Address,Value,Bytes,Signed,Store,
-                            Policy,CompileOption>(curr_stacktop,memory,interpreter_tuple);
-                    }};
-                    if(memtag_sync_log) { return get.template operator()<policy::synchronous_log>(); }
-                    if(memtag_software_async) { return get.template operator()<policy::software_async>(); }
-                    if(!::uwvm2::extension::memtag::asynchronous_requested() && !::uwvm2::extension::memtag::hardware_checked_access_requested())
-                    { return get.template operator()<policy::enforcing>(); }
-                    return get.template operator()<policy::generic>();
-                });
-                return true;
-            }
+                        using policy=mtopt::memtag_details::scalar_policy;
+                        auto const get{[&]<policy Policy>() constexpr
+                        {
+                            return mtopt::translate::get_uwvmint_memtag_scalar_cached_from_tuple<Address,Value,Bytes,Signed,Store,
+                                Policy,CompileOption>(curr_stacktop,memory,interpreter_tuple);
+                        }};
+                        if(memtag_sync_log) { return get.template operator()<policy::synchronous_log>(); }
+                        if(memtag_software_async) { return get.template operator()<policy::software_async>(); }
+                        if(!::uwvm2::extension::memtag::asynchronous_requested() && !::uwvm2::extension::memtag::hardware_checked_access_requested())
+                        {
+#if defined(UWVM_SUPPORT_MMAP) && (defined(__x86_64__) || defined(_M_X64))
+                            if constexpr(::std::same_as<Address,::std::uint64_t>)
+                            {
+                                if(mtopt::memtag_details::can_use_adm16_enforcing_scalar(memory,offset,Bytes))
+                                { return get.template operator()<policy::adm16_enforcing>(); }
+                            }
 #endif
+                            return get.template operator()<policy::enforcing>();
+                        }
+                        return get.template operator()<policy::generic>();
+                    });
+                    return true;
+                }
+#endif
+            }
         }
         stacktop_flush_all_to_operand_stack(bytecode);
         if(memtag_sync_log || memtag_software_async) { emit_memtag_origin_boundary(0u); }
@@ -4942,8 +4995,18 @@ auto const emit_memory64_scalar_if_selected{[&]<typename Value, ::std::size_t By
             {
                 namespace mt=::uwvm2::extension::memtag;
                 if(!mt::asynchronous_requested() && !memory.memtag_shadow.hardware_selected() && !mt::logging_requested())
-                { return static_cast<mtopt::memtag_details::action_t>(
-                    mtopt::memtag_details::scalar_enforcing<Address,Value,Bytes,Signed,Store>); }
+                {
+#if defined(UWVM_SUPPORT_MMAP)
+                    if constexpr(::std::same_as<Address,::std::uint64_t>)
+                    {
+                        if(options.execute_memtag && mtopt::memtag_details::can_use_adm16_enforcing_scalar(memory,offset,Bytes))
+                        { return static_cast<mtopt::memtag_details::action_t>(
+                            mtopt::memtag_details::scalar_enforcing<Address,Value,Bytes,Signed,Store,true>); }
+                    }
+#endif
+                    return static_cast<mtopt::memtag_details::action_t>(
+                        mtopt::memtag_details::scalar_enforcing<Address,Value,Bytes,Signed,Store>);
+                }
             }
 #endif
             return static_cast<mtopt::memtag_details::action_t>(
@@ -5157,7 +5220,18 @@ auto const translate_one_opcode{
                 br_if_fuse.end = SIZE_MAX;
                 br_if_fuse.stacktop_currpos_at_site = {};
             }
-            if(conbine_pending.kind != conbine_pending_kind::none) { flush_conbine_pending(); }
+            if(conbine_pending.kind != conbine_pending_kind::none)
+            {
+#if defined(UWVM_SUPPORT_MMAP)
+                // The scalar emitter checks this site's resolved owner before it consumes the pending local.
+                bool const keep_local{allow_adm16_local_load && !is_polymorphic && conbine_pending.kind == conbine_pending_kind::local_get &&
+                    conbine_pending.vt == curr_operand_stack_value_type::i64 &&
+                    (curr_opbase == wasm1_code::i64_load || curr_opbase == wasm1_code::i32_load8_u)};
+#else
+                constexpr bool keep_local{false};
+#endif
+                if(!keep_local) { flush_conbine_pending(); }
+            }
         }
         else
         {

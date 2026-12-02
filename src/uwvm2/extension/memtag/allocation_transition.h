@@ -119,14 +119,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         // owner and the entropy stream untouched for the general transition.
         // try_entropy consumes its buffered word only when selection succeeds.
         template<opcode Operation, ::std::unsigned_integral Address, typename TryEntropy>
-        [[nodiscard,gnu::always_inline]] inline bool try_short_private_transition(managed_allocations& directory,
+        [[nodiscard,gnu::always_inline]] inline bool transition_in_short_window(managed_allocations& directory,
             Address input, Address length, ::std::span<::std::byte> data, shadow_view<Address,false> const& view,
-            TryEntropy&& try_entropy, Address& value) noexcept
+            ::std::uint64_t address, typename shadow_view<Address,false>::short_allocation_tags tags,
+            ::std::span<::std::uint8_t const> neighbors, TryEntropy& try_entropy, Address& value) noexcept
         {
             static_assert(is_allocation_operation(Operation));
-            auto const tags{view.short_software_allocation(input,length)};
-            auto const address{static_cast<::std::uint64_t>(view.canonical_address(input))};
-            if(!tags || address+length > data.size()) { return false; }
             auto const first{address / granule_size}, last{first + length / granule_size - 1u};
             if constexpr(Operation == opcode::activate || Operation == opcode::release)
             {
@@ -142,24 +140,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
                 }
                 else
                 {
-                    if(!item->active || !tags.matches(item->tag)) { return false; }
-                    value=view.with_tag(input,item->parent);
-                    tags.store(item->parent);
+                    auto const active{item->active};
+                    auto const parent{item->parent};
+                    if(!tags.matches(active ? item->tag : parent)) { return false; }
+                    value=view.with_tag(input,parent);
+                    if(active) { tags.store(parent); }
                     directory.remove(found);
                 }
             }
             else
             {
-                if(view.pointer_tag(input) || !tags.matches(0u) || first < reach) { return false; }
-                auto const lo{first-reach}, hi{last+reach};
-                if(hi > (data.size()-1u)/granule_size) { return false; }
-                auto const neighbors{view.private_tag_window(lo,hi)};
-                if(neighbors.empty()) { return false; }
+                if(view.pointer_tag(input) || !tags.matches(0u)) { return false; }
                 allocation_neighborhood colors{sizeof(Address) == 4u ? address_width::i32 : address_width::i64};
-                bool overlaps{};
-                auto const page{directory.visit_indexed_window<reach>(first,last,[&](managed_allocations::extent const& item) noexcept
-                { overlaps |= forbid_extent(colors,item,first,last); })};
-                if(!page || overlaps) { return false; }
+                auto page{directory.visit_indexed_colors<reach>(first,last,
+                    [&] [[gnu::always_inline]] (auto left,auto right) noexcept { colors.forbid_tags(left,right); })};
+                if(!page)
+                {
+                    bool overlaps{};
+                    page=directory.visit_indexed_window<reach>(first,last,[&] [[gnu::always_inline]] (managed_allocations::extent const& item) noexcept
+                    { overlaps |= forbid_extent(colors,item,first,last); });
+                    if(!page || overlaps) { return false; }
+                }
                 colors.forbid_tags(neighbors.template first<reach>(),neighbors.template last<reach>());
                 ::std::uint8_t tag{};
                 if(!try_entropy([&] [[gnu::always_inline]] (::std::uint16_t word) noexcept { return colors.select(word,tag) == tag_selection::selected; }))
@@ -173,6 +174,26 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
                 value=view.with_tag(input,tag);
             }
             return true;
+        }
+
+        // Resolve the entire private data/shadow window before changing any state.
+        template<opcode Operation, ::std::unsigned_integral Address, typename TryEntropy>
+        [[nodiscard,gnu::always_inline]] inline bool try_short_private_transition(managed_allocations& directory,
+            Address input, Address length, ::std::span<::std::byte> data, shadow_view<Address,false> const& view,
+            TryEntropy&& try_entropy, Address& value) noexcept
+        {
+            auto const tags{view.short_software_allocation(input,length)};
+            auto const address{static_cast<::std::uint64_t>(view.canonical_address(input))};
+            if(!tags || address+length > data.size()) { return false; }
+            ::std::span<::std::uint8_t const> neighbors{};
+            if constexpr(Operation != opcode::activate && Operation != opcode::release)
+            {
+                auto const first{address / granule_size}, last{first + length / granule_size - 1u};
+                if(first < reach || last+reach > (data.size()-1u)/granule_size) { return false; }
+                neighbors=view.private_tag_window(first-reach,last+reach);
+                if(neighbors.empty()) { return false; }
+            }
+            return transition_in_short_window<Operation>(directory,input,length,data,view,address,tags,neighbors,try_entropy,value);
         }
 
         // An instruction selected during native lowering can pass an integral_constant
@@ -265,9 +286,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
     }
 
     /// @brief Apply a decoded lifecycle operation with entropy already drawn by the caller.
-    template<::std::unsigned_integral Address, bool Shared>
+    template<::std::unsigned_integral Address, bool Shared, typename Operation>
     [[nodiscard]] inline operation_result<Address> transition_allocation(managed_allocations& directory,
-        bool hardware, opcode operation, ::std::span<Address const> arguments, ::std::span<::std::byte> data,
+        bool hardware, Operation operation, ::std::span<Address const> arguments, ::std::span<::std::byte> data,
         shadow_view<Address,Shared> view, ::std::uint16_t entropy, bool& retry) noexcept
     {
         return allocation_details::transition(directory,hardware,operation,arguments[0],arguments[1],data,view,

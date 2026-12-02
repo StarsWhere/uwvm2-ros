@@ -8,6 +8,68 @@ import shlex
 import subprocess
 
 import vm_matrix as m
+import initialization_matrix as linking
+from vm_diagnostics import fault_matches
+
+
+def mixed_memory_sources(wide, shared):
+    limits = m.memory_limits(wide=wide, shared=shared)
+    owner = linking.HEADER + m.sec(5, m.u(2) + limits * 2)
+    owner += linking.exports([("first", 2, 0), ("second", 2, 1)])
+
+    def memory_import(module, name):
+        return linking.text(module) + linking.text(name) + b"\x02" + limits
+
+    first = memory_import("owner", "first")
+    alias = linking.HEADER + m.sec(2, b"\x01" + first)
+    alias += linking.exports([("mem", 2, 0)])
+    second = memory_import("owner", "second")
+    aliased = memory_import("alias", "mem")
+
+    def caller(imports, code, called=False, name="_start"):
+        return (linking.HEADER + m.sec(1, b"\x01\x60\0\0") +
+                m.sec(2, m.u(len(imports)) + b"".join(imports)) + m.sec(3, b"\x01\0") +
+                linking.exports([(name, 0, int(called))]) + linking.bodies([code]))
+
+    def write_and_read_aliases(program):
+        number = program.n
+        plain = number(32)
+        decorated = number((7 << (program.bits - 4)) | 32)
+        program.eq(m.op(0x20), 0, program.bits)
+        program.eq(m.op(0x20, 1), 0, program.bits)
+        program.add(decorated + m.c(41) + m.mem(0x36))
+        program.eq(plain + m.mem(0x28, index=1), 41)
+        program.eq(decorated + number(9) + m.op(0x22), (7 << (program.bits - 4)) | 32, program.bits)
+
+    def mark_second(program, index):
+        number = program.n
+        decorated = number((7 << (program.bits - 4)) | 32)
+        program.eq(m.op(0x20, index), 2, program.bits)
+        program.add(decorated + number(16) + m.op(0x2b, index))
+        program.add(decorated + m.c(93) + m.mem(0x36, index=index))
+        return decorated
+
+    both = m.Program(wide)
+    write_and_read_aliases(both)
+    tagged = mark_second(both, 2)
+    good = both.code + m.assertion(tagged + m.mem(0x28, index=2), 93)
+    bad = both.code + m.assertion(both.n(32) + m.mem(0x28, index=2), 93)
+    only_second = m.Program(wide)
+    mark_second(only_second, 0)
+    only_second.eq(only_second.n(32) + m.mem(0x28), 93)
+    live_reader = caller([second], only_second.code, name="read")
+    only_first = m.Program(wide)
+    write_and_read_aliases(only_first)
+    only_first.add(b"\x10\x00")
+    read = linking.text("live") + linking.text("read") + b"\x00\x00"
+    return {
+        "owner": owner,
+        "alias": alias,
+        "same-caller": caller([aliased, first, second], good),
+        "checked-live": caller([aliased, first, second], bad),
+        "live": live_reader,
+        "split-callers": caller([aliased, first, read], only_first.code, called=True),
+    }
 
 
 def main():
@@ -23,7 +85,7 @@ def main():
     fixture = args.out / "valid.wasm"
     fixture.write_bytes(m.scalars(False,memory32_adm=8))
     base = shlex.split(args.runner) + [str(args.vm.resolve()), "--runtime-" + args.engine,
-                                      "--runtime-compile-threads", "0"]
+                                      "--runtime-compile-threads", "0", "--debug-fault-action", "exit"]
     if args.engine == "aot":
         base += ["--runtime-llvm-jit-cache-path", "disable"]
     cases = [
@@ -45,9 +107,11 @@ def main():
         ("invalid-action",["--runtime-memtag-action","log"],126),
         ("missing-action",["--runtime-memtag-action"],126),
         ("obsolete-disable-checks", ["--runtime-disable-memtag"], 126),
+        ("obsolete-module-checks-key", ["--wasm-policy-global", "runtime.memtag-checks", "off"], 126),
         ("obsolete-global-backend", ["--runtime-memtag-backend", "software"], 126),
         ("obsolete-feature", ["--wasm-feature-disable-memtag-extension"], 126),
         ("invalid-backend",["--wasm-policy-global", "runtime.memtag-backend","unknown"],126),
+        ("invalid-tag-execution",["--wasm-policy-global", "runtime.memtag","unknown"],126),
         ("missing-backend",["--wasm-policy-global", "runtime.memtag-backend"],126),
         ("invalid-mode",["--runtime-memtag-mode","unknown"],126),
         ("missing-mode",["--runtime-memtag-mode"],126),
@@ -57,9 +121,9 @@ def main():
         ("removed-workers",["--runtime-memtag-workers","4"],126),
         ("removed-report",["--runtime-memtag-report","log"],126),
         ("removed-report-output",["--runtime-memtag-report-output","err"],126),
-        ("disabled-async",["--runtime-memtag-mode","async","--wasm-policy-global", "runtime.memtag-checks", "off"],0),
-        ("disabled-async-reordered",["--wasm-policy-global", "runtime.memtag-checks", "off","--runtime-memtag-mode","async"],0),
-        ("disabled-hardware",["--wasm-policy-global", "runtime.memtag-checks", "off","--wasm-policy-global", "runtime.memtag-backend","arm-mte"],127),
+        ("disabled-async",["--runtime-memtag-mode","async","--wasm-policy-global", "runtime.memtag", "unchecked"],0),
+        ("disabled-async-reordered",["--wasm-policy-global", "runtime.memtag", "unchecked","--runtime-memtag-mode","async"],0),
+        ("disabled-hardware",["--wasm-policy-global", "runtime.memtag", "unchecked","--wasm-policy-global", "runtime.memtag-backend","arm-mte"],127),
         ("offline-hardware-validation",["--mode","validation","--wasm-policy-global", "runtime.memtag-backend","arm-mte"],0),
         ("invalid-log-path",["--log-output","file",str(args.out/"absent"/"report.jsonl")],126),
     ]
@@ -69,6 +133,82 @@ def main():
             cases.append(("hardware-"+mode+"-"+action,["--wasm-policy-global", "runtime.memtag-backend","arm-mte","--runtime-memtag-mode",mode,"--runtime-memtag-action",action]+(["err"] if action=="silent-log" else []),expected))
             cases.append(("hardware-order-"+mode+"-"+action,["--runtime-memtag-action",action]+(["err"] if action=="silent-log" else [])+["--runtime-memtag-mode",mode,"--wasm-policy-global", "runtime.memtag-backend","arm-mte"],expected))
     launches = [(name, flags, expected, fixture) for name, flags, expected in cases]
+    no_tags = ["--wasm-policy-global", "runtime.memtag", "no"]
+    owner_no = ["--wasm-policy-memory", "owner", "0", "runtime.memtag", "no"]
+    owner_on = [*owner_no[:-1], "on"]
+    owner = args.out / "owner.wasm"
+    owner.write_bytes(linking.owner())
+    alias = args.out / "alias.wasm"
+    alias.write_bytes(linking.alias())
+    peer = args.out / "consumer.wasm"
+    peer.write_bytes(linking.consumer(through_alias=True, bad=True, callee=True))
+    unchecked_peer = args.out / "unchecked-consumer.wasm"
+    unchecked_peer.write_bytes(linking.consumer(through_alias=True, bad=True))
+    linked = ["--wasm-set-main-module-name", "main",
+              "--wasm-policy-global", "runtime.memtag-backend", "software",
+              "--wasm-preload-library", str(owner), "owner",
+              "--wasm-preload-library", str(alias), "alias"]
+    launches.extend([
+        ("linked-no-tags", linked + no_tags, 0, peer),
+        ("linked-owner-memory-no", linked + owner_no, 0, peer),
+        ("linked-owner-single-no", linked + ["--wasm-policy-single", "owner", "runtime.memtag", "no"], 0, peer),
+        ("linked-owner-group-no", linked + ["--wasm-policy-group", "owners", "runtime.memtag", "no",
+            "--wasm-policy-group-add-module", "owners", "owner"], 0, peer),
+        ("linked-importer-no-leaves-owner-checked",
+            linked + ["--wasm-policy-single", "main", "runtime.memtag", "no"], 122, peer),
+        ("linked-reexporter-no-leaves-owner-checked",
+            linked + ["--wasm-policy-single", "alias", "runtime.memtag", "no"], 122, peer),
+        ("linked-owner-on-overrides-global-no", linked + no_tags + owner_on, 122, peer),
+        ("linked-owner-single-on-overrides-group-no", linked + ["--wasm-policy-group", "owners", "runtime.memtag", "no",
+            "--wasm-policy-group-add-module", "owners", "owner", "--wasm-policy-single", "owner", "runtime.memtag", "on"], 122, peer),
+        ("conflict-global-no-and-checked", linked + no_tags + ["--wasm-policy-global", "runtime.memtag", "checked"], 127, peer),
+        ("conflict-global-unchecked-and-no", linked + ["--wasm-policy-global", "runtime.memtag", "unchecked"] + no_tags, 127, peer),
+        ("conflict-single-no-and-checked", linked + ["--wasm-policy-single", "owner", "runtime.memtag", "no",
+            "--wasm-policy-single", "owner", "runtime.memtag", "checked"], 127, peer),
+        ("conflict-group-no-and-unchecked", linked + ["--wasm-policy-group", "owners", "runtime.memtag", "no",
+            "--wasm-policy-group", "owners", "runtime.memtag", "unchecked",
+            "--wasm-policy-group-add-module", "owners", "owner"], 127, peer),
+        ("conflict-checked-definition", linked + owner_no + ["--wasm-policy-single", "owner", "runtime.memtag", "checked"], 127, peer),
+        ("conflict-unchecked-import-through-alias",
+            linked + ["--wasm-policy-single", "main", "runtime.memtag", "unchecked"] + owner_no, 127, unchecked_peer),
+        ("conflict-checked-reexport", linked + owner_no + ["--wasm-policy-single", "alias", "runtime.memtag", "checked"], 127, peer),
+        ("conflict-unchecked-group-on-aliased-memory", linked + owner_no +
+            ["--wasm-policy-group", "guests", "runtime.memtag", "unchecked",
+             "--wasm-policy-group-add-module", "guests", "main"], 127, unchecked_peer),
+        ("import-is-not-a-local-memory-definition", linked +
+            ["--wasm-policy-memory", "alias", "0", "runtime.memtag", "no"], 126, peer),
+        ("ordinary-memory-has-no-tag-policy", linked +
+            ["--wasm-policy-memory", "main", "0", "runtime.memtag", "no"], 126, peer),
+        ("unknown-local-memory-index", linked +
+            ["--wasm-policy-memory", "owner", "1", "runtime.memtag", "no"], 126, peer),
+        ("duplicate-owner-storage-setting", linked + owner_no + owner_on, 126, peer),
+        ("owner-policy-cannot-select-module-checks", linked +
+            ["--wasm-policy-memory", "owner", "0", "runtime.memtag", "checked"], 126, peer),
+        ("one-module-cannot-join-two-groups", ["--wasm-policy-group-add-module", "one", "main",
+            "--wasm-policy-group-add-module", "two", "main"], 126, fixture),
+        ("linked-checked-owner-unchecked-importer", linked + ["--wasm-policy-group", "guests", "runtime.memtag", "checked",
+            "--wasm-policy-group-add-module", "guests", "main", "--wasm-policy-single", "main", "runtime.memtag", "unchecked"], 0, unchecked_peer),
+    ])
+    for wide in (False, True):
+        for shared in (False, True):
+            label = f"memory{64 if wide else 32}-{'shared' if shared else 'private'}"
+            guests = {}
+            for name, data in mixed_memory_sources(wide, shared).items():
+                guests[name] = args.out / f"{label}-{name}.wasm"
+                guests[name].write_bytes(data)
+            flags = ["--wasm-set-main-module-name", "main", "--wasm-policy-global", "parser.memory64", "on",
+                     "--wasm-policy-global", "parser.threads", "on", "--wasm-policy-global", "parser.multi-memory", "on",
+                     "--wasm-policy-global", "runtime.memtag-backend", "software",
+                     "--wasm-preload-library", str(guests["owner"]), "owner",
+                     "--wasm-preload-library", str(guests["alias"]), "alias"]
+            launches.extend([
+                (f"{label}-same-caller", flags + owner_no, 0, guests["same-caller"]),
+                (f"{label}-live-memory-still-checked", flags + owner_no, 122, guests["checked-live"]),
+                (f"{label}-split-callers", flags + no_tags +
+                 ["--wasm-policy-memory", "owner", "1", "runtime.memtag", "on",
+                  "--wasm-preload-library", str(guests["live"]), "live",
+                  "--wasm-policy-single", "live", "runtime.memtag", "unchecked"], 0, guests["split-callers"]),
+            ])
     for ignored in (4, 7, 8):
         for backend in ("default", "auto", "software", "arm-mte", "x86-mtt"):
             physical = args.hardware_supported and backend in ("default", "auto", "arm-mte")
@@ -87,17 +227,22 @@ def main():
         done = subprocess.run(command, capture_output=True, timeout=30)
         output = (done.stdout + done.stderr).decode(errors="replace")
         (args.out / (name + ".log")).write_text(output)
+        passed = done.returncode == expected and (expected == 0 or "[error]" in output)
+        if expected == 122:
+            passed = fault_matches(done.returncode, output, expected, "memory tag mismatch")
+        if name.startswith("conflict-"):
+            passed = passed and "WasmMTE admission failed" in output and "conflicts with runtime.memtag no" in output
         rows.append(dict(name=name, command=command, fixture_sha256=hashlib.sha256(guest.read_bytes()).hexdigest(),
-                         exit=done.returncode, expected=expected,
-                         passed=done.returncode == expected and (expected == 0 or "[error]" in output)))
+                         exit=done.returncode, expected=expected, passed=passed))
     import re
     help_result=subprocess.run(shlex.split(args.runner)+[str(args.vm.resolve()),"--help","all"],capture_output=True,timeout=30)
     help_text=(help_result.stdout+help_result.stderr).decode(errors="replace")
     controls=set(re.findall(r"--(?:runtime-[a-z-]*memtag[a-z-]*|wasm-feature-disable-memtag-extension)",help_text))
     wanted={"--runtime-memtag-mode","--runtime-memtag-action"}
-    scopes=("--wasm-policy-global", "--wasm-policy-group", "--wasm-policy-single", "--wasm-policy-memory-backend")
+    scopes=("--wasm-policy-global", "--wasm-policy-group", "--wasm-policy-single", "--wasm-policy-memory-backend",
+            "--wasm-policy-memory")
     rows.append(dict(name="memtag-help-controls",passed=help_result.returncode==0 and controls==wanted
-                     and all(scope in help_text for scope in scopes),controls=sorted(controls)))
+                     and all(re.search(re.escape(scope) + r"(?![a-z-])", help_text) for scope in scopes),controls=sorted(controls)))
     report = dict(binary_sha256=hashlib.sha256(args.vm.read_bytes()).hexdigest(),
                   fixture_sha256=hashlib.sha256(fixture.read_bytes()).hexdigest(),
                   passed=sum(row["passed"] for row in rows), total=len(rows), rows=rows)

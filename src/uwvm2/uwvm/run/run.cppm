@@ -50,6 +50,9 @@ module;
 #include <type_traits>
 #include <utility>
 #include <vector>
+#if defined(__GLIBC__)
+# include <malloc.h>
+#endif
 #if defined(_WIN32) && !defined(__CYGWIN__)
 // These Win32 API declarations are needed directly by run.h; importing the
 // fast_io module alone does not make its global-fragment declarations visible.

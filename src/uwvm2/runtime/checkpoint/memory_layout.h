@@ -12,15 +12,19 @@
 UWVM_MODULE_EXPORT namespace uwvm2::runtime::checkpoint::memory_layout
 {
     [[nodiscard]] inline constexpr ::std::uint64_t module_policy(::uwvm2::extension::memtag::module_memory_policy policy) noexcept
-    { return (static_cast<::std::uint64_t>(policy.backend) << 1u) | !policy.check_tags; }
+    {
+        return (static_cast<::std::uint64_t>(policy.backend) << 1u) |
+            static_cast<::std::uint64_t>(!policy.check_tags());
+    }
 
     // The saved syntax and caller checks bind executable behavior. The receiving
     // host chooses the physical backend for each restored memory owner.
     [[nodiscard]] inline constexpr bool compatible_module_words(::std::array<::std::uint64_t, 8u> saved,
         ::std::array<::std::uint64_t, 8u> current) noexcept
     {
-        saved[4u] &= 1u;
-        current[4u] &= 1u;
+        constexpr ::std::uint64_t backend_bits{6u};
+        saved[4u] &= ~backend_bits;
+        current[4u] &= ~backend_bits;
         return saved == current;
     }
 

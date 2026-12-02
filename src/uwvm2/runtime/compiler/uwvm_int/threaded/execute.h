@@ -51,9 +51,9 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
         return push(result);
     }
 
-    inline bool engine::step(threads::ThreadedGroup::ChildLease& lease, instruction const& ins) noexcept
+    inline bool engine::step(threads::ThreadedGroup::ChildLease& lease, instruction const& ins, activation& frame, bound_module& bound) noexcept
     {
-        auto& frame{calls_[call_top_-1uz]};auto& bound{modules_[frame.module]};auto const* instance{bound.program.instance};
+        auto const* instance{bound.program.instance};
         auto const op{ins.opcode};::std::uint64_t a{},c{};
         if(op>=0x10000u) { return ins.simd_handler?ins.simd_handler(*this,ins):fail(status::invariant_failure); }
         if(op>=0x800u) { return gc_operation(ins); }

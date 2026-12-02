@@ -43,17 +43,36 @@ namespace uwvm2::runtime::wasm_threads
     };
     struct threaded_llvm_limits
     {
-        static constexpr ::std::size_t default_relocations{65536u};
+        static constexpr ::std::size_t default_relocations{1uz << 17u};
+        static constexpr ::std::size_t maximum_unreserved_relocations{1uz << 16u};
         static constexpr ::std::size_t bytes_per_relocation{512u};
+
+        // Keep the three-word host grant and distinguish an omitted ceiling
+        // from an explicit request for the same number of relocations.
+        class relocation_limit
+        {
+            ::std::size_t requested_{}; // zero selects the default
+        public:
+            constexpr relocation_limit() noexcept = default;
+            // Neither zero nor SIZE_MAX can be funded as an explicit count.
+            constexpr relocation_limit(::std::size_t count) noexcept : requested_{count ? count : SIZE_MAX} {}
+            [[nodiscard]] constexpr operator ::std::size_t() const noexcept
+            {
+                if(requested_ == 0u) { return default_relocations; }
+                return requested_ == SIZE_MAX ? 0u : requested_;
+            }
+            [[nodiscard]] constexpr bool valid(::std::size_t code_bytes) const noexcept
+            {
+                return requested_ <= maximum_unreserved_relocations || requested_ <= code_bytes / bytes_per_relocation;
+            }
+        };
+
         threaded_llvm_module_limits ir{};
-        ::std::size_t relocations{default_relocations};
+        relocation_limit relocations{};
 
         [[nodiscard]] constexpr bool valid(::std::size_t code_bytes) const noexcept
         {
-            // Small legacy byte grants still use the default count ceiling. A
-            // host raising it must be able to fund that many relocation charges.
-            return ir.valid() && relocations != 0u &&
-                (relocations <= default_relocations || relocations <= code_bytes / bytes_per_relocation);
+            return ir.valid() && relocations.valid(code_bytes);
         }
     };
     // Host policy DATA. Zero does not grant any threaded execution. The bridge
@@ -101,6 +120,7 @@ namespace uwvm2::runtime::wasm_threads
         threaded_profile_limits limits_{};
         threaded_debug_observation observation_{threaded_debug_observation::none};
         bool instruction_control_{};
+        bool initial_worker_only_{};
         ::std::weak_ptr<ThreadedSpawnAdmission const> canonical_owner_;
 
         ThreadedSpawnAdmission(parent_owner source,
@@ -132,6 +152,7 @@ namespace uwvm2::runtime::wasm_threads
         [[nodiscard]] ::std::size_t max_total_segment_bytes() const noexcept { return limits_.max_total_segment_bytes; }
         [[nodiscard]] ::std::shared_ptr<ThreadedSpawnAdmission const> retain() const noexcept
         { return canonical_owner_.lock(); }
+        [[nodiscard]] bool initial_worker_only() const noexcept { return initial_worker_only_; }
         [[nodiscard]] bool owns_actual_generation() const noexcept
         { return static_cast<bool>(provider_generation_); }
     };

@@ -150,6 +150,42 @@ int main(int argc, char** argv)
             }
         }
     }
+    if constexpr(guard_width >= 4u)
+    {
+        llvm::Module m{"partial-guard-base-compare", context};
+        m.setDataLayout("e-p:64:64");
+        llvm::IRBuilder<> b{context};
+        auto fn_type{llvm::FunctionType::get(b.getPtrTy(), {b.getPtrTy(), b.getInt64Ty(), b.getInt64Ty()}, false)};
+        constexpr std::uint64_t limit{1u << 20u};
+        constexpr std::uint64_t displacement{768u};
+        for(bool bounded : {false, true})
+        {
+            auto fn{llvm::Function::Create(fn_type, llvm::Function::ExternalLinkage,
+                bounded ? "bounded" : "dynamic", m)};
+            auto entry{llvm::BasicBlock::Create(context, "entry", fn)};
+            b.SetInsertPoint(entry);
+            llvm::Value* address{fn->getArg(1)};
+            if(bounded) { address = b.CreateAnd(address, b.getInt64(0xffffu)); }
+            auto pointer{d::emit_llvm_jit_memory_address(b, fn->getArg(0), address, displacement, 4u,
+                protection::partial_guard, limit, [&] { return fn->getArg(2); })};
+            if(!pointer) { return 13; }
+            b.CreateRet(pointer);
+            if(bounded)
+            {
+                if(fn->size() != 1u) { return 14; }
+            }
+            else
+            {
+                auto branch{llvm::dyn_cast<llvm::BranchInst>(entry->getTerminator())};
+                if(!branch || !branch->isConditional()) { return 15; }
+                auto cmp{llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition())};
+                if(!cmp || cmp->getPredicate() != llvm::ICmpInst::ICMP_UGE ||
+                    cmp->getOperand(0) != address || cmp->getOperand(1) != b.getInt64(limit - displacement))
+                { return 16; }
+            }
+        }
+        if(llvm::verifyModule(m, &llvm::errs())) { return 17; }
+    }
     auto module{std::make_unique<llvm::Module>("direct-memory-address", context)};
     std::vector<test_case> cases;
     std::size_t full_guard_configurations{};

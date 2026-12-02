@@ -6,6 +6,9 @@
 # include <cstddef>
 # include <cstdint>
 # include <span>
+# if defined(__linux__) && (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__) && __STDC_HOSTED__
+#  include <immintrin.h>
+# endif
 # include "instruction.h"
 # include "software_x86.h"
 #endif
@@ -53,7 +56,36 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
     /// owner snapshot in which the reservation or allocation will be published.
     class allocation_neighborhood
     {
-        ::std::uint16_t available_{0xfffeu};
+        static constexpr unsigned full_palette{0xfffeu};
+        // Only the low sixteen bits may be set. A native integer lets the
+        // inner directory scan clear one indexed bit without rotating a
+        // sixteen-bit constant and widening the result on each visit.
+        unsigned available_{full_palette};
+
+        // Two independent four-bit colors per entry.
+        static constexpr auto pair_exclusions_ = []() constexpr noexcept
+        {
+            ::std::array<::std::uint16_t,256> masks{};
+            for(unsigned pair{}; pair < masks.size(); ++pair)
+            { masks[pair]=static_cast<::std::uint16_t>((1u << (pair & 15u)) | (1u << (pair >> 4u))); }
+            return masks;
+        }();
+
+        [[nodiscard]] static constexpr unsigned pair_exclusions(unsigned a, unsigned b) noexcept
+        { return pair_exclusions_[(a & 15u) | ((b & 15u) << 4u)]; }
+
+        [[nodiscard]] static constexpr ::std::uint32_t first_four(::std::span<::std::uint8_t const,5> side) noexcept
+        {
+            return ::std::bit_cast<::std::uint32_t>(::std::array{side[0],side[1],side[2],side[3]});
+        }
+
+        [[nodiscard]] static constexpr unsigned four_exclusions(::std::uint32_t bytes) noexcept
+        {
+            // Pack adjacent tag nibbles into two table indices. Reversing byte
+            // order only permutes the same four colors.
+            auto const pairs{(bytes & 0x000f000fu) | ((bytes >> 4u) & 0x00f000f0u)};
+            return pair_exclusions_[pairs & 255u] | pair_exclusions_[pairs >> 16u];
+        }
 
         // Each entry holds eight three-bit positions and a population in its top byte.
         static constexpr auto byte_entries_ = []() constexpr noexcept
@@ -74,30 +106,68 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         [[nodiscard]] static constexpr unsigned byte_position(::std::uint32_t entry, unsigned rank) noexcept
         { return (entry >> (3u * rank)) & 7u; }
 
+        // Zero is permanently excluded, leaving at most fifteen legal colors.
+        static constexpr auto rejection_threshold_ = []() constexpr noexcept
+        {
+            ::std::array<::std::uint8_t,16> thresholds{};
+            for(unsigned count{1}; count < thresholds.size(); ++count)
+            { thresholds[count] = static_cast<::std::uint8_t>(65536u % count); }
+            return thresholds;
+        }();
+
         [[nodiscard]] static constexpr tag_selection choose_rank(::std::uint16_t entropy, unsigned total, unsigned& rank) noexcept
         {
             if (!total) { return tag_selection::no_color; }
             ::std::uint32_t const product{static_cast<::std::uint32_t>(entropy) * total};
             unsigned const low{product & 0xffffu};
-            if (low < total && low < 65536u % total) { return tag_selection::retry_entropy; }
+            if (low < rejection_threshold_[total]) { return tag_selection::retry_entropy; }
             rank = product >> 16u;
             return tag_selection::selected;
         }
+
+        static constexpr unsigned retry_draw{16u}, no_color{17u};
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__) && __STDC_HOSTED__
+        // Pass the selected nibble across the target-feature boundary in a
+        // register. The two other results lie outside the issued range 1..15.
+        [[nodiscard,gnu::target("bmi2,popcnt")]] static unsigned select_bmi2(
+            unsigned mask, ::std::uint16_t entropy) noexcept
+        {
+            unsigned rank{};
+            auto const status{choose_rank(entropy,::std::popcount(mask),rank)};
+            if(status != tag_selection::selected)
+            { return status == tag_selection::retry_entropy ? retry_draw : no_color; }
+            return static_cast<unsigned>(::std::countr_zero(_pdep_u32(1u << rank,mask)));
+        }
+#endif
 
     public:
         constexpr explicit allocation_neighborhood(address_width, bool = false) noexcept {}
 
         constexpr void forbid(::std::uint8_t tag) noexcept
-        { available_ &= static_cast<::std::uint16_t>(~(1u << (tag & 15u))); }
+        { available_ &= ~(1u << (tag & 15u)); }
 
         template<::std::size_t Left, ::std::size_t Right=0>
-        constexpr void forbid_tags(::std::span<::std::uint8_t const,Left> left,
-                                   ::std::span<::std::uint8_t const,Right> right={}) noexcept
+        [[gnu::always_inline]] constexpr void forbid_tags(::std::span<::std::uint8_t const,Left> left,
+                                                         ::std::span<::std::uint8_t const,Right> right={}) noexcept
         {
             unsigned excluded{};
-            for(auto tag : left) { excluded |= 1u << tag_class(tag); }
-            for(auto tag : right) { excluded |= 1u << tag_class(tag); }
-            available_ &= static_cast<::std::uint16_t>(~excluded);
+            if constexpr(Left == 5u && Right == 5u)
+            {
+                auto const a{first_four(left)}, b{first_four(right)};
+                auto const left_tail{left[4]}, right_tail{right[4]};
+                if((a | b | left_tail | right_tail) == 0u) { return; }
+                // Zero is already forbidden. When one side is clear the OR
+                // contains every color from both sides without further lookups.
+                excluded=(a && b ? four_exclusions(a) | four_exclusions(b) : four_exclusions(a|b)) |
+                    pair_exclusions(left_tail,right_tail);
+            }
+            else
+            {
+                for(auto tag : left) { excluded |= 1u << tag_class(tag); }
+                for(auto tag : right) { excluded |= 1u << tag_class(tag); }
+            }
+            available_ &= ~excluded;
         }
 
         [[nodiscard]] static constexpr unsigned tag_class(unsigned tag) noexcept { return tag & 15u; }
@@ -105,7 +175,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
 
         [[nodiscard]] constexpr bool prefer(allocation_neighborhood const& subset) noexcept
         {
-            auto const intersection{static_cast<::std::uint16_t>(available_ & subset.available_)};
+            auto const intersection{available_ & subset.available_};
             if(!intersection) { return false; }
             available_=intersection;
             return true;
@@ -126,17 +196,42 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             return true;
         }
 
-        [[nodiscard]] constexpr tag_selection select(::std::uint16_t entropy, ::std::uint8_t& out) const noexcept
+    private:
+        // Keep the palette and the selected value in scalar arguments and
+        // returns across both the CPU dispatch and the target-specific leaf.
+        [[nodiscard]] static constexpr unsigned draw(unsigned mask, ::std::uint16_t entropy) noexcept
         {
-            auto const low{byte_entries_[static_cast<::std::uint8_t>(available_)]};
-            auto const high{byte_entries_[static_cast<::std::uint8_t>(available_ >> 8u)]};
+            if(mask == full_palette)
+            {
+                // A contiguous palette needs only the existing uniform rank.
+                unsigned rank{};
+                return choose_rank(entropy,15u,rank) == tag_selection::selected ? rank+1u : retry_draw;
+            }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__) && __STDC_HOSTED__
+            if !consteval
+            {
+                if(software_x86::host_features.bmi2_popcnt) { return select_bmi2(mask,entropy); }
+            }
+#endif
+            auto const low{byte_entries_[static_cast<::std::uint8_t>(mask)]};
+            auto const high{byte_entries_[static_cast<::std::uint8_t>(mask >> 8u)]};
             unsigned const lower_count{low >> 24u};
             unsigned rank{};
             auto const status{choose_rank(entropy, lower_count + (high >> 24u), rank)};
-            if(status != tag_selection::selected) { return status; }
+            if(status != tag_selection::selected)
+            { return status == tag_selection::retry_entropy ? retry_draw : no_color; }
             bool const upper{rank >= lower_count};
             if(upper) { rank -= lower_count; }
-            out = static_cast<::std::uint8_t>((upper ? 8u : 0u) + byte_position(upper ? high : low, rank));
+            return (upper ? 8u : 0u) + byte_position(upper ? high : low, rank);
+        }
+
+    public:
+        [[nodiscard,gnu::always_inline]] constexpr tag_selection select(::std::uint16_t entropy, ::std::uint8_t& out) const noexcept
+        {
+            auto const result{draw(available_,entropy)};
+            if(result >= retry_draw)
+            { return result == retry_draw ? tag_selection::retry_entropy : tag_selection::no_color; }
+            out=static_cast<::std::uint8_t>(result);
             return tag_selection::selected;
         }
     };

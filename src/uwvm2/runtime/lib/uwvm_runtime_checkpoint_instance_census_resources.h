@@ -501,7 +501,7 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
     auto* memory{state.object(wire)}; if(memory == nullptr) { return false; }
     memory->flags = declaration.shared ? 1u : 0u;
     auto const& tags{actual.memory.memtag_shadow};
-    if(tags.ignored_bits() != declaration.adm_bits || tags.enabled() != declaration.memtag) { return state.fail(census_error::invalid_shape); }
+    if(tags.ignored_bits() != declaration.adm_bits || tags.enabled() != actual.stores_memory_tags()) { return state.fail(census_error::invalid_shape); }
     memory->words = {declaration.address64 ? 64u : 32u, pages, minimum, effective_max, 0u, 0u, 0u,
         ::uwvm2::runtime::checkpoint::memory_layout::encode(tags)};
     if(tags.enabled())

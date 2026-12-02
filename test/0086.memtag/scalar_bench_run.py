@@ -61,7 +61,7 @@ def command(binary, fixture, engine, mte, candidate_mode=None):
         "--wasip1-single-create", "main", "--wasip1-single-enable", "main",
         "--wasm-set-start-func", str(start_export(data))]
     if mte == "off":
-        result += ["--wasm-policy-global", "runtime.memtag-checks", "off"]
+        result += ["--wasm-policy-global", "runtime.memtag", "unchecked"]
     elif candidate_mode is not None:
         result += ["--runtime-memtag-mode", candidate_mode]
     return result + ["--", str(fixture)]

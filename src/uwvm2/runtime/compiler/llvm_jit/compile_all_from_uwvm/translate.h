@@ -54,6 +54,7 @@
 #  include <llvm/Config/llvm-config.h>
 #  include <llvm/ADT/SmallPtrSet.h>
 #  include <llvm/ADT/DenseMap.h>
+#  include <llvm/ADT/PostOrderIterator.h>
 #  include <llvm/ADT/SmallVector.h>
 #  include <llvm/IR/ValueHandle.h>
 #  include <llvm/IR/ValueSymbolTable.h>
@@ -61,6 +62,7 @@
 #  include <llvm/Bitcode/BitcodeWriter.h>
 #  include <llvm/IR/Attributes.h>
 #  include <llvm/IR/BasicBlock.h>
+#  include <llvm/IR/CFG.h>
 #  include <llvm/IR/CallingConv.h>
 #  include <llvm/IR/Constants.h>
 #  include <llvm/IR/Function.h>

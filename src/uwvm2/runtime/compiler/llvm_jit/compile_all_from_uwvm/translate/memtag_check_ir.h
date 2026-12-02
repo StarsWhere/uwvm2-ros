@@ -4,15 +4,62 @@
 # include <cstddef>
 # include <cstdint>
 # include <uwvm2/extension/memtag/instruction.h>
+# include <llvm/Config/llvm-config.h>
 # include <llvm/IR/IRBuilder.h>
 # include <llvm/IR/Module.h>
 # include <llvm/IR/MDBuilder.h>
+# include <llvm/TargetParser/Triple.h>
 #endif
 #ifndef UWVM_MODULE_EXPORT
 # define UWVM_MODULE_EXPORT
 #endif
 UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details
 {
+    // A successful private claim validated the complete byte range against the
+    // live mapping. This witness is used only during translation of this block.
+    inline void mark_private_claim_span(::llvm::Value* value, ::std::uint64_t memory_index,
+        ::std::uint64_t length, ::llvm::IRBuilder<>& b) noexcept
+    {
+        if(auto* result=::llvm::dyn_cast_or_null<::llvm::Instruction>(value);
+           result && result->getParent()==b.GetInsertBlock() && length)
+        {
+            result->setMetadata("uwvm.private.claim.span",::llvm::MDNode::get(b.getContext(),{
+                ::llvm::ConstantAsMetadata::get(b.getInt64(memory_index)),
+                ::llvm::ConstantAsMetadata::get(b.getInt64(length))}));
+        }
+    }
+
+    // local.tee leaves the exact result on the Wasm operand stack. Permit its
+    // simple store to a native local. Calls, writes elsewhere, a new block or
+    // a reloaded value all require the ordinary bounds proof.
+    [[nodiscard]] inline bool within_adjacent_private_claim(::llvm::IRBuilder<>& b, ::llvm::Value* address,
+        ::std::uint64_t memory_index, ::std::uint64_t offset, ::std::size_t bytes) noexcept
+    {
+        auto* block=b.GetInsertBlock();
+        auto* definition=::llvm::dyn_cast_or_null<::llvm::Instruction>(address);
+        if(!block || !bytes || !definition || definition->getParent()!=block) { return false; }
+        auto const* proof=definition->getMetadata("uwvm.private.claim.span");
+        if(!proof) { return false; }
+        auto it=b.GetInsertPoint();
+        for(unsigned remaining{12u}; remaining && it!=block->begin(); --remaining)
+        {
+            auto& inst=*--it;
+            if(&inst==definition)
+            {
+                auto const* index=::llvm::mdconst::extract<::llvm::ConstantInt>(proof->getOperand(0));
+                auto const extent=::llvm::mdconst::extract<::llvm::ConstantInt>(proof->getOperand(1))->getZExtValue();
+                return index->equalsInt(memory_index) && offset<=extent && bytes<=extent-offset;
+            }
+            if(auto* store=::llvm::dyn_cast<::llvm::StoreInst>(&inst))
+            {
+                if(!store->isSimple() || !::llvm::isa<::llvm::AllocaInst>(store->getPointerOperand())) { return false; }
+            }
+            else if(::llvm::isa<::llvm::CallBase>(inst) || inst.mayHaveSideEffects() || inst.isTerminator())
+            { return false; }
+        }
+        return false;
+    }
+
     // The caller proves ordinary bounds and supplies a canonical, untagged
     // native mapping. A true witness is native allocator metadata, never a
     // Guest alignment hint or pointer value. Integer addition is deliberately
@@ -50,7 +97,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_fro
         ::llvm::Value* tags, ::llvm::Value* raw, ::llvm::Value* offset,
         ::std::size_t bytes, bool shared, Failure&& fail,
         ::llvm::Value* private_data = nullptr, ::std::uint64_t immutable_minimum = 0,
-        bool deferred_fault=false, ::std::uint8_t comparison_mask=0xffu, unsigned tag_start=0u) noexcept
+        bool deferred_fault=false, ::std::uint8_t comparison_mask=0xffu, unsigned tag_start=0u,
+        bool readable_lookahead=false) noexcept
     {
         if(!tags || !raw || !offset || bytes==0u || bytes>16u ||
            !tags->getType()->isPointerTy() || !offset->getType()->isIntegerTy(64u) ||
@@ -59,32 +107,94 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_fro
         if(bits!=32u && bits!=64u) {return false;}
         if(comparison_mask==0u) { return true; } // Authenticated active MTE mapping checks the complete 4-bit tag.
         if(!tag_start) { tag_start=raw->getType()->getIntegerBitWidth()-4u; }
-        auto const tag{b.CreateAnd(b.CreateTrunc(b.CreateLShr(raw,tag_start),b.getInt8Ty()),b.getInt8(15u),"memtag.pointer")};
+        auto* const shifted{b.CreateLShr(raw,tag_start)};
+        if(auto* shift{::llvm::dyn_cast<::llvm::BinaryOperator>(shifted)})
+        {
+            // The optimizer may simplify this integer projection once the
+            // complete function, including loop backedges, is available.
+            b.GetInsertBlock()->getModule()->getOrInsertNamedMetadata("uwvm.memtag.extract");
+            shift->setMetadata("uwvm.memtag.extract", ::llvm::MDNode::get(b.getContext(), {}));
+        }
+        auto const tag{b.CreateAnd(b.CreateTrunc(shifted,b.getInt8Ty()),b.getInt8(15u),"memtag.pointer")};
         // The complete byte span already fits this native data mapping. On a
         // narrow host discard the proven-zero high bits before the shift.
         auto const native_offset{b.CreateZExtOrTrunc(offset,b.getIntNTy(bits))};
         auto const first{b.CreateLShr(native_offset,4u,"memtag.first")};
+        bool const reload_fault_color{!shared && !deferred_fault && comparison_mask==0xffu && private_data && immutable_minimum &&
+#if LLVM_VERSION_MAJOR >= 21
+            b.GetInsertBlock()->getModule()->getTargetTriple().getArch()==::llvm::Triple::x86_64};
+#else
+            ::llvm::Triple{b.GetInsertBlock()->getModule()->getTargetTriple()}.getArch()==::llvm::Triple::x86_64};
+#endif
+        // Translator-owned witness: the stable tag and data reservations are
+        // disjoint, private execution cannot retag concurrently, and the
+        // declared minimum remains committed across restore/growth.
+        if(!deferred_fault && comparison_mask==0xffu && !shared && bits==64u && private_data && immutable_minimum)
+        {
+            auto* const tag_global{::llvm::dyn_cast<::llvm::GlobalVariable>(tags->stripPointerCasts())};
+            auto* const data_global{::llvm::dyn_cast<::llvm::GlobalVariable>(private_data->stripPointerCasts())};
+            if(tag_global && data_global && tag_global!=data_global)
+                tag_global->setMetadata("uwvm.memtag.private.minimum.v1", ::llvm::MDNode::get(b.getContext(), {
+                    ::llvm::ConstantAsMetadata::get(b.getInt32(1u)),
+                    ::llvm::ValueAsMetadata::get(tag_global),
+                    ::llvm::ValueAsMetadata::get(data_global),
+                    ::llvm::ConstantAsMetadata::get(b.getInt64(immutable_minimum))}));
+        }
+        if(reload_fault_color && (bytes==16u || (readable_lookahead && bytes==8u)))
+        {
+            auto* const first_cell{b.CreateGEP(b.getInt8Ty(),tags,first)};
+            auto const last_granule = [&]() noexcept
+            { return b.CreateLShr(b.CreateAdd(native_offset,b.getInt64(bytes-1u)),4u); };
+            ::llvm::Value* mismatch{};
+            if(readable_lookahead)
+            {
+                // Bounds prove the actual granules; the owner's extra byte
+                // makes this word readable even at the last prepared tag.
+                // Equal neighboring tags prove success with one comparison.
+                // Only a mismatch needs to resolve the optional second byte.
+                auto* const stored{b.CreateAlignedLoad(b.getInt16Ty(),first_cell,::llvm::Align{1u})};
+                auto* const expected{b.CreateMul(b.CreateZExt(tag,b.getInt16Ty()),b.getInt16(0x0101u))};
+                mismatch=b.CreateICmpNE(stored,expected);
+            }
+            else
+            {
+                auto* const last_cell{b.CreateGEP(b.getInt8Ty(),tags,last_granule())};
+                auto* const first_tag{b.CreateAlignedLoad(b.getInt8Ty(),first_cell,::llvm::Align{1u})};
+                auto* const last_tag{b.CreateAlignedLoad(b.getInt8Ty(),last_cell,::llvm::Align{1u})};
+                mismatch=b.CreateOr(b.CreateICmpNE(tag,first_tag),b.CreateICmpNE(tag,last_tag));
+            }
+            auto* const function{b.GetInsertBlock()->getParent()};
+            auto* const bad{::llvm::BasicBlock::Create(b.getContext(),"memtag.wide.mismatch",function)};
+            auto* const good{::llvm::BasicBlock::Create(b.getContext(),"memtag.wide.matches",function)};
+            b.CreateCondBr(mismatch,bad,good,::llvm::MDBuilder{b.getContext()}.createBranchWeights(1u,2000u));
+            b.SetInsertPoint(bad);
+            auto* const check_first{b.CreateAlignedLoad(b.getInt8Ty(),first_cell,::llvm::Align{1u},true)};
+            auto* const first_bad{b.CreateICmpNE(check_first,tag)};
+            if(readable_lookahead)
+            {
+                // The next byte can belong to a different allocation or be
+                // padding. A contained access checks only its first granule.
+                auto* const low{b.CreateAnd(b.CreateTrunc(native_offset,b.getInt8Ty()),b.getInt8(15u))};
+                auto* const crosses{b.CreateICmpUGT(low,b.getInt8(16u-bytes))};
+                auto* const report{::llvm::BasicBlock::Create(b.getContext(),"memtag.wide.report",function)};
+                b.CreateCondBr(b.CreateOr(first_bad,crosses),report,good);
+                b.SetInsertPoint(report);
+            }
+            auto* const failing_granule{b.CreateSelect(first_bad,first,last_granule())};
+            auto* const cell{b.CreateGEP(b.getInt8Ty(),tags,failing_granule)};
+            auto* const reported{b.CreateAlignedLoad(b.getInt8Ty(),cell,::llvm::Align{1u},true)};
+            fail(b.CreateZExtOrTrunc(raw,b.getInt64Ty()),b.CreateShl(failing_granule,4u),
+                b.CreateZExt(tag,b.getInt32Ty()),b.CreateZExt(reported,b.getInt32Ty()));
+            if(b.GetInsertBlock()->empty() || !b.GetInsertBlock()->back().isTerminator()) { return false; }
+            b.SetInsertPoint(good);
+            return true;
+        }
         auto const check{[&](::llvm::Value* granule) noexcept
         {
             auto const address{b.CreateGEP(b.getInt8Ty(),tags,granule,"memtag.address")};
             auto const stored{b.CreateLoad(b.getInt8Ty(),address,"memtag.allocation")};
             stored->setAlignment(::llvm::Align{1u});
             if(shared) {stored->setAtomic(::llvm::AtomicOrdering::Monotonic);}
-            // Translator-owned witness: tags/data are distinct stable native
-            // reservations, private execution cannot retag concurrently, and
-            // the declared minimum remains committed across restore/growth.
-            // Guest custom metadata never supplies this witness.
-            if(!deferred_fault && comparison_mask==0xffu && !shared && bits == 64u && private_data && immutable_minimum != 0u)
-            {
-                auto* tag_global = ::llvm::dyn_cast<::llvm::GlobalVariable>(tags->stripPointerCasts());
-                auto* data_global = ::llvm::dyn_cast<::llvm::GlobalVariable>(private_data->stripPointerCasts());
-                if(tag_global && data_global && tag_global != data_global)
-                    tag_global->setMetadata("uwvm.memtag.private.minimum.v1", ::llvm::MDNode::get(b.getContext(), {
-                        ::llvm::ConstantAsMetadata::get(b.getInt32(1u)),
-                        ::llvm::ValueAsMetadata::get(tag_global),
-                        ::llvm::ValueAsMetadata::get(data_global),
-                        ::llvm::ConstantAsMetadata::get(b.getInt64(immutable_minimum))}));
-            }
             auto const fn{b.GetInsertBlock()->getParent()};
             auto const bad{::llvm::BasicBlock::Create(b.getContext(),"memtag.mismatch",fn)};
             auto const good{::llvm::BasicBlock::Create(b.getContext(),"memtag.matches",fn)};
@@ -99,8 +209,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_fro
             b.SetInsertPoint(bad);
             // The common fault ABI uses the granule's starting BYTE offset,
             // matching shadow_view::check, not the shadow-array element index.
+            auto* reported=stored;
+            if(reload_fault_color)
+            {
+                // Between the branch and this report the private owner cannot
+                // retag and there is no safepoint or callback. Fetch the same
+                // byte on the fault edge so x86 can compare memory directly
+                // on the success edge without keeping its value in a register.
+                reported=b.CreateAlignedLoad(b.getInt8Ty(),address,::llvm::Align{1u},true,"memtag.fault.allocation");
+            }
             fail(b.CreateZExtOrTrunc(raw,b.getInt64Ty()),b.CreateShl(b.CreateZExtOrTrunc(granule,b.getInt64Ty()),4u),
-                b.CreateZExt(tag,b.getInt32Ty()),b.CreateZExt(stored,b.getInt32Ty()));
+                b.CreateZExt(tag,b.getInt32Ty()),b.CreateZExt(reported,b.getInt32Ty()));
             // LLVM 23 getTerminator() requires a well-formed block and no
             // longer returns null for an unterminated block. Inspect the last
             // instruction without asking that API to assume the very property
@@ -123,7 +242,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_fro
             // Only the low nibble decides whether the last byte lies in the
             // next granule. Contained accesses still perform one shadow load.
             auto const within{b.CreateAnd(b.CreateTrunc(native_offset,b.getInt8Ty()),b.getInt8(15u))};
-            b.CreateCondBr(b.CreateICmpUGT(within,b.getInt8(16u-bytes)),second,done);b.SetInsertPoint(second);
+            auto const crosses{b.CreateICmpUGT(within,b.getInt8(16u-bytes))};
+            // Keep the first comparison next to the data access in ordinary
+            // private code. Unaligned accesses still check the second granule
+            // before touching data; no alignment is inferred from the memarg.
+            auto* weights{!shared && !deferred_fault ?
+                ::llvm::MDBuilder{b.getContext()}.createBranchWeights(1u,4u) : nullptr};
+            b.CreateCondBr(crosses,second,done,weights);
+            b.SetInsertPoint(second);
             if(!check(b.CreateAdd(first,b.getIntN(bits,1u),"memtag.next"))) {return false;}
             b.CreateBr(done);b.SetInsertPoint(done);
         }

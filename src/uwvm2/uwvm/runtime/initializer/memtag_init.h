@@ -43,6 +43,16 @@ namespace mt_init
         memory.backend = backend::software;
         return true;
     }
+
+    [[nodiscard]] inline bool admit_tag_access(owner& memory, mt::module_memory_policy policy,
+        ::uwvm2::utils::container::u8string_view caller) noexcept
+    {
+        if(memory.stores_memory_tags()) { return policy.check_tags() || allow_unchecked_caller(memory,caller); }
+        if(!policy.requires_tag_storage()) { return true; }
+        return error(caller,policy.check_tags() ?
+            u8"runtime.memtag checked conflicts with runtime.memtag no on a resolved memory" :
+            u8"runtime.memtag unchecked conflicts with runtime.memtag no on a resolved memory");
+    }
 }
 
 // The type of each local definition selects its shadow. Imported globals
@@ -95,7 +105,12 @@ try
                 if(::uwvm2::extension::adm::ignored_bits(type)) { return mt_init::error(name,u8"WasmADM import has no matching Wasm memory owner"); }
                 continue; // Host adapters can supply an ordinary memory.
             }
-            if(mt::is_tagged_memory(type) && !runtime.memory_policy.check_tags && !mt_init::allow_unchecked_caller(*owner,name)) { return false; }
+            if(mt::is_tagged_memory(type))
+            {
+                if(!owner->memory_type_ptr || !mt::is_tagged_memory(*owner->memory_type_ptr))
+                { return mt_init::error(name,u8"WasmMTE memory does not resolve to a declared WasmMTE owner"); }
+                if(!mt_init::admit_tag_access(*owner,runtime.memory_policy,name)) { return false; }
+            }
             if(i < imports && ::uwvm2::uwvm::io::show_verbose)
             {
                 auto const found{owner_names.find(owner)};
@@ -172,6 +187,10 @@ try
         }
         if(!mt::validate_global_tag_ranges(global_ranges))
         { return mt_init::error({},u8"linear globals descriptors overlap an allocation-tag granule on the same memory owner"); }
+        // The no mode disables tag publication after validating the same declarations.
+        auto const end{::std::remove_if(global_ranges.begin(),global_ranges.end(),[&](auto const& range) noexcept
+        { return !globals[range.plan_index].memory->stores_memory_tags(); })};
+        global_ranges.erase(end,global_ranges.end());
     }
     return true;
 }
@@ -185,7 +204,7 @@ catch(::std::bad_alloc const&)
 #endif
 
 [[nodiscard]] inline bool configure_owner_addressing(mt_init::owner& record, ::uwvm2::utils::container::u8string_view module_name,
-    bool caller_checks, ::std::optional<unsigned> saved_tag_start) noexcept
+    ::uwvm2::extension::memtag::module_memory_policy caller_policy, ::std::optional<unsigned> saved_tag_start) noexcept
 {
     namespace mt = ::uwvm2::extension::memtag;
     auto& memory{record.memory};
@@ -193,10 +212,13 @@ catch(::std::bad_alloc const&)
     auto const width{wasm_memory_is_address64(type) ? mt::address_width::i64 : mt::address_width::i32};
     auto const shared{wasm_memory_is_shared(type)};
     auto const k{::uwvm2::extension::adm::ignored_bits(type)};
-    if(mt::is_tagged_memory(type) && !caller_checks && !mt_init::allow_unchecked_caller(record,module_name)) { return false; }
-    auto const result{mt::is_tagged_memory(type) ? memory.enable_memtag(width, shared, k, record.backend, saved_tag_start) :
+    bool const store_tags{record.stores_memory_tags()};
+    if(mt::is_tagged_memory(type) && !mt_init::admit_tag_access(record,caller_policy,module_name)) { return false; }
+    auto const result{store_tags ? memory.enable_memtag(width, shared, k, record.backend, saved_tag_start) :
         memory.memtag_shadow.configure_adm(width, shared, k)};
-    if(result != mt::storage_error::none)
+    auto const& shadow{memory.memtag_shadow};
+    if(result != mt::storage_error::none || shadow.enabled() != store_tags ||
+       shadow.width() != width || shadow.ignored_bits() != k || shadow.shared() != shared)
     { return mt_init::error(module_name,u8"cannot initialize the declared memory address domain or selected WasmMTE backend"); }
     return true;
 }
@@ -219,7 +241,7 @@ catch(::std::bad_alloc const&)
             configure_mmap_owner(record, config, index, reservations);
             if(!initialize_native_memory<true>(record.memory, record.effective_limits, imports + index,
                                                wasm_memory_is_shared(declaration), wasm_memory_is_address64(declaration)) ||
-               !configure_owner_addressing(record, name))
+               !configure_owner_addressing(record, name, module.memory_policy))
             { return false; }
             report_mmap_owner(record.memory, declaration.limits, name, index);
             ++index;

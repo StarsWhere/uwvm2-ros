@@ -58,6 +58,22 @@ const ARMBaseTargetMachine &ARMAsmPrinter::getTM() const {
   return static_cast<const ARMBaseTargetMachine &>(TM);
 }
 
+void ARMAsmPrinter::emitFunctionBodyStart() {
+  // Guaranteed-tail callees own their incoming stack argument area and pop it
+  // on normal return. Account for the same stack adjustment at the outermost
+  // end of ARM EHABI unwinding so unwinding across cross-arity tail calls
+  // restores the caller's steady-state stack pointer.
+  if (TM.getTargetTriple().isTargetEHABICompatible() &&
+      MAI.getExceptionHandlingType() == ExceptionHandling::ARM &&
+      (MF->getFunction().needsUnwindTableEntry() ||
+       !MF->getLandingPads().empty())) {
+    if (unsigned ArgStack = AFI->getArgumentStackToRestore()) {
+      MCTargetStreamer &TS = *OutStreamer->getTargetStreamer();
+      static_cast<ARMTargetStreamer &>(TS).emitPad(ArgStack);
+    }
+  }
+}
+
 void ARMAsmPrinter::emitFunctionBodyEnd() {
   // Make sure to terminate any constant pools that were at the end
   // of the function.

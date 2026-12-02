@@ -225,6 +225,7 @@ def bulk_cases():
 
 def metadata_cases():
     admission = "wasmmte admission failed"
+    parser_admission = "invalid or disabled wasmmte global metadata"
     for bits in (32, 64):
         section = (LINEAR_GLOBALS, globals_v2(((1, 32, 32),)))
         # No MTE instruction occurs in this body: the metadata initializes tags on
@@ -264,7 +265,8 @@ def metadata_cases():
             payload = u(1)+u(1)+u(32)+u(16) if owner_format == "memtag.globals" else globals_v2(((0, 32, 16),))
             owner = module(widths=(bits,), export_memory=True, sections=((owner_format, payload),))
             raw = module(widths=(), imports=(("owner", "memory", bits),), sections=((LINEAR_GLOBALS, globals_v2(((0, 32, 16),))),))
-            yield Case(f"globals-cross-module-{bits}-{owner_format}", raw, 127, admission, (("owner", owner),))
+            wanted = parser_admission if owner_format == "memtag.globals" else admission
+            yield Case(f"globals-cross-module-{bits}-{owner_format}", raw, 127, wanted, (("owner", owner),))
     code = assertion(c(32) + mte(0x27, 0) + memory(0x28, 0), 0)
     code += assertion(c(32, 64) + mte(0x27, 1) + memory(0x28, 1), 0)
     yield Case("globals-mixed-address-widths", module(code, (32, 64), sections=((LINEAR_GLOBALS, globals_v2(((0, 32, 16), (1, 32, 16)))),)))
@@ -281,18 +283,22 @@ def metadata_cases():
     ]
     for name, payload in malformed:
         raw = module(widths=(32, 64), sections=((LINEAR_GLOBALS, payload),))
-        yield Case("globals-invalid-"+name, raw, 127, admission)
-        yield Case("globals-invalid-disabled-"+name, raw, 127, admission, disabled=True)
+        # Placement and overlap depend on the instantiated owner. Structural
+        # payload errors are rejected earlier by the Wasm file loader.
+        placement = name in {"range", "last-invalid", "byte-overlap", "granule-overlap"}
+        wanted = admission if placement else parser_admission
+        yield Case("globals-invalid-"+name, raw, 127, wanted)
+        yield Case("globals-invalid-disabled-"+name, raw, 127, wanted, disabled=True)
     linear = (LINEAR_GLOBALS, globals_v2(((1, 32, 16),)))
     legacy = ("memtag.globals", u(1)+u(1)+u(32)+u(16))
     for name, sections in (("duplicate", (linear, linear)), ("legacy-first", (legacy, linear)), ("linear-first", (linear, legacy))):
-        yield Case("globals-"+name, module(widths=(32, 32), sections=sections), 127, admission)
+        yield Case("globals-"+name, module(widths=(32, 32), sections=sections), 127, parser_admission)
     for disabled in (False,True):
         yield Case("globals-obsolete-v1-disabled"+str(int(disabled)),
-                   module(sections=(legacy,)),127,"obsolete memtag.globals",disabled=disabled)
+                   module(sections=(legacy,)),127,parser_admission,disabled=disabled)
         yield Case("globals-obsolete-empty-no-memory-disabled"+str(int(disabled)),
                    module(widths=(),sections=(("memtag.globals",u(1)+u(0)),)),
-                   127,"obsolete memtag.globals",disabled=disabled)
+                   127,parser_admission,disabled=disabled)
 
 
 def main():
@@ -346,7 +352,7 @@ def main():
             for preload in entry["preloads"]:
                 command += ["--wasm-preload-library", preload["file"], preload["name"]]
             if case.disabled:
-                command += ["--wasm-policy-global", "runtime.memtag-checks", "off"]
+                command += ["--wasm-policy-global", "runtime.memtag", "unchecked"]
             if case.extension_disabled:
                 command += ["--wasm-policy-global", "parser.memtag", "off"]
             command += ["--run", entry["file"]]

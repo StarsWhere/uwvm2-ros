@@ -66,7 +66,7 @@ def main():
             if engine == "aot":
                 common += ["--runtime-llvm-jit-cache-path", "disable", "--wasm-policy-global", "runtime.llvm.policy", "debug"]
             if disabled:
-                common += ["--wasm-policy-global", "runtime.memtag-checks", "off"]
+                common += ["--wasm-policy-global", "runtime.memtag", "unchecked"]
             for mode in ("record", "replay") if accepts else ("record",):
                 command = common + ["--debug-thread-history", mode, str(archive), "4194304", "--run", str(guest)]
                 completed = subprocess.run(command, capture_output=True, timeout=40)
@@ -83,6 +83,10 @@ def main():
                 legacy = out / (name + "-" + engine + "-legacy.uwsnap")
                 for mode in ("record", "replay"):
                     selected = [str(args.legacy_vm.resolve()) if mode == "record" else str(vm), *common[1:]]
+                    if mode == "record" and disabled:
+                        # The fixture explicitly invokes the old external VM here.
+                        index = selected.index("runtime.memtag")
+                        selected[index:index+2] = ["runtime.memtag-checks", "off"]
                     command = selected + ["--debug-thread-history", mode, str(legacy), "4194304", "--run", str(guest)]
                     completed = subprocess.run(command, capture_output=True, timeout=40)
                     log = (completed.stdout + completed.stderr).decode(errors="replace")
