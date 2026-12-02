@@ -1054,7 +1054,7 @@ Explicit Linux CLI SIGINT/SIGTERM delivery to the Source-owned WASI pipe; separa
 [--wasi-threads] <max-active> <max-spawns> <native-stack-bytes> <per-child-storage> <per-child-code[:llvm-ir-instructions[:llvm-basic-blocks]][,relocations=N]> <shared-memory-bytes>
 ```
 
-Select WASI Threads. Both counts accept unlimited. Stack bytes include guards. Code-budget suffixes set LLVM instruction and basic-block limits per module (defaults 1048576 and 262144, maxima 4194304 and 1048576). The default ELF relocation limit is 131072. An explicit count above 65536 requires 512 code bytes per requested relocation.
+Select WASI Threads. Both counts accept unlimited. Stack bytes include guards. Per-module LLVM defaults are 1048576 instructions and 262144 blocks. CODE:INSTRUCTIONS:BLOCKS allows up to 16777216 instructions and 4194304 blocks. Above 4194304 instructions or 1048576 blocks, grant 64 bytes per requested instruction or 128 bytes per requested block respectively. The default ELF relocation limit is 131072. An explicit count above 65536 requires 512 code bytes per requested relocation.
 
 ## `--wasip1-allow-overlapping-mount-paths`
 

@@ -1089,9 +1089,49 @@ inline constexpr CallSite* apply_llvm_jit_wasm_calling_conv(CallSite* call_inst)
 {
     if(call_inst == nullptr) { return nullptr; }
     auto ret{apply_llvm_jit_calling_conv(call_inst, get_llvm_jit_typed_calling_conv(*call_inst->getFunctionType()))};
+#if defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
+    // A cross-arity musttail can move the return address within the argument area.
+    // An unwinder visits the final callee without executing its callee-pop ret.
+    // Keep the caller's CFA and spills anchored to the frame pointer across a private TailCC call.
+    if(ret->getCallingConv() == ::llvm::CallingConv::Tail)
+    { ret->getFunction()->addFnAttr("frame-pointer", "all"); }
+#endif
     apply_llvm_jit_no_tail_call_marker(ret);
     return ret;
 }
+
+#if defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
+inline void restore_x86_tail_invoke_stacks(::llvm::Function& function)
+{
+    if(!function.hasPersonalityFn()) { return; }
+    for(auto& block: function)
+    {
+        auto* const landing{block.getLandingPadInst()};
+        if(landing == nullptr) { continue; }
+        bool private_tail_call{};
+        for(auto* predecessor: ::llvm::predecessors(&block))
+        {
+            auto const* invoke{::llvm::cast<::llvm::InvokeInst>(predecessor->getTerminator())};
+            if(invoke->getCallingConv() == ::llvm::CallingConv::Tail) { private_tail_call = true; break; }
+        }
+        if(!private_tail_call) { continue; }
+
+        // Save the actual native SP of each invoking edge, including ordinary C
+        // invokes that share this landing pad. On a tail transfer the final callee's
+        // argument area can be larger or smaller than the original invoke's area.
+        // Re-enter the caller with its own SP before a cleanup or host call uses it.
+        ::llvm::IRBuilder<> entry{landing};
+        auto* const saved{entry.CreatePHI(entry.getPtrTy(), block.getNumUses(), "x86.invoke.sp")};
+        for(auto* predecessor: ::llvm::predecessors(&block))
+        {
+            ::llvm::IRBuilder<> before{predecessor->getTerminator()};
+            saved->addIncoming(before.CreateStackSave(), predecessor);
+        }
+        entry.SetInsertPoint(landing->getNextNode());
+        entry.CreateStackRestore(saved);
+    }
+}
+#endif
 
 // Return the byte size used by the raw bridge ABI for one Wasm scalar value.  These sizes intentionally match the
 // parser's Wasm scalar storage types, not any native C++ promotion rules.
@@ -9181,6 +9221,11 @@ namespace sealed_compact_codegen {
     if(!finalize_runtime_llvm_jit_gc_root_frame(state.gc_root_frame, true)) { return false; }
     if(!state.emit_debug_safe_points && state.debug_native_provenance == nullptr && !state.emit_call_stack_frames)
     { coalesce_runtime_llvm_jit_generic_trap_blocks(*state.llvm_function); }
+#if defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
+    restore_x86_tail_invoke_stacks(*state.llvm_function);
+    if(state.llvm_public_entry_function != nullptr && state.llvm_public_entry_function != state.llvm_function)
+    { restore_x86_tail_invoke_stacks(*state.llvm_public_entry_function); }
+#endif
 #if defined(__linux__) && defined(__x86_64__) && !LLVM_THREAD_SANITIZER_BUILD
     if(state.shared_memtag_reader_length != nullptr) { finish_llvm_jit_shared_memtag_lease(state); }
 #endif

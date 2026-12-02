@@ -9212,6 +9212,20 @@ namespace uwvm2::runtime::lib
 
         }
 
+        [[nodiscard]] inline constexpr bool prefer_streamed_runtime_llvm_jit(::std::size_t function_count,
+            ::uwvm2::utils::container::u8string_view policy) noexcept
+        {
+#if defined(__linux__) && (defined(__i386__) || defined(__arm__))
+            constexpr ::std::size_t large_module_functions{32768uz};
+            return function_count >= large_module_functions && policy == u8"aot:max" &&
+                   !::uwvm2::uwvm::runtime::runtime_mode::runtime_compile_threads_existed;
+#else
+            static_cast<void>(function_count);
+            static_cast<void>(policy);
+            return false;
+#endif
+        }
+
         struct runtime_llvm_jit_parallel_object_emit_failure_state
         {
             // Shared cancellation flag: any worker failure makes the main materializer fall back to single-object MCJIT.
@@ -9720,6 +9734,34 @@ namespace uwvm2::runtime::lib
         // - Target triple and data layout are assigned before verification/optimization.
         // - Parallel object emission is an optimization, never a correctness dependency.
         // - Entry-address vectors are repopulated only after finalizeObject succeeds.
+        struct runtime_llvm_jit_fragment_target
+        {
+            ::uwvm2::utils::container::u8string cpu{};
+            ::uwvm2::utils::container::vector<::uwvm2::utils::container::u8string> features{};
+        };
+
+        [[nodiscard]] inline bool emit_runtime_llvm_jit_object_fragment(::llvm::Module& module,
+            ::std::unique_ptr<::llvm::MemoryBuffer>& output, void* opaque) noexcept
+        {
+            auto& target{*static_cast<runtime_llvm_jit_fragment_target*>(opaque)};
+            auto machine{make_runtime_llvm_jit_materialize_target_machine(target.cpu, target.features,
+                ::llvm::CodeGenOptLevel::Aggressive)};
+            if(machine == nullptr) { return false; }
+            set_llvm_module_target_triple_from_machine(module, *machine);
+            module.setDataLayout(machine->createDataLayout());
+            apply_runtime_llvm_jit_native_target_function_attrs(module, target.cpu, target.cpu, *machine);
+            if(!optimize_runtime_llvm_jit_module(module, *machine, runtime_llvm_jit_full_pipeline_kind::passbuilder_tuned,
+               ::llvm::CodeGenOptLevel::Aggressive, true, false)) { return false; }
+
+            ::llvm::legacy::PassManager passes{};
+            ::llvm::SmallVector<char, 0> bytes{};
+            ::llvm::raw_svector_ostream stream(bytes);
+            if(machine->addPassesToEmitFile(passes, stream, nullptr, ::llvm::CodeGenFileType::ObjectFile)) { return false; }
+            passes.run(module);
+            output=::llvm::MemoryBuffer::getMemBufferCopy({bytes.data(), bytes.size()}, "uwvm2-llvm-jit-fragment");
+            return static_cast<bool>(output);
+        }
+
         [[nodiscard]] inline constexpr bool try_materialize_runtime_module_llvm_jit(compiled_module_record& rec,
                                                                                     ::llvm::CodeGenOptLevel default_codegen_opt_level,
                                                                                     ::std::size_t extra_materialize_threads) noexcept
@@ -10054,9 +10096,9 @@ namespace uwvm2::runtime::lib
             }
 #endif
 
-            ::uwvm2::utils::container::vector<::std::unique_ptr<::llvm::MemoryBuffer>> parallel_object_outputs{};
+            auto parallel_object_outputs{::std::move(rec.llvm_jit_compiled.llvm_jit_object_fragments)};
             ::std::size_t parallel_object_defined_function_count{};
-            bool use_parallel_objects{};
+            bool use_parallel_objects{!parallel_object_outputs.empty()};
             // Compile-time-only specialization. Each private native alias is
             // resolved and authenticated below before any code is published.
             auto gc_private_clones=details::specialize_runtime_llvm_jit_gc_private_calls(*merged_module);
@@ -12375,6 +12417,22 @@ namespace uwvm2::runtime::lib
                         }
 #endif
 #endif
+                        runtime_llvm_jit_fragment_target streamed_target{};
+                        auto const stream_strategy{resolve_runtime_llvm_jit_full_materialize_strategy(
+                            ::llvm::CodeGenOptLevel::Aggressive, rec.runtime_module->translation)};
+                        if(prefer_streamed_runtime_llvm_jit(rec.runtime_module->local_defined_function_vec_storage.size(),
+                           stream_strategy.policy_name) && !llvm_jit_opt.emit_debug_safe_points && !llvm_jit_opt.checkpoint_profile &&
+                           !llvm_jit_opt.pending_numeric_plan && ensure_llvm_jit_native_target_initialized())
+                        {
+                            streamed_target.cpu = get_llvm_jit_host_cpu_name_storage();
+                            streamed_target.features = get_llvm_jit_host_target_attribute_storage();
+                            llvm_jit_opt.llvm_jit_object_fragment_callback = ::std::addressof(emit_runtime_llvm_jit_object_fragment);
+                            llvm_jit_opt.llvm_jit_object_fragment_context = ::std::addressof(streamed_target);
+                            if(::uwvm2::uwvm::io::show_verbose)
+                            {
+                                runtime_compile_threads_verbose_info(u8"Streaming native AOT object fragments for module ", rec.module_name, u8". ");
+                            }
+                        }
                         auto const llvm_jit_translation_start_time{runtime_compile_threads_verbose_now()};
                         rec.llvm_jit_compiled = ::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::compile_all_from_uwvm(
                             *rec.runtime_module,
