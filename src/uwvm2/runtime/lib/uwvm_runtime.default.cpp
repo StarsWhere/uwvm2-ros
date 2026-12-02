@@ -17875,6 +17875,39 @@ namespace uwvm2::runtime::lib
 #endif
     }
 
+    extern "C++" bool builtin_main_source_sha256_host_api(::std::array<::std::byte,32u>& out) noexcept
+    {
+        out={};
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+        // Only the ordinary interpreter profile is qualified for this proof.
+        // Other backends remain unobserved until their call provenance is tested.
+        if(!runtime_compiler_requests_uwvm_int_translation()) { return false; }
+        host_observer_caller_identity caller{};
+        if(!builtin_observed_caller_identity_host_api(caller) || !caller.generation) { return false; }
+        auto const& context{get_preload_call_context()};
+        if(context.module_id>=g_runtime.modules.size()) { return false; }
+        auto const& module{g_runtime.modules.index_unchecked(context.module_id)};
+        if(module.runtime_module!=caller.runtime_instance) { return false; }
+        auto const entry{::uwvm2::uwvm::wasm::storage::all_module.find(module.module_name)};
+        if(entry==::uwvm2::uwvm::wasm::storage::all_module.end() ||
+           entry->second.type!=::uwvm2::uwvm::wasm::type::module_type_t::exec_wasm) { return false; }
+        namespace full=::uwvm2::uwvm::runtime::full;
+        auto const source{full::selected_full_source_owner_pin()};
+        if(!full::full_source_instance::has_canonical_owner(source)) { return false; }
+        auto const* file{source->actual_validated_file(context.module_id,caller.generation,module.runtime_module)};
+        if(!file || file->binfmt_ver!=1u || !file->has_owned_source_image()) { return false; }
+        auto const length{file->source_size()};
+        if(length<8u || length>::uwvm2::utils::control::owned_file_image::maximum_bytes ||
+           length>static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)())) { return false; }
+        auto const* bytes{reinterpret_cast<::std::byte const*>(file->source_cbegin())};
+        if(!bytes) { return false; }
+        ::fast_io::sha256_context hash{};hash.update(bytes,bytes+length);hash.do_final();hash.digest_to_byte_ptr(out.data());
+        return true;
+#else
+        return false;
+#endif
+    }
+
     extern "C++" ::std::int32_t runtime_threaded_spawn_unavailable_host_api() noexcept
     {
         namespace i1t=::uwvm2::utils::control::wasithread;

@@ -127,6 +127,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params
 #endif
     namespace details
     {
+        inline bool guest_execution_fd_exists{}, guest_execution_schema_exists{}, guest_execution_template_exists{};
+#if defined(UWVM_MODULE)
+        extern "C++"
+#else
+        inline
+#endif
+        ::uwvm2::utils::cmdline::parameter_return_type guest_execution_callback(
+            ::uwvm2::utils::cmdline::parameter_parsing_results*,
+            ::uwvm2::utils::cmdline::parameter_parsing_results*,
+            ::uwvm2::utils::cmdline::parameter_parsing_results*) noexcept;
         inline int update_control_fd{-1}, diagnostic_control_fd{-1};
         inline bool diagnostic_control_fd_exists{}, release_diagnostic_requested{};
         inline ::uwvm2::utils::container::u8string_view update_call_export{};
@@ -143,6 +153,18 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params
             ::uwvm2::utils::cmdline::parameter_parsing_results*,
             ::uwvm2::utils::cmdline::parameter_parsing_results*) noexcept;
     }
+    inline constexpr ::uwvm2::utils::cmdline::parameter guest_execution_fd{
+        .name{u8"--guest-execution-fd"}, .describe{u8"Optional inherited launcher socket for a main guest execution observation."},
+        .usage{u8"<fd>"}, .handle{::std::addressof(details::guest_execution_callback)},
+        .is_exist{::std::addressof(details::guest_execution_fd_exists)}, .cate{::uwvm2::utils::cmdline::categorization::runtime}};
+    inline constexpr ::uwvm2::utils::cmdline::parameter guest_execution_schema{
+        .name{u8"--guest-execution-schema"}, .describe{u8"Print the guest execution observation schema."},
+        .handle{::std::addressof(details::guest_execution_callback)},
+        .is_exist{::std::addressof(details::guest_execution_schema_exists)}, .cate{::uwvm2::utils::cmdline::categorization::runtime}};
+    inline constexpr ::uwvm2::utils::cmdline::parameter guest_execution_template{
+        .name{u8"--guest-execution-template"}, .describe{u8"Print the canonical observation frame for a main module digest."},
+        .usage{u8"<sha256>"}, .handle{::std::addressof(details::guest_execution_callback)},
+        .is_exist{::std::addressof(details::guest_execution_template_exists)}, .cate{::uwvm2::utils::cmdline::categorization::runtime}};
     inline constexpr ::uwvm2::utils::cmdline::parameter diagnostic_control_fd{
         .name{u8"--diagnostic-control-fd"}, .describe{u8"Non-sensitive read-only diagnostics on a separate authenticated Unix seqpacket socket."},
         .usage{u8"<fd>"}, .handle{::std::addressof(details::update_option_callback)},

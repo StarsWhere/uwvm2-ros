@@ -4,6 +4,7 @@
 #ifndef UWVM_MODULE
 # include <uwvm2/utils/thread/monotonic_clock.h>
 #endif
+#if defined(UWVM_RUNTIME_LLVM_JIT)
 extern "C++"
 {
     // A fork copies the journal and mutex bytes, but not its native workers.
@@ -854,3 +855,4 @@ extern "C++"
     }
 
 }
+#endif

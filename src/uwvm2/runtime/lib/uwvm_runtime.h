@@ -1515,6 +1515,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::lib
         ::uwvm2::utils::container::u8string_view module_name{};
     };
     extern "C++" bool builtin_observed_caller_identity_host_api(host_observer_caller_identity& out) noexcept;
+    // Exact bytes of the currently executing main module at an actual builtin
+    // host call; returns false for preloads, missing owned sources or threads
+    // without a directly attributable ordinary builtin-call context.
+    extern "C++" bool builtin_main_source_sha256_host_api(::std::array<::std::byte,32u>& out) noexcept;
 
     // Internal trusted identity for builtin ROS imports. The name borrows the admitted runtime generation;
     // it must be copied before the host call ends. No guest argument supplies any part of this identity.

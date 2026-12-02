@@ -20,6 +20,7 @@
  ****************************************/
 
 #pragma once
+#include <uwvm2/runtime/guest_execution_observation.h>
 
 #ifndef UWVM_MODULE
 // std
@@ -48,6 +49,52 @@
 
 UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
 {
+#if defined(UWVM_MODULE)
+    extern "C++"
+#else
+    inline
+#endif
+    ::uwvm2::utils::cmdline::parameter_return_type guest_execution_callback(
+        ::uwvm2::utils::cmdline::parameter_parsing_results*,
+        ::uwvm2::utils::cmdline::parameter_parsing_results* current,
+        ::uwvm2::utils::cmdline::parameter_parsing_results* end) noexcept
+    {
+        using result=::uwvm2::utils::cmdline::parameter_return_type;
+        namespace observation=::uwvm2::runtime::guest_execution_observation;
+#if defined(__linux__)
+        auto write_all=[](::std::string_view data) noexcept
+        {
+            ::std::size_t at{};unsigned interrupted{};
+            while(at<data.size())
+            {
+                auto const n{::write(STDOUT_FILENO,data.data()+at,data.size()-at)};
+                if(n<0 && errno==EINTR && ++interrupted<16u) { continue; }
+                if(n<=0) { return false; }at+=static_cast<::std::size_t>(n);
+            }
+            return true;
+        };
+        if(current->str==u8"--guest-execution-schema")
+        { return write_all(observation::schema) && write_all("\n") ? result::return_imme : result::return_m1_imme; }
+        auto next{current+1};
+        if(next==end || next->type!=::uwvm2::utils::cmdline::parameter_parsing_results_type::arg) { return result::return_m1_imme; }
+        if(current->str==u8"--guest-execution-template")
+        {
+            observation::frame bytes{};
+            auto value{::std::string_view{reinterpret_cast<char const*>(next->str.data()),next->str.size()}};
+            if(!observation::encode(value,bytes)) { return result::return_m1_imme; }
+            return write_all({bytes.data(),bytes.size()}) ? result::return_imme : result::return_m1_imme;
+        }
+        unsigned fd{};
+        if(next->str.empty()) { return result::return_m1_imme; }
+        for(auto c:next->str)
+        { if(c<u8'0' || c>u8'9' || fd>104857u) { return result::return_m1_imme; }fd=fd*10u+static_cast<unsigned>(c-u8'0'); }
+        if(fd<3u || fd>1048576u || !observation::configure(static_cast<int>(fd))) { return result::return_m1_imme; }
+        next->type=::uwvm2::utils::cmdline::parameter_parsing_results_type::occupied_arg;
+        return result::def;
+#else
+        (void)current;(void)end;return result::return_m1_imme;
+#endif
+    }
 #if defined(UWVM_MODULE)
     extern "C++"
 #else

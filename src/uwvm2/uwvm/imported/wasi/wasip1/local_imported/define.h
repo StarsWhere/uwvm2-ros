@@ -22,6 +22,7 @@
 
 #pragma once
 #include <uwvm2/uwvm/io/host_diagnostics.h>
+#include <uwvm2/runtime/guest_execution_observation.h>
 
 #ifndef UWVM_MODULE
 // std
@@ -232,6 +233,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::imported::wasi::wasip1::local_imported
             }
             inline static void checked_call(local_imported_function_type& function) noexcept
             {
+                namespace guest_observation=::uwvm2::runtime::guest_execution_observation;
+                if(guest_observation::pending())
+                {
+                    ::std::array<::std::byte,32u> actual{};
+                    if(::uwvm2::runtime::lib::builtin_main_source_sha256_host_api(actual)) { guest_observation::observe(actual); }
+                }
                 namespace api=::uwvm2::utils::control::host_interfaces;
                 namespace diagnostic=::uwvm2::utils::control::host_diagnostics;
                 namespace environment=::uwvm2::imported::wasi::wasip1::environment;

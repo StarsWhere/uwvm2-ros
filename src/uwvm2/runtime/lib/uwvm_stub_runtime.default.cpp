@@ -52,6 +52,7 @@ namespace uwvm2::runtime::lib
 #endif
 
     extern "C++" bool builtin_observed_caller_identity_host_api(host_observer_caller_identity& out) noexcept { out = {}; return false; }
+    extern "C++" bool builtin_main_source_sha256_host_api(::std::array<::std::byte,32u>& out) noexcept { out = {}; return false; }
 
     extern "C++" bool ros_execution_backend_supported_host_api() noexcept { return false; }
     extern "C++" bool ros_caller_identity_host_api(ros_caller_identity& out, bool) noexcept { out = {}; return false; }

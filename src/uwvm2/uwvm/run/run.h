@@ -44,6 +44,7 @@
 #include <uwvm2/utils/container/standard.h>
 #include <uwvm2/utils/container/shared.h>
 #include <uwvm2/runtime/lib/uwvm_runtime_posix_abi.h>
+#include <uwvm2/runtime/guest_execution_observation.h>
 #include "release_diagnostics.h"
 
 #ifndef UWVM_MODULE
@@ -1342,6 +1343,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
 #endif
         }
         cfg.module_start = false;
+        // Library and module initializers have completed; a subsequent actual
+        // main-module WASI call can now prove guest execution. A start-only
+        // module remains intentionally unobserved by this narrow profile.
+        if(!::std::is_constant_evaluated()) { ::uwvm2::runtime::guest_execution_observation::arm(); }
         run_entry(main_module_name, cfg);
     }
 
@@ -2271,6 +2276,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         // Preloaded wasm modules and dynamic-link bindings are prepared before this function is entered.  This driver
         // consumes the resulting global command-line/storage state and performs the final ordered load/execute sequence.
 
+        if(::uwvm2::runtime::guest_execution_observation::enabled() &&
+           ::uwvm2::uwvm::wasm::storage::execute_wasm_mode != ::uwvm2::uwvm::wasm::base::mode::run)
+        { return static_cast<int>(::uwvm2::uwvm::run::retval::parameter_error); }
         bool owned_full_prepared{};
         [[maybe_unused]] bool reserve_restore_peer{};
 #if defined(UWVM2_HAS_THREADED_PROFILE_HOST_API) && UWVM2_HAS_THREADED_PROFILE_HOST_API
@@ -2370,6 +2378,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             // ordinary full without those modes keeps mapped source behavior.
             // The FD/HANDLE was authenticated above before any input effects.
             bool const retain_debug_image{
+                ::uwvm2::runtime::guest_execution_observation::enabled() ||
                 ::uwvm2::uwvm::cmdline::params::details::diagnostic_control_fd_exists ||
                 ::uwvm2::uwvm::cmdline::params::details::release_diagnostic_requested ||
                 ::uwvm2::uwvm::cmdline::params::details::update_control_fd >= 0 ||
