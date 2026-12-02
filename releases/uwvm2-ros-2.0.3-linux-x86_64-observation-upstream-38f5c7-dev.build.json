@@ -1,0 +1,28 @@
+{
+  "kind": "development-build",
+  "platform": "linux-x86_64",
+  "binary": "uwvm2-ros-2.0.3-linux-x86_64-observation-upstream-38f5c7-dev",
+  "sha256": "54b04bb0da750fcb0c018152c9f38b9d5f2d1c4be25c242a4b0fbe00351f9a16",
+  "source_commit": "38f5c7d2399d29d52cf86ea74e068350f1ea323a",
+  "upstream_commit": "a1fa783db54d60de15931e91d0e842f3b3182798",
+  "previous_observation_commit": "b1a2c8a11e72eacea17ac0181e615e733965a275",
+  "source_archive_sha256": "12e32fb5f1213e7932b26225617a79d71a3aa40baad248683d5451f1616a1511",
+  "source_manifest": "uwvm2-ros-2.0.3-linux-x86_64-observation-upstream-38f5c7-dev.source-manifest.json",
+  "compiler_commands": "uwvm2-ros-2.0.3-linux-x86_64-observation-upstream-38f5c7-dev.commands.json",
+  "compiler": "clang 22.1.8",
+  "compiler_sha256": "31a40dc31f3c15a47aa119aa148f339bf363d8f61202ddbdacbd3f24b71ba113",
+  "llvm_archive_sha256": "df0e1ecf16caf3489a272a5eea4eec9b0d82878f6477fa309504f918a0006384",
+  "openssl": "3.5.9 (static)",
+  "openssl_receipt": "uwvm2-ros-2.0.3-linux-x86_64-observation-upstream-38f5c7-dev.openssl.json",
+  "openssl_receipt_sha256": "fff6817c25a9881d7a72b601870edae14f3e9ef57f9bc43668246f5c75e41b01",
+  "profile": "interpreter-only, ROSv2, zero host defaults, WSEA, attachment OpenSSL, optimization level 1",
+  "build_image": "sha256:407466a74d6bd1e6cd7f798e8ef0e9d6d3736dd3532fe5bb12c4c8df4b3efbcc",
+  "tested_runtime": "Debian 13 x86_64, glibc 2.41",
+  "validation": [
+    "private-channel framing and invalid pipe",
+    "interpreter signed and unsigned main WASI execution with quiet, preload and forged-channel negatives",
+    "native deployer with signed guest and delegated cgroup through running and stopped",
+    "real wh, Hub HTTP and PostgreSQL signed receipts through running and stopped"
+  ],
+  "qualification": "development integration only; not a production or multi-platform release"
+}
