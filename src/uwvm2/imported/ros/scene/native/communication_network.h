@@ -14,6 +14,7 @@
  */
 #pragma once
 #include "external_process_only.h"
+#include "../communication.h"
 #include <uwvm2/utils/container/standard.h>
 #include <uwvm2/utils/container/shared.h>
 #include <rclcpp/context.hpp>
@@ -39,6 +40,8 @@ namespace uwvm2::imported::ros::scene::communication::ros2
         virtual ~network_policy()=default;
         virtual bool valid() const noexcept=0;
         virtual bool permits_domain(std::uint32_t) const noexcept{return valid();}
+        virtual bool permits_profile(transport selected,std::uint32_t domain,std::string_view enclave) const noexcept
+        {return selected==transport::unauthenticated_loopback&&enclave.empty()&&permits_domain(domain);}
     };
     class local_network : public network_policy
     {

@@ -74,12 +74,14 @@ def compile_definition(document):
   if key in profiles:raise ValueError('Duplicate semantic profile')
   profiles[key]=definition;metadata.append(meta);totals[kind+'s' if kind!='graph' else 'graphs']+=1
   limits=definition['limits'];totals['definition_bytes']+=len(compiled);totals['queue_bytes']+=limits.get('result.bytes',0) if kind=='graph' else limits.get('queue.bytes',0);totals['observers']+=limits.get('observers',0)
-  body+=core.u64(core.FAMILIES.index(kind))+core.u64(2 if kind=='type' else 1)+core.profile({'identity':meta['identity'],'sha256':meta['profile_sha256']})+core.u64(len(limits))
+  provider=2 if kind=='type' else 4 if definition['provider']=='ros2-sros-worker' else 1
+  body+=core.u64(core.FAMILIES.index(kind))+core.u64(provider)+core.profile({'identity':meta['identity'],'sha256':meta['profile_sha256']})+core.u64(len(limits))
   for key,value in limits.items():body+=core.text(key)+core.u64(value)
   body+=core.blob(compiled)
  if any(totals[k]>capacity[k] for k in CAPACITY_FIELDS):raise ValueError('Aggregate capacity exceeded')
  contexts=[d for d in definitions if d['family']=='context'];nodes=[d for d in definitions if d['family']=='node']
  if len(contexts)!=1 or len(nodes)!=1 or contexts[0]['definition']['domain']!=document['network']['domain']:raise ValueError('One matching context/node required')
+ if any(d['family']!='type' and d['provider']!=contexts[0]['provider'] for d in definitions):raise ValueError('Mixed communication worker security profiles')
  def dependency(ref,kind):
   core.profile(ref);found=profiles.get((ref['identity'],ref['sha256']))
   if not found or found['family']!=kind:raise ValueError('Missing exact profile dependency')

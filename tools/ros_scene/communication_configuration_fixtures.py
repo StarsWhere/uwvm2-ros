@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent JSON inputs and malformed-input checks for all closed communication definitions."""
-import argparse,copy,json
+import argparse,copy,json,hashlib
 from pathlib import Path
 import make_communication_definition as compiler
 
@@ -55,5 +55,24 @@ def main():
  except ValueError:denied+=1
  else:raise AssertionError('Duplicate JSON field accepted')
  assert denied==51
+ # The secure context is a distinct, explicit profile; neither name nor enclave
+ # can be combined with the existing unauthenticated provider.
+ secure={'family':'context','provider':'ros2-sros-worker','identity':'qualification-sros',
+         'limits':{'definition.bytes':4096,'instances':1},
+         'definition':{'domain':77,'enclave':'/wros/application','transport':'sros2-isolated'}}
+ def secure_bundle(doc,filename,raw=None):
+  if raw is None:raw,meta=compiler.compile_definition(doc);digest=meta['profile_sha256']
+  else:digest=hashlib.sha256(raw).hexdigest();raw=compiler.text(compiler.MAGIC)+compiler.text(doc['identity'])+compiler.blob(bytes.fromhex(digest))+raw
+  bundle=compiler.u64(0)+compiler.u64(4)+compiler.profile({'identity':doc['identity'],'sha256':digest})+compiler.u64(2)
+  for key,value in doc['limits'].items():bundle+=compiler.text(key)+compiler.u64(value)
+  (args.output/(filename+'.bundle')).write_bytes(bundle+compiler.blob(raw))
+ secure_bundle(secure,'context-sros')
+ for key,value in [('domain',0),('domain',101),('enclave',''),('enclave','/wros/other'),('transport','unauthenticated-loopback')]:
+  wrong=copy.deepcopy(secure);wrong['definition'][key]=value
+  try:compiler.compile_definition(wrong)
+  except ValueError:pass
+  else:raise AssertionError('Invalid SROS context accepted')
+ body=compiler.text('context')+compiler.text('ros2-sros-worker')+compiler.u64(77)+compiler.text('')+compiler.text('sros2-isolated')
+ secure_bundle(secure,'context-sros-bad-enclave',body)
  print('passed JSON compilation for 8 families, 2 bounded layouts and 51 closed-configuration rejection cases')
 if __name__=='__main__':main()

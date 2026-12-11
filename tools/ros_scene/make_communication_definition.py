@@ -82,16 +82,21 @@ def type_ref(value,expected=None):
 def compile_definition(document):
  exact(document,('family','provider','identity','limits','definition'));kind=document['family']
  if kind not in FAMILIES:raise ValueError('Unknown family')
- provider='canonical-schema' if kind=='type' else 'local-event-stream' if kind=='event' else 'ros2-loopback-worker'
- if document['provider']!=provider:raise ValueError('Wrong closed provider selection')
+ provider=document['provider']
+ if provider not in (('canonical-schema',) if kind=='type' else ('local-event-stream',) if kind=='event' else ('ros2-loopback-worker','ros2-sros-worker')):raise ValueError('Wrong closed provider selection')
  limits=document['limits'];required=[key for key,(families,_) in LIMITS.items() if kind in families];exact(limits,required)
  for key in required:unsigned(limits[key],LIMITS[key][1])
  if not limits['definition.bytes'] or ('instances' in limits and limits['instances']!=1):raise ValueError('Required positive deployment capacity')
  p=document['definition'];body=text(kind)+text(provider)
  if kind=='context':
   exact(p,('domain','enclave','transport'))
-  if p['enclave']!='':raise ValueError('Loopback profile makes no enclave authentication claim')
-  body+=u64(unsigned(p['domain'],232))+text(p['enclave'])+selected(p['transport'],('unauthenticated-loopback',))
+  if provider=='ros2-loopback-worker':
+   if p['enclave']!='' or p['transport']!='unauthenticated-loopback':raise ValueError('Loopback profile makes no enclave authentication claim')
+   domain=unsigned(p['domain'],232)
+  else:
+   if p['enclave']!='/wros/application' or p['transport']!='sros2-isolated' or not 1<=unsigned(p['domain'],100):raise ValueError('SROS profile requires its fixed enclave and domain')
+   domain=p['domain']
+  body+=u64(domain)+text(p['enclave'])+text(p['transport'])
  elif kind=='node':
   exact(p,('context','name','namespace'));name('/'+p['name'])
   if '/' in p['name']:raise ValueError('Node name cannot include slash')

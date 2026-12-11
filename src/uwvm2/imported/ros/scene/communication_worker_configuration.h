@@ -83,12 +83,14 @@ namespace uwvm2::imported::ros::scene::communication_worker_configuration
                 std::equal(value.descriptor.begin(),value.descriptor.end(),expected->schema.begin(),expected->schema.end());
         };
         communication::context_plan const* context{};communication::node_plan const* node{};
+        configuration::provider backend{};
         for(auto const& item:input.definitions)
         {
-            if(item.kind==configuration::family::context){if(context)return false;context=&std::get<communication::context_plan>(item.policy);}
+            if(item.kind==configuration::family::context){if(context)return false;context=&std::get<communication::context_plan>(item.policy);backend=item.backend;}
             if(item.kind==configuration::family::node){if(node)return false;node=&std::get<communication::node_plan>(item.policy);}
         }
-        if(!context||!node||node->context!=context->selected||context->domain!=input.network.domain)return false;
+        if(!context||!node||!communication::valid_transport(*context)||node->context!=context->selected||context->domain!=input.network.domain)return false;
+        for(auto const& item:input.definitions)if(item.kind!=configuration::family::type&&item.backend!=backend)return false;
         for(auto const& item:input.definitions)
         {
             switch(item.kind)
@@ -149,7 +151,7 @@ namespace uwvm2::imported::ros::scene::communication_worker_configuration
             for(std::uint64_t i{};i<count;++i)
             {
                 std::uint64_t family{},provider{},limits{};communication::profile selected;
-                if(!in.u64(family)||family>static_cast<std::uint64_t>(configuration::family::graph)||!in.u64(provider)||provider>3||
+                if(!in.u64(family)||family>static_cast<std::uint64_t>(configuration::family::graph)||!in.u64(provider)||provider>4||
                    !configuration::read_profile(in,selected)||!in.u64(limits)||limits>configuration::limit_fields.size())return error::invalid;
                 configuration::configuration config;
                 if(config.profile(static_cast<configuration::family>(family),static_cast<configuration::provider>(provider),selected)!=error::success)return error::invalid;

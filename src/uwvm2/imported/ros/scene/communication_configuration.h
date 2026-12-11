@@ -23,9 +23,9 @@ namespace uwvm2::imported::ros::scene::communication_configuration
 {
     inline constexpr std::string_view magic="uwvm.ros.communication.definition";
     enum class family:std::uint8_t{context,node,type,topic,service,action,graph,event};
-    enum class provider:std::uint8_t{unconfigured,ros2_loopback_worker,canonical_schema,local_event_stream};
+    enum class provider:std::uint8_t{unconfigured,ros2_loopback_worker,canonical_schema,local_event_stream,ros2_sros_worker};
     inline constexpr std::array<std::string_view,8> family_names{"context","node","type","topic","service","action","graph","event"};
-    inline constexpr std::array<std::string_view,4> provider_names{"unconfigured","ros2-loopback-worker","canonical-schema","local-event-stream"};
+    inline constexpr std::array<std::string_view,5> provider_names{"unconfigured","ros2-loopback-worker","canonical-schema","local-event-stream","ros2-sros-worker"};
     using owned_plan=std::variant<communication::context_plan,communication::node_plan,communication::type_plan,communication::topic_plan,
         communication::service_plan,communication_action_dispatch::plan,communication_graph_dispatch::plan,communication_event_dispatch::plan>;
     struct definition{family kind{};provider backend{};owned_plan policy;};
@@ -83,7 +83,8 @@ namespace uwvm2::imported::ros::scene::communication_configuration
         {
             if(profiled_||defined_||frozen_)return error::conflict;
             if(static_cast<std::size_t>(kind)>=family_names.size()||!selected_profile(selected)||
-                (kind==family::type?backend!=provider::canonical_schema:kind==family::event?backend!=provider::local_event_stream:backend!=provider::ros2_loopback_worker))return error::invalid;
+                (kind==family::type?backend!=provider::canonical_schema:kind==family::event?backend!=provider::local_event_stream:
+                 backend!=provider::ros2_loopback_worker&&backend!=provider::ros2_sros_worker))return error::invalid;
             std::uint64_t required{};for(std::size_t i{};i<limit_fields.size();++i)if(limit_fields[i].families&mask(kind))required|=std::uint64_t{1}<<i;
             kind_=kind;backend_=backend;selected_=std::move(selected);required_=required;profiled_=true;return error::success;
         }
@@ -120,8 +121,12 @@ namespace uwvm2::imported::ros::scene::communication_configuration
                 case family::context:
                 {
                     communication::context_plan p;p.selected=selected_;std::string_view network;
-                    if(!read_small(in,p.domain)||p.domain>232||!read_text(in,p.enclave)||!p.enclave.empty()||!in.text(network)||network!="unauthenticated-loopback")return error::invalid;
-                    p.network=communication::transport::unauthenticated_loopback;parsed=std::move(p);break;
+                    if(!read_small(in,p.domain)||!read_text(in,p.enclave)||!in.text(network))return error::invalid;
+                    if(backend_==provider::ros2_loopback_worker&&network=="unauthenticated-loopback")p.network=communication::transport::unauthenticated_loopback;
+                    else if(backend_==provider::ros2_sros_worker&&network=="sros2-isolated")p.network=communication::transport::sros2_isolated;
+                    else return error::invalid;
+                    if(!communication::valid_transport(p))return error::invalid;
+                    parsed=std::move(p);break;
                 }
                 case family::node:
                 {

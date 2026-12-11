@@ -29,7 +29,7 @@ struct fixture
     uwvm2::utils::container::std_vector<std::pair<text,std::uint64_t>> limits;wire::bytes definition;
     fixture(char const* directory,std::string_view name):owned(read(directory,name))
     {
-        wire::reader in{owned};std::uint64_t f{},p{},count{};assert(in.u64(f)&&f<8&&in.u64(p)&&p>0&&p<4&&cfg::read_profile(in,selected)&&in.u64(count)&&count<=cfg::limit_fields.size());
+        wire::reader in{owned};std::uint64_t f{},p{},count{};assert(in.u64(f)&&f<8&&in.u64(p)&&p>0&&p<5&&cfg::read_profile(in,selected)&&in.u64(count)&&count<=cfg::limit_fields.size());
         family=static_cast<cfg::family>(f);provider=static_cast<cfg::provider>(p);
         for(std::uint64_t i{};i<count;++i){text key;std::uint64_t value{};assert(cfg::read_text(in,key)&&in.u64(value));limits.push_back({std::move(key),value});}
         assert(in.blob(definition)&&in.done());
@@ -82,6 +82,9 @@ int main(int argc,char** argv)
         assert(complete);
 #endif
     }
+    fixture secure{argv[1],"context-sros"};validate(secure);
+    fixture invalid{argv[1],"context-sros-bad-enclave"};cfg::configuration rejected;invalid.configure(rejected);
+    assert(rejected.parse(invalid.definition)==s::error::invalid);
     std::array<std::uint8_t,1> good{1},bad{2};assert(s::communication::codecs::boolean::validate(good)&&!s::communication::codecs::boolean::validate(bad));
     std::array<std::uint8_t,9> nul{};nul[0]=1;assert(!s::communication::codecs::string::validate(nul));
     assert(s::communication::codecs::lookup_feedback::validate({})&&!s::communication::codecs::lookup_feedback::validate(good));

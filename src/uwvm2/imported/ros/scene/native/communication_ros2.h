@@ -1108,7 +1108,7 @@ namespace uwvm2::imported::ros::scene::communication::ros2
 
         error create_context(context_plan const& plan, std::shared_ptr<native_context>& output) noexcept override
         {
-            if(plan.network != transport::unauthenticated_loopback || !network || !network->permits_domain(plan.domain)) { return error::denied; }
+            if(!valid_transport(plan) || !network || !network->permits_profile(plan.network,plan.domain,plan.enclave)) { return error::denied; }
             try
             {
                 auto result = ::uwvm2::utils::container::make_shared<context>();

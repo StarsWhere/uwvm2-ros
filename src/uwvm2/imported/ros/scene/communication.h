@@ -434,7 +434,8 @@ namespace uwvm2::imported::ros::scene::communication
     enum class transport : std::uint8_t
     {
         disabled,
-        unauthenticated_loopback
+        unauthenticated_loopback,
+        sros2_isolated
     };
 
     struct context_plan
@@ -445,6 +446,13 @@ namespace uwvm2::imported::ros::scene::communication
         ::uwvm2::utils::container::std_string enclave;
         transport network{};
     };
+
+    /** Security modes are distinct deployment profiles; an enclave is never ambient authority. */
+    inline bool valid_transport(context_plan const& plan) noexcept
+    {
+        return (plan.network == transport::unauthenticated_loopback && plan.domain <= 232 && plan.enclave.empty()) ||
+               (plan.network == transport::sros2_isolated && plan.domain >= 1 && plan.domain <= 100 && plan.enclave == "/wros/application");
+    }
 
     struct node_plan
     {
@@ -1065,7 +1073,7 @@ namespace uwvm2::imported::ros::scene::communication
             if(!same_process()) { return error::denied; }
             std::lock_guard lock{mutex};
             if(frozen || retired || !native) { return error::denied; }
-            if(!value.authority || !valid(value.selected) || value.domain > 232 || value.network != transport::unauthenticated_loopback)
+            if(!value.authority || !valid(value.selected) || !valid_transport(value))
             {
                 return error::invalid;
             }
