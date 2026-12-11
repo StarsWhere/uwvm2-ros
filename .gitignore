@@ -25,9 +25,10 @@ __pycache__/
 !third-parties/openssl/**
 
 
-# Local build trees, dependency caches and editor state.
+# Local build trees, release outputs, dependency caches and editor state.
 /build-*/
 /tmp/
+/releases/
 .cache/
 .cursor/
 .codex/
