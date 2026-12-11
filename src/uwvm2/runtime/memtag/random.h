@@ -25,7 +25,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::memtag
     {
         struct tag_entropy_buffer
         {
+#if defined(UWVM_TEST)
             ::std::array<::std::uint8_t,256u> bytes{};
+#else
+            ::std::array<::std::uint8_t,4096u> bytes{};
+#endif
             ::std::size_t position{bytes.size()};
         };
         // VM-private OS entropy; no guest interface permission or address controls
@@ -109,6 +113,40 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::memtag
         return true;
 #else
         static_cast<void>(accept);
+        return false;
+#endif
+    }
+    [[nodiscard,gnu::always_inline]] inline bool try_peek_buffered_allocation_entropy(::std::uint16_t& word, ::std::size_t& pos) noexcept
+    {
+#if defined(__linux__)
+        auto const& buffer{details::entropy_buffer};
+        if(current_tag_entropy_observer || buffer.position > buffer.bytes.size() - 2u) [[unlikely]] { return false; }
+        pos = buffer.position;
+        word = static_cast<::std::uint16_t>(buffer.bytes[pos] | (unsigned(buffer.bytes[pos + 1u]) << 8u));
+        return true;
+#else
+        static_cast<void>(word);
+        static_cast<void>(pos);
+        return false;
+#endif
+    }
+    [[gnu::always_inline]] inline void commit_buffered_allocation_entropy(::std::size_t pos) noexcept
+    {
+#if defined(__linux__)
+        details::entropy_buffer.position = pos + 2u;
+#else
+        static_cast<void>(pos);
+#endif
+    }
+    [[nodiscard,gnu::always_inline]] inline bool try_buffered_random_byte(::std::uint8_t& out) noexcept
+    {
+#if defined(__linux__)
+        auto& buffer{details::entropy_buffer};
+        if(current_tag_entropy_observer || buffer.position >= buffer.bytes.size()) [[unlikely]] { return false; }
+        out = buffer.bytes[buffer.position++];
+        return true;
+#else
+        static_cast<void>(out);
         return false;
 #endif
     }

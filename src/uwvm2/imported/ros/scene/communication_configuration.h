@@ -161,7 +161,8 @@ namespace uwvm2::imported::ros::scene::communication_configuration
                 {
                     communication::service_plan p;p.selected=selected_;std::string_view role;
                     if(!read_profile(in,p.node)||!read_profile(in,p.request_type)||!read_profile(in,p.response_type)||!read_text(in,p.resolved_name)||!communication::absolute_name(p.resolved_name)||
-                        !read_text(in,p.service_type)||p.service_type!="std_srvs/srv/SetBool"||!in.text(role)||(role!="client"&&role!="server")||!read_qos(in,p.quality))return error::invalid;
+                        !read_text(in,p.service_type)||(!communication::codecs::find_service(p.service_type)&&!communication::codecs::canonical_type_path(p.service_type,"srv"))||
+                        !in.text(role)||(role!="client"&&role!="server")||!read_qos(in,p.quality))return error::invalid;
                     p.direction=role=="client"?communication::service_role::client:communication::service_role::server;p.pending=value("pending");p.max_request_bytes=value("request.bytes");
                     p.max_response_bytes=value("response.bytes");p.reserved_bytes=value("queue.bytes");p.max_deadline_ns=value("deadline.ns");
                     if(!p.pending||!p.max_request_bytes||!p.max_response_bytes||!p.max_deadline_ns||p.pending>p.reserved_bytes/std::max(p.max_request_bytes,p.max_response_bytes))return error::invalid;
@@ -171,9 +172,23 @@ namespace uwvm2::imported::ros::scene::communication_configuration
                 {
                     communication_action_dispatch::plan wrapper;auto& p=wrapper.policy;p.selected=selected_;std::string_view role;
                     if(!read_profile(in,wrapper.node_profile)||!read_type(in,p.goal)||!read_type(in,p.feedback)||!read_type(in,p.result)||!read_text(in,p.resolved_name)||
-                        !communication::absolute_name(p.resolved_name)||!read_text(in,p.action_type)||p.action_type!="tf2_msgs/action/LookupTransform"||!in.text(role)||(role!="client"&&role!="server")||
-                        !read_qos(in,p.goal_quality)||!read_qos(in,p.result_quality)||!read_qos(in,p.cancel_quality)||!read_qos(in,p.feedback_quality)||!read_qos(in,p.status_quality)||
-                        p.goal.validate!=communication::codecs::lookup_goal::validate||p.feedback.validate!=communication::codecs::lookup_feedback::validate||p.result.validate!=communication::codecs::lookup_result::validate)return error::invalid;
+                        !communication::absolute_name(p.resolved_name)||!read_text(in,p.action_type)||!in.text(role)||(role!="client"&&role!="server")||
+                        !read_qos(in,p.goal_quality)||!read_qos(in,p.result_quality)||!read_qos(in,p.cancel_quality)||!read_qos(in,p.feedback_quality)||!read_qos(in,p.status_quality))return error::invalid;
+                    if(auto const* act=communication::codecs::find_action(p.action_type))
+                    {
+                        if(p.goal.validate!=act->goal||p.feedback.validate!=act->feedback||p.result.validate!=act->result)return error::invalid;
+                    }
+                    else
+                    {
+                        auto matches_part=[&](communication::type_plan const& tp,std::string_view suffix1,std::string_view suffix2)noexcept
+                        {
+                            if(!tp.validate.bounded())return false;
+                            auto id=std::string_view{tp.type_identity};
+                            return id.starts_with(p.action_type)&&(id.substr(p.action_type.size())==suffix1||id.substr(p.action_type.size())==suffix2);
+                        };
+                        if(!communication::codecs::canonical_type_path(p.action_type,"action")||
+                           !matches_part(p.goal,"_Goal","Goal")||!matches_part(p.feedback,"_Feedback","Feedback")||!matches_part(p.result,"_Result","Result"))return error::invalid;
+                    }
                     p.direction=role=="client"?communication::actions::role::client:communication::actions::role::server;p.max_goals=value("goals");p.max_cancels_per_goal=value("cancels_per_goal");p.feedback_slots=value("feedback.items");
                     p.max_goal_bytes=value("goal.bytes");p.max_feedback_bytes=value("feedback.bytes");p.max_result_bytes=value("result.bytes");p.reserved_bytes=value("queue.bytes");p.transition_mask=value("transitions");p.max_deadline_ns=value("deadline.ns");p.retention_ns=value("retention.ns");
                     if(!p.max_goals||!p.max_goal_bytes||!p.max_result_bytes||!p.max_deadline_ns||!p.retention_ns||(p.transition_mask&~std::uint64_t{510}))return error::invalid;

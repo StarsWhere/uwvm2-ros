@@ -50,19 +50,22 @@
     if(!matches(signature.parameter,binding.parameters,binding.parameter_count) ||
        !matches(signature.result,binding.results,binding.result_count)) { return false; }
     auto const* adapter{lookup(function->links[1u])};
+    auto const is_rosv2{binding.ros_family==9u};
+    auto const binding_kind{is_rosv2?cp::builtin_ros_v2_binding_kind:(binding.ros_family?cp::builtin_ros_v1_binding_kind:cp::builtin_wasip1_binding_kind)};
+    auto const binding_rev{is_rosv2?1u:(binding.ros_family?binding.ros_family:1u)};
     if(adapter==nullptr || !cp::state_details::valid_builtin_binding(*adapter) ||
-       adapter->words!=::std::array<::std::uint64_t,8u>{binding.ros_family?cp::builtin_ros_v1_binding_kind:cp::builtin_wasip1_binding_kind,
-           binding.ros_family?binding.ros_family:1u,binding.function_index+1u,0u,0u,0u,0u,0u})
+       adapter->words!=::std::array<::std::uint64_t,8u>{binding_kind,binding_rev,binding.function_index+1u,0u,0u,0u,0u,0u})
     { return false; }
     // Recreate the complete 108-byte canonical DATA descriptor using FastIO.
     // An equal ordinal/signature alone does not authenticate the interface.
     ::std::array<unsigned char,cp::builtin_wasip1_binding_bytes> bytes{};
     ::fast_io::basic_obuffer_view<unsigned char> output{bytes.data(),bytes.data()+bytes.size()};
-    auto const magic=binding.ros_family?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
-        ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'};
+    auto const magic=is_rosv2?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','2','B','0','1'}:
+        (binding.ros_family?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
+        ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'});
     ::fast_io::operations::write_all(output,magic.data(),magic.data()+magic.size());
     ::fast_io::print(output,::fast_io::mnp::le_put<64u>(binding.function_index),
-        ::fast_io::mnp::le_put<64u>(::std::uint64_t{binding.ros_family?binding.ros_family:1u}));
+        ::fast_io::mnp::le_put<64u>(::std::uint64_t{binding_rev}));
     auto const* digest{reinterpret_cast<unsigned char const*>(binding.interface_sha256.data())};
     ::fast_io::operations::write_all(output,digest,digest+binding.interface_sha256.size());
     ::fast_io::print(output,::fast_io::mnp::le_put<64u>(static_cast<::std::uint64_t>(binding.parameter_count)),

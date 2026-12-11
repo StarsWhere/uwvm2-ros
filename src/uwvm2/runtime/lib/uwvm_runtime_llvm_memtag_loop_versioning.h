@@ -34,7 +34,7 @@ namespace uwvm_study::memtag_loop
     // a lifetime lease or cold compiler TLS scope does not enforce exclusion.
     inline bool requested() noexcept
     {
-        if(::uwvm2::extension::memtag::asynchronous_requested()) { return false; }
+        if(::uwvm2::extension::memtag::deferred_asynchronous_requested()) { return false; }
         auto const* value = std::getenv("UWVM_STUDY_MEMTAG_LOOP_VERSIONING");
         return value && std::strcmp(value,"exclusive-private") == 0;
     }

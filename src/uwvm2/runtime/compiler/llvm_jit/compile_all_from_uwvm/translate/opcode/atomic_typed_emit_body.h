@@ -174,7 +174,7 @@
             auto typed{[&]<typename Address,bool Shared>() noexcept
             {
                 auto const call{emit_memtag_bridge_call.template operator()<llvm_jit_memtag_atomic_bridge<Address,Shared>,
-                    llvm_jit_memtag_atomic_bridge<Address,Shared,true>>(signature,arguments,discriminator)};
+                    llvm_jit_memtag_atomic_bridge<Address,Shared,true>>(signature,arguments,discriminator,Shared)};
                 if constexpr(Shared)
                 {
                     if(call==nullptr||!mark_memtag_shared_lease_call(*call,memtag_shared_access_family::atomic,
@@ -186,7 +186,42 @@
                 (shared ? typed.template operator()<::std::uint64_t,true>() : typed.template operator()<::std::uint64_t,false>()) :
                 (shared ? typed.template operator()<::std::uint32_t,true>() : typed.template operator()<::std::uint32_t,false>())};
             if(result==nullptr) { return false; }
-            if(!is_store) { push_operand(result_type,ir_builder.CreateZExtOrTrunc(result,llvm_result_type)); }
+            ::llvm::Value* final_result{result};
+            if(shared && !state.debug_activation_enabled && !state.emit_debug_safe_points)
+            {
+                final_result = emit_llvm_jit_shared_memtag_access(state, result, address.value, offset, bytes,
+                    [&](::llvm::Value* data_ptr) noexcept -> ::llvm::Value*
+                    {
+                        if(is_store)
+                        {
+                            if(!emit_llvm_jit_atomic_store(ir_builder, data_ptr, bytes, store_value)) { return nullptr; }
+                            return ir_builder.getInt64(0u);
+                        }
+                        if(is_rmw)
+                        {
+                            using rmw_operation = ::uwvm2::runtime::compiler::shared::wasm_threads::atomic_rmw_operation;
+                            rmw_operation operation{};
+                            switch(instruction.descriptor.kind)
+                            {
+                                case atomic::atomic_instruction_kind::add: operation = rmw_operation::add; break;
+                                case atomic::atomic_instruction_kind::sub: operation = rmw_operation::sub; break;
+                                case atomic::atomic_instruction_kind::and_: operation = rmw_operation::and_; break;
+                                case atomic::atomic_instruction_kind::or_: operation = rmw_operation::or_; break;
+                                case atomic::atomic_instruction_kind::xor_: operation = rmw_operation::xor_; break;
+                                case atomic::atomic_instruction_kind::exchange: operation = rmw_operation::exchange; break;
+                                case atomic::atomic_instruction_kind::compare_exchange: operation = rmw_operation::compare_exchange; break;
+                                default: return nullptr;
+                            }
+                            auto* const old{emit_llvm_jit_atomic_rmw(ir_builder, data_ptr, operation, bytes, store_value, expected_value)};
+                            return old ? ir_builder.CreateZExtOrTrunc(old, carrier) : nullptr;
+                        }
+                        auto* const loaded{emit_llvm_jit_atomic_load(ir_builder, data_ptr, bytes, llvm_result_type)};
+                        return loaded ? ir_builder.CreateZExtOrTrunc(loaded, carrier) : nullptr;
+                    }, llvm_jit_shared_memtag_effect::atomic_access, is_store || is_rmw);
+                if(final_result == nullptr) { return false; }
+            }
+            if(shared) { apply_llvm_jit_host_calling_conv(result); }
+            if(!is_store) { push_operand(result_type,ir_builder.CreateZExtOrTrunc(final_result,llvm_result_type)); }
             return true;
         }
         if(is_rmw)

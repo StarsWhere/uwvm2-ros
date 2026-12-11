@@ -75,8 +75,13 @@ namespace uwvm2::imported::ros::scene
     }();
     static_assert(std::adjacent_find(callable_names.begin(),callable_names.end())==callable_names.end());
     static_assert(std::all_of(callable_names.begin(),callable_names.end(),[](auto name){return !name.empty()&&name.size()<=64;}));
+    inline constexpr std::size_t callable_index(std::string_view name) noexcept
+    {
+        auto it=std::lower_bound(callable_names.begin(),callable_names.end(),name);
+        return it!=callable_names.end()&&*it==name?static_cast<std::size_t>(it-callable_names.begin()):callable_names.size();
+    }
     inline bool callable(std::string_view name) noexcept
-    {return std::binary_search(callable_names.begin(),callable_names.end(),name);}
+    {return callable_index(name)!=callable_names.size();}
     inline std::optional<purpose> parse_purpose(std::string_view text) noexcept
     {
         for(std::size_t i{};i<purpose_names.size();++i)if(text==purpose_names[i])return static_cast<purpose>(i);
@@ -92,6 +97,9 @@ namespace uwvm2::imported::ros::scene
     {
         ::uwvm2::utils::container::std_string name;
         ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,exposure,std::less<>> interfaces;
+        // Compiled from explicit settings at configuration time. Implicit
+        // discovery exposure still uses interface_exposure().
+        std::array<bool,callable_names.size()> allowed_interfaces{};
         ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,grant,std::less<>> grants;
         permission_report::policy observation;
         std::uint64_t module_call_bytes{},module_call_routes{};bool module_call_budget_set{};
@@ -127,6 +135,40 @@ namespace uwvm2::imported::ros::scene
         ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,bridge_configuration,std::less<>> bridge_plans;
         bool device_budget_set{};
         platform_extensions::policy platform_children;
+        std::uint32_t aimdk_selected_version{};
+        bool aimdk_codec_denied{};
+        std::uint32_t agilex_selected_profile{};
+        bool agilex_codec_denied{};
+        std::uint32_t booster_selected_profile{};
+        std::uint32_t boston_dynamics_selected_profile{};
+        std::uint32_t clearpath_selected_profile{};
+        std::uint32_t deep_robotics_selected_profile{};
+        std::uint32_t dobot_selected_profile{};
+        std::uint32_t doosan_selected_profile{};
+        std::uint32_t elephant_selected_profile{};
+        std::uint32_t fanuc_selected_profile{};
+        std::uint32_t flexiv_selected_profile{};
+        std::uint32_t fourier_selected_profile{};
+        std::uint32_t franka_selected_profile{};
+        std::uint32_t hello_robot_selected_profile{};
+        std::uint32_t kinova_selected_profile{};
+        std::uint32_t kuka_selected_profile{};
+        bool booster_codec_denied{};
+        bool boston_dynamics_codec_denied{};
+        bool clearpath_codec_denied{};
+        bool deep_robotics_codec_denied{};
+        bool dobot_codec_denied{};
+        bool doosan_codec_denied{};
+        bool elephant_codec_denied{};
+        bool fanuc_codec_denied{};
+        bool flexiv_codec_denied{};
+        bool fourier_codec_denied{};
+        bool franka_codec_denied{};
+        bool hello_robot_codec_denied{};
+        bool kinova_codec_denied{};
+        bool kuka_codec_denied{};
+        std::array<std::uint32_t,20> remaining_selected_profile{};
+        std::array<bool,20> remaining_codec_denied{};
         device_dispatch::limits device_capacity;
         device_supervisor::plan device_supervision;
         ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,device_configuration,std::less<>> device_plans;
@@ -173,9 +215,10 @@ namespace uwvm2::imported::ros::scene
     {
         mutable std::mutex mutex;
         ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,environment,std::less<>> environments;
-        ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,::uwvm2::utils::container::std_string,std::less<>> memberships;
+        // Environment nodes are never erased or moved during deployment.
+        ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,environment*,std::less<>> memberships;
         call_audit::journal result_audit;
-        bool frozen{},retired{},providers_ready{};
+        bool frozen{},retired{},providers_ready{},virtual_replay_only{};
         bool const declarations_only{};
         std::optional<module_buffer_audit::limits> payload_journal;
         inline static std::atomic<std::uint64_t> next_environment{1};
@@ -282,7 +325,23 @@ namespace uwvm2::imported::ros::scene
         {
             auto children=entry.platform_children;
             if(auto status=children.seal();status!=error::success)return status;
-            if(entry.drivers)if(auto status=entry.drivers->validate_platforms(children);status!=error::success)return status;
+            if(entry.drivers)if(auto status=entry.drivers->validate_platforms(children,entry.aimdk_selected_version?entry.aimdk_selected_version:0x010000u,
+                    entry.agilex_selected_profile?entry.agilex_selected_profile:platform_extensions::agilex_default,
+                    entry.booster_selected_profile?entry.booster_selected_profile:platform_extensions::booster_default,
+                    entry.boston_dynamics_selected_profile?entry.boston_dynamics_selected_profile:platform_extensions::boston_dynamics_default,
+                    entry.clearpath_selected_profile?entry.clearpath_selected_profile:platform_extensions::clearpath_default,
+                    entry.deep_robotics_selected_profile?entry.deep_robotics_selected_profile:platform_extensions::deep_robotics_default,
+                    entry.dobot_selected_profile?entry.dobot_selected_profile:platform_extensions::dobot_default,
+                    entry.doosan_selected_profile?entry.doosan_selected_profile:platform_extensions::doosan_default,
+                    entry.elephant_selected_profile?entry.elephant_selected_profile:platform_extensions::elephant_default,
+                    entry.fanuc_selected_profile?entry.fanuc_selected_profile:platform_extensions::fanuc_default,
+                    entry.flexiv_selected_profile?entry.flexiv_selected_profile:platform_extensions::flexiv_default,
+                    entry.fourier_selected_profile?entry.fourier_selected_profile:platform_extensions::fourier_default,
+                    entry.franka_selected_profile?entry.franka_selected_profile:platform_extensions::franka_default,
+                    entry.hello_robot_selected_profile?entry.hello_robot_selected_profile:platform_extensions::hello_robot_default,
+                    entry.kinova_selected_profile?entry.kinova_selected_profile:platform_extensions::kinova_default,
+                    entry.kuka_selected_profile?entry.kuka_selected_profile:platform_extensions::kuka_default,
+                    entry.remaining_selected_profile);status!=error::success)return status;
             next=::uwvm2::utils::container::make_shared<broker>();
             for(auto const& [action,state]:entry.interfaces)
                 if(auto result=next->permissions.expose(action,state);result!=error::success)return result;
@@ -671,11 +730,11 @@ namespace uwvm2::imported::ros::scene
         }
         error activate(environment& entry,caller who,std::shared_ptr<broker>& output)
         {
+            if(virtual_replay_only)return error::denied;
             if(entry.generation&&entry.generation!=who.generation)return error::denied;
-            auto selected=entry.live;
-            if(auto result=selected->permissions.enroll(who);result!=error::success)return result;
+            if(auto result=entry.live->permissions.enroll(who);result!=error::success)return result;
             entry.generation=who.generation;
-            output=std::move(selected);return error::success;
+            output=entry.live;return error::success;
         }
         error freeze()
         {
@@ -697,7 +756,7 @@ namespace uwvm2::imported::ros::scene
                     (void)route;auto bytes=module_exchange::reservation(plan);
                     auto client=memberships.find(plan.client),server=memberships.find(plan.server);
                     if(!entry.module_call_budget_set||!module_exchange::valid(plan)||bytes>entry.module_call_bytes-module_bytes||
-                       client==memberships.end()||server==memberships.end()||client->second!=name||server->second!=name)return error::invalid;
+                       client==memberships.end()||server==memberships.end()||client->second!=&entry||server->second!=&entry)return error::invalid;
                     module_bytes+=bytes;
                 }
                 if(module_bytes>static_cast<std::uint64_t>(INT64_MAX)-total_bytes)return error::too_large;
@@ -889,9 +948,9 @@ namespace uwvm2::imported::ros::scene
                 auto member=memberships.find(module);
                 if(member!=memberships.end())
                 {
-                    length=member->second.size();
+                    length=member->second->name.size();
                     if(length>group.size())return;
-                    std::copy_n(member->second.data(),length,group.data());
+                    std::copy_n(member->second->name.data(),length,group.data());
                 }
             }
             result_audit.observe({group.data(),length},module,generation,function,result,now,sink,point);
@@ -921,7 +980,8 @@ namespace uwvm2::imported::ros::scene
             drivers::protocol::binding const& identity,drivers::limits capacity)
         {
             std::lock_guard lock{mutex};auto found=environments.find(name);auto member=memberships.find(module);
-            if(frozen||retired||found==environments.end()||!found->second.drivers||member==memberships.end()||member->second!=name)return error::denied;
+            if(frozen||retired||found==environments.end()||!found->second.drivers||member==memberships.end()||
+               member->second!=&found->second)return error::denied;
             auto grant=found->second.grants.find(alias);
             if(grant==found->second.grants.end()||grant->second.kind!=purpose::driver||grant->second.binding!="registered-driver")return error::denied;
             auto [item,inserted]=found->second.driver_aliases.emplace(alias);if(!inserted)return error::conflict;
@@ -1049,6 +1109,232 @@ namespace uwvm2::imported::ros::scene
                 return found->second.observation.deny(target,function)?error::success:error::conflict;
             }
             if(frozen)return error::invalid;
+            if(category=="platform_extension.version" && module==platform_extensions::agilex_child)
+            {
+                auto profile=platform_extensions::find_agilex_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.agilex_selected_profile)return error::conflict;
+                found->second.agilex_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::agilex_child && value=="deny")
+            {
+                found->second.agilex_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::booster_child)
+            {
+                auto profile=platform_extensions::find_booster_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.booster_selected_profile)return error::conflict;
+                found->second.booster_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::booster_child && value=="deny")
+            {
+                found->second.booster_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::boston_dynamics_child)
+            {
+                auto profile=platform_extensions::find_boston_dynamics_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.boston_dynamics_selected_profile)return error::conflict;
+                found->second.boston_dynamics_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::boston_dynamics_child && value=="deny")
+            {
+                found->second.boston_dynamics_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::clearpath_child)
+            {
+                auto profile=platform_extensions::find_clearpath_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.clearpath_selected_profile)return error::conflict;
+                found->second.clearpath_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::clearpath_child && value=="deny")
+            {
+                found->second.clearpath_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::deep_robotics_child)
+            {
+                auto profile=platform_extensions::find_deep_robotics_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.deep_robotics_selected_profile)return error::conflict;
+                found->second.deep_robotics_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::deep_robotics_child && value=="deny")
+            {
+                found->second.deep_robotics_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::dobot_child)
+            {
+                auto profile=platform_extensions::find_dobot_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.dobot_selected_profile)return error::conflict;
+                found->second.dobot_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::dobot_child && value=="deny")
+            {
+                found->second.dobot_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::doosan_child)
+            {
+                auto profile=platform_extensions::find_doosan_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.doosan_selected_profile)return error::conflict;
+                found->second.doosan_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::doosan_child && value=="deny")
+            {
+                found->second.doosan_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::elephant_child)
+            {
+                auto profile=platform_extensions::find_elephant_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.elephant_selected_profile)return error::conflict;
+                found->second.elephant_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::elephant_child && value=="deny")
+            {
+                found->second.elephant_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::fanuc_child)
+            {
+                auto profile=platform_extensions::find_fanuc_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.fanuc_selected_profile)return error::conflict;
+                found->second.fanuc_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::fanuc_child && value=="deny")
+            {
+                found->second.fanuc_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::flexiv_child)
+            {
+                auto profile=platform_extensions::find_flexiv_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.flexiv_selected_profile)return error::conflict;
+                found->second.flexiv_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::flexiv_child && value=="deny")
+            {
+                found->second.flexiv_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::fourier_child)
+            {
+                auto profile=platform_extensions::find_fourier_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.fourier_selected_profile)return error::conflict;
+                found->second.fourier_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::fourier_child && value=="deny")
+            {
+                found->second.fourier_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::franka_child)
+            {
+                auto profile=platform_extensions::find_franka_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.franka_selected_profile)return error::conflict;
+                found->second.franka_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::franka_child && value=="deny")
+            {
+                found->second.franka_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::hello_robot_child)
+            {
+                auto profile=platform_extensions::find_hello_robot_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.hello_robot_selected_profile)return error::conflict;
+                found->second.hello_robot_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::hello_robot_child && value=="deny")
+            {
+                found->second.hello_robot_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::kinova_child)
+            {
+                auto profile=platform_extensions::find_kinova_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.kinova_selected_profile)return error::conflict;
+                found->second.kinova_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::kinova_child && value=="deny")
+            {
+                found->second.kinova_codec_denied=true;
+                return error::success;
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::kuka_child)
+            {
+                auto profile=platform_extensions::find_kuka_profile(value);
+                if(!profile)return error::invalid;
+                if(found->second.kuka_selected_profile)return error::conflict;
+                found->second.kuka_selected_profile=profile->id;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::kuka_child && value=="deny")
+            {
+                found->second.kuka_codec_denied=true;
+                return error::success;
+            }
+            for(std::size_t idx{};idx<platform_extensions::remaining_descriptors.size();++idx)
+            {
+                auto const& desc=platform_extensions::remaining_descriptors[idx];
+                if(module!=desc.child)continue;
+                if(category=="platform_extension.version")
+                {
+                    std::uint32_t pid{};
+                    if(!desc.find_profile(value,pid))return error::invalid;
+                    if(found->second.remaining_selected_profile[idx])return error::conflict;
+                    found->second.remaining_selected_profile[idx]=pid;
+                    return error::success;
+                }
+                if(category=="platform_extension.codec" && value=="deny")
+                {
+                    found->second.remaining_codec_denied[idx]=true;
+                    return error::success;
+                }
+            }
+            if(category=="platform_extension.version" && module==platform_extensions::agibot_child)
+            {
+                auto selected=platform_extensions::aimdk_version(value);
+                if(!selected)return error::invalid;
+                if(found->second.aimdk_selected_version)return error::conflict;
+                found->second.aimdk_selected_version=selected;
+                return error::success;
+            }
+            if(category=="platform_extension.codec" && module==platform_extensions::agibot_child && value=="deny")
+            {
+                found->second.aimdk_codec_denied=true;
+                return error::success;
+            }
             if(category=="platform_extension")
             {
                 if(value!="enable"&&value!="disable")return error::invalid;
@@ -1176,15 +1462,18 @@ namespace uwvm2::imported::ros::scene
         {
             std::lock_guard lock{mutex};auto it=environments.find(name);
             if(frozen||retired||it==environments.end()||module.empty()||module.size()>1024||module.find('\0')!=module.npos)return error::invalid;
-            if(memberships.contains(module))return error::conflict;
-            memberships.emplace(std::move(module),it->first);return error::success;
+            return memberships.try_emplace(std::move(module),&it->second).second?error::success:error::conflict;
         }
         /** @brief Set one exact imported function to hidden, deny or allow. */
         error expose(std::string_view name,::uwvm2::utils::container::std_string action,exposure state)
         {
             std::lock_guard lock{mutex};auto it=environments.find(name);
-            if(frozen||retired||it==environments.end()||!callable(action)||state>exposure::allow)return error::invalid;
-            return it->second.interfaces.emplace(std::move(action),state).second?error::success:error::conflict;
+            auto index=callable_index(action);
+            if(frozen||retired||it==environments.end()||index==callable_names.size()||state>exposure::allow)return error::invalid;
+            auto& entry=it->second;
+            if(!entry.interfaces.emplace(std::move(action),state).second)return error::conflict;
+            entry.allowed_interfaces[index]=state==exposure::allow;
+            return error::success;
         }
         /** @brief Add a validated resource grant, without enabling its imports. */
         error allow(std::string_view name,grant value)
@@ -2042,7 +2331,132 @@ namespace uwvm2::imported::ros::scene
         {
             std::lock_guard lock{mutex};if(retired)return exposure::hidden;
             auto owner=memberships.find(module);if(owner==memberships.end())return exposure::hidden;
-            return interface_exposure(environments.at(owner->second),action).first;
+            return interface_exposure(*owner->second,action).first;
+        }
+        error caller_aimdk_version(std::string_view module, bool codec, std::uint32_t& version, platform_extensions::platform_id platform=platform_extensions::platform_id::agibot) const
+        {
+            std::lock_guard lock{mutex};
+            auto member=memberships.find(module);
+            if(retired || virtual_replay_only || member==memberships.end())return error::denied;
+            auto const& entry=*member->second;
+            if(platform==platform_extensions::platform_id::agilex)
+            {
+                if(codec && (entry.agilex_codec_denied || !entry.platform_children.enabled(platform_extensions::agilex_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.agilex_selected_profile?entry.agilex_selected_profile:platform_extensions::agilex_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::booster)
+            {
+                if(codec && (entry.booster_codec_denied || !entry.platform_children.enabled(platform_extensions::booster_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.booster_selected_profile?entry.booster_selected_profile:platform_extensions::booster_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::boston_dynamics)
+            {
+                if(codec && (entry.boston_dynamics_codec_denied || !entry.platform_children.enabled(platform_extensions::boston_dynamics_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.boston_dynamics_selected_profile?entry.boston_dynamics_selected_profile:platform_extensions::boston_dynamics_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::clearpath)
+            {
+                if(codec && (entry.clearpath_codec_denied || !entry.platform_children.enabled(platform_extensions::clearpath_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.clearpath_selected_profile?entry.clearpath_selected_profile:platform_extensions::clearpath_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::deep_robotics)
+            {
+                if(codec && (entry.deep_robotics_codec_denied || !entry.platform_children.enabled(platform_extensions::deep_robotics_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.deep_robotics_selected_profile?entry.deep_robotics_selected_profile:platform_extensions::deep_robotics_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::dobot)
+            {
+                if(codec && (entry.dobot_codec_denied || !entry.platform_children.enabled(platform_extensions::dobot_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.dobot_selected_profile?entry.dobot_selected_profile:platform_extensions::dobot_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::doosan)
+            {
+                if(codec && (entry.doosan_codec_denied || !entry.platform_children.enabled(platform_extensions::doosan_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.doosan_selected_profile?entry.doosan_selected_profile:platform_extensions::doosan_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::elephant)
+            {
+                if(codec && (entry.elephant_codec_denied || !entry.platform_children.enabled(platform_extensions::elephant_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.elephant_selected_profile?entry.elephant_selected_profile:platform_extensions::elephant_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::fanuc)
+            {
+                if(codec && (entry.fanuc_codec_denied || !entry.platform_children.enabled(platform_extensions::fanuc_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.fanuc_selected_profile?entry.fanuc_selected_profile:platform_extensions::fanuc_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::flexiv)
+            {
+                if(codec && (entry.flexiv_codec_denied || !entry.platform_children.enabled(platform_extensions::flexiv_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.flexiv_selected_profile?entry.flexiv_selected_profile:platform_extensions::flexiv_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::fourier)
+            {
+                if(codec && (entry.fourier_codec_denied || !entry.platform_children.enabled(platform_extensions::fourier_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.fourier_selected_profile?entry.fourier_selected_profile:platform_extensions::fourier_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::franka)
+            {
+                if(codec && (entry.franka_codec_denied || !entry.platform_children.enabled(platform_extensions::franka_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.franka_selected_profile?entry.franka_selected_profile:platform_extensions::franka_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::hello_robot)
+            {
+                if(codec && (entry.hello_robot_codec_denied || !entry.platform_children.enabled(platform_extensions::hello_robot_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.hello_robot_selected_profile?entry.hello_robot_selected_profile:platform_extensions::hello_robot_default;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::kinova)
+            {
+                if(codec && (entry.kinova_codec_denied || !entry.platform_children.enabled(platform_extensions::kinova_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.kinova_selected_profile?entry.kinova_selected_profile:platform_extensions::kinova_default;
+                return error::success;
+            }
+            if(platform>=platform_extensions::platform_id::abb)
+            {
+                auto const idx=static_cast<std::size_t>(static_cast<unsigned>(platform)-static_cast<unsigned>(platform_extensions::platform_id::abb));
+                auto const& desc=platform_extensions::remaining_descriptors[idx];
+                if(codec && (entry.remaining_codec_denied[idx] || !entry.platform_children.enabled(desc.child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.remaining_selected_profile[idx]?entry.remaining_selected_profile[idx]:desc.default_profile;
+                return error::success;
+            }
+            if(platform==platform_extensions::platform_id::kuka)
+            {
+                if(codec && (entry.kuka_codec_denied || !entry.platform_children.enabled(platform_extensions::kuka_child)))return error::denied;
+                if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+                version=entry.kuka_selected_profile?entry.kuka_selected_profile:platform_extensions::kuka_default;
+                return error::success;
+            }
+            if(codec && (entry.aimdk_codec_denied || !entry.platform_children.enabled(platform_extensions::agibot_child)))return error::denied;
+            if(!codec && interface_exposure(entry,"abi").first!=exposure::allow)return error::denied;
+            version=entry.aimdk_selected_version ? entry.aimdk_selected_version : platform_extensions::aimdk_version("1.0.0");
+            return error::success;
         }
         /** @brief Check only observation policy; never activate or enroll a caller.
          * @details Explicit membership is the ROSv2 parent boundary. ABI
@@ -2054,7 +2468,7 @@ namespace uwvm2::imported::ros::scene
             std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return error::again;
             if(retired)return error::denied;
             auto owner=memberships.find(module);if(owner==memberships.end())return error::denied;
-            auto const& entry=environments.at(owner->second);auto exposed=entry.interfaces.find(permission_report::import_name);
+            auto const& entry=*owner->second;auto exposed=entry.interfaces.find(permission_report::import_name);
             if(exposed!=entry.interfaces.end()&&exposed->second!=exposure::allow)return error::denied;
             return entry.observation.allows(query)?error::success:error::denied;
         }
@@ -2066,9 +2480,9 @@ namespace uwvm2::imported::ros::scene
         template<typename Deliver>error deliver_report(std::string_view module,permission_report::query const& query,Deliver&& deliver)const
         {
             std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return error::again;
-            if(retired)return error::denied;
+            if(retired||virtual_replay_only)return error::denied;
             auto owner=memberships.find(module);if(owner==memberships.end())return error::denied;
-            auto const& entry=environments.at(owner->second);auto exposed=entry.interfaces.find(permission_report::import_name);
+            auto const& entry=*owner->second;auto exposed=entry.interfaces.find(permission_report::import_name);
             if((exposed!=entry.interfaces.end()&&exposed->second!=exposure::allow)||!entry.observation.allows(query))return error::denied;
             return deliver()?error::success:error::invalid;
         }
@@ -2082,14 +2496,14 @@ namespace uwvm2::imported::ros::scene
             std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return error::again;
             auto owner=memberships.find(module);
             if(owner==memberships.end())return output.add("self","module",0,module)&&output.finish(true,false)?error::success:error::too_large;
-            auto const& entry=environments.at(owner->second);
+            auto const& entry=*owner->second;
             if(!query.function.empty())
             {
                 if(!callable(query.function))return error::unsupported;
                 auto state=retired?exposure::hidden:interface_exposure(entry,query.function).first;
                 return output.add("interface",query.function,static_cast<unsigned>(state))&&output.finish(true,!retired)?error::success:error::too_large;
             }
-            if(!output.add("self","module",0,module)||!output.add("self","permission-group",0,owner->second)||
+            if(!output.add("self","module",0,module)||!output.add("self","permission-group",0,owner->second->name)||
                !output.add("self","retired",retired)||!output.add("self","frozen",frozen)||
                !output.add("self","providers-ready",providers_ready)||!output.add("interface","default",0))return error::too_large;
             for(auto name:bound_queries)
@@ -2146,7 +2560,7 @@ namespace uwvm2::imported::ros::scene
             std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return error::again;
             if(retired)return error::denied;
             auto owner=memberships.find(module);if(owner==memberships.end())return error::denied;
-            auto const& entry=environments.at(owner->second);auto exposed=entry.interfaces.find(action);
+            auto const& entry=*owner->second;auto exposed=entry.interfaces.find(action);
             if(exposed==entry.interfaces.end()||exposed->second!=exposure::allow)return error::denied;
             if(query&&!entry.observation.allows(*query))return error::denied;
             auto grant=entry.grants.find(alias);
@@ -2166,7 +2580,7 @@ namespace uwvm2::imported::ros::scene
         {
             auto owner=memberships.find(target);
             if(owner==memberships.end())return output.finish(true,false)?error::success:error::too_large;
-            if(!output.add("target","permission-group",0,owner->second))return error::too_large;
+            if(!output.add("target","permission-group",0,owner->second->name))return error::too_large;
             for(auto const& [member,group]:memberships)
                 if(group==owner->second&&!output.add("member","module",0,member))return error::too_large;
             return output.finish(true,true)?error::success:error::too_large;
@@ -2177,7 +2591,7 @@ namespace uwvm2::imported::ros::scene
             std::lock_guard lock{mutex};if(auto result=freeze();result!=error::success)return result;
             if(!providers_ready)return error::denied;
             auto owner=memberships.find(module);if(owner==memberships.end())return error::denied;
-            auto& entry=environments.at(owner->second);
+            auto& entry=*owner->second;
             return activate(entry,who,output);
         }
         /** @brief Admit an exposed function and select its explicit environment atomically.
@@ -2188,16 +2602,18 @@ namespace uwvm2::imported::ros::scene
          * Failure leaves the caller's output unchanged. A retired deployment
          * or a different generation always fails closed.
          */
-        error select_exposed(std::string_view module,std::string_view action,caller who,std::shared_ptr<broker>& output)
+        error select_exposed(std::string_view module,std::size_t action,caller who,std::shared_ptr<broker>& output)
         {
             std::lock_guard lock{mutex};if(retired)return error::denied;
             auto owner=memberships.find(module);if(owner==memberships.end())return error::denied;
-            auto& entry=environments.at(owner->second);auto exposed=entry.interfaces.find(action);
-            if(exposed==entry.interfaces.end()||exposed->second!=exposure::allow)return error::denied;
+            auto& entry=*owner->second;
+            if(action>=entry.allowed_interfaces.size()||!entry.allowed_interfaces[action])return error::denied;
             if(auto result=freeze();result!=error::success)return result;
             if(!providers_ready)return error::denied;
             return activate(entry,who,output);
         }
+        error select_exposed(std::string_view module,std::string_view action,caller who,std::shared_ptr<broker>& output)
+        {return select_exposed(module,callable_index(action),who,output);}
         /** @brief Select an already prepared environment without lazy provisioning.
          * @details Registered messages require a previously opened capability.
          * Refusal before that point must not freeze configuration or prepare a
@@ -2210,7 +2626,7 @@ namespace uwvm2::imported::ros::scene
         {
             std::lock_guard lock{mutex};if(retired||!frozen||!providers_ready)return error::denied;
             auto owner=memberships.find(module);if(owner==memberships.end())return error::denied;
-            auto& entry=environments.at(owner->second);auto exposed=entry.interfaces.find(action);
+            auto& entry=*owner->second;auto exposed=entry.interfaces.find(action);
             if(exposed==entry.interfaces.end()||exposed->second!=exposure::allow)return error::denied;
             return activate(entry,who,output);
         }
@@ -2220,20 +2636,21 @@ namespace uwvm2::imported::ros::scene
          * Revoked/stale callers still fail the final dispatcher check. No cached
          * permission survives revocation and no packet is sent here.
          */
-        error preflight_driver(std::string_view module,caller who,handle cap,drivers::operation action,std::size_t bytes,std::shared_ptr<broker>& output)
+        error preflight_driver(std::string_view module,caller who,handle cap,drivers::operation action,std::size_t bytes,std::shared_ptr<broker>& output,
+                               agibot::path path=agibot::path::common)
         {
             if(static_cast<std::size_t>(action)>=drivers::names.size())return error::unsupported;
-            std::lock_guard lock{mutex};if(retired||!frozen||!providers_ready||!who.instance||!who.generation)return error::denied;
+            std::lock_guard lock{mutex};if(retired||virtual_replay_only||!frozen||!providers_ready||!who.instance||!who.generation)return error::denied;
             auto owner=memberships.find(module);if(owner==memberships.end())return error::denied;
-            auto& entry=environments.at(owner->second);
+            auto& entry=*owner->second;
             if(!entry.live||!entry.drivers||(entry.generation&&entry.generation!=who.generation))return error::denied;
-            auto status=entry.drivers->preflight(entry.live->permissions,who,module,action,cap,bytes);
+            auto status=entry.drivers->preflight(entry.live->permissions,who,module,action,cap,bytes,path);
             if(status==error::denied)
             {
                 auto visible=entry.interfaces.find(drivers::names[static_cast<std::size_t>(action)]);
                 if(visible==entry.interfaces.end()||visible->second!=exposure::allow)return error::denied;
                 std::shared_ptr<broker> selected;if(auto activated=activate(entry,who,selected);activated!=error::success)return activated;
-                status=entry.drivers->preflight(selected->permissions,who,module,action,cap,bytes);
+                status=entry.drivers->preflight(selected->permissions,who,module,action,cap,bytes,path);
             }
             if(status==error::success)output=entry.live;
             return status;
@@ -2258,9 +2675,9 @@ namespace uwvm2::imported::ros::scene
         {
             admitted.release();
             if(static_cast<std::size_t>(action)>=module_exchange::names.size())return error::unsupported;
-            std::lock_guard lock{mutex};if(retired||!frozen||!providers_ready||!who.instance||!who.generation)return error::denied;
+            std::lock_guard lock{mutex};if(retired||virtual_replay_only||!frozen||!providers_ready||!who.instance||!who.generation)return error::denied;
             auto owner=memberships.find(module);if(owner==memberships.end())return error::denied;
-            auto& entry=environments.at(owner->second);
+            auto& entry=*owner->second;
             if((entry.generation&&entry.generation!=who.generation)||!entry.live)return error::denied;
             bool cleanup=action==module_exchange::operation::cancel||action==module_exchange::operation::acknowledge;
             lease checked;auto status=entry.live->permissions.admit(who,capability,action,0,checked,false,!cleanup);
@@ -2310,6 +2727,125 @@ namespace uwvm2::imported::ros::scene
             for(auto& [name,entry]:environments)
                 if(entry.generation==generation&&entry.generation)
                 {entry.live->retire();retired=true;}
+        }
+        void enter_virtual_replay()
+        {
+            std::lock_guard lock{mutex};
+            virtual_replay_only=true;
+            for(auto& [name,entry]:environments)
+            {
+                (void)name;
+                if(entry.live)entry.live->retire();
+                entry.generation=0;
+            }
+        }
+        struct checkpoint_env_snapshot
+        {
+            ::uwvm2::utils::container::std_string name{};
+            std::uint64_t generation{};
+            bool registered{}, alive{};
+            ::uwvm2::utils::container::std_vector<std::pair<::uwvm2::utils::container::std_string,unsigned>> interfaces{};
+            ::uwvm2::utils::container::std_vector<authority::checkpoint_grant_record> grants{};
+            ::uwvm2::utils::container::std_vector<authority::checkpoint_handle_record> handles{};
+        };
+        int copy_checkpoint_environments(
+            std::uint64_t expected_epoch,
+            ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,::uwvm2::utils::container::std_string,std::less<>>& out_memberships,
+            ::uwvm2::utils::container::std_vector<checkpoint_env_snapshot>& out_envs) const noexcept
+        {
+            // Returns 0=ready, 1=stale, 2=unsupported, 3=allocation_failed
+            try
+            {
+                std::unique_lock lock{mutex,std::try_to_lock};
+                if(!lock.owns_lock()||retired||virtual_replay_only)return 1;
+                ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,::uwvm2::utils::container::std_string,std::less<>> saved_memberships;
+                for(auto const& [module,owner]:memberships)saved_memberships.emplace(module,owner->name);
+                out_memberships.swap(saved_memberships);
+                out_envs.clear();out_envs.reserve(environments.size());
+                for(auto const& [ename,entry]:environments)
+                {
+                    if(entry.generation&&entry.generation!=expected_epoch)return 1;
+                    if(entry.live&&entry.live->module_calls.has_active_retained_delivery())return 2;
+                    checkpoint_env_snapshot snap{};
+                    snap.name=ename;snap.generation=entry.generation;
+                    snap.alive=!retired;snap.registered=entry.generation!=0&&entry.live!=nullptr;
+                    for(auto const& [iname,iexp]:entry.interfaces)
+                        snap.interfaces.push_back({iname,static_cast<unsigned>(iexp)});
+                    std::sort(snap.interfaces.begin(),snap.interfaces.end(),[](auto const& a,auto const& b){return a.first<b.first;});
+                    if(entry.live)
+                    {
+                        if(!entry.live->permissions.copy_checkpoint_state(snap.grants,snap.handles))return 1;
+                    }
+                    else
+                    {
+                        for(auto const& [galias,gval]:entry.grants)
+                        {
+                            snap.grants.push_back({galias,gval.resource,gval.binding,gval.kind,false,
+                                gval.limits.calls.has_value(),gval.limits.bytes.has_value(),gval.limits.uncertain,
+                                gval.limits.calls.value_or(0),gval.limits.bytes.value_or(0),
+                                static_cast<std::uint64_t>(gval.limits.window.count()),0u,0u,0u,0u,0u});
+                        }
+                    }
+                    out_envs.push_back(std::move(snap));
+                }
+                return 0;
+            }
+            catch(...){return 3;}
+        }
+        bool checkpoint_current_valid(std::uint64_t expected_epoch) const noexcept
+        {
+            std::lock_guard lock{mutex};
+            if(retired||virtual_replay_only)return false;
+            for(auto const& [name,entry]:environments)
+            {
+                (void)name;
+                if(entry.generation&&entry.generation!=expected_epoch)return false;
+                if(entry.live&&entry.live->module_calls.has_active_retained_delivery())return false;
+            }
+            return true;
+        }
+        bool checkpoint_publish_handoff(std::uint64_t previous_epoch,std::uint64_t replacement_epoch,
+            std::span<std::pair<caller,caller> const> mapping,
+            ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,::uwvm2::utils::container::std_vector<handle>,std::less<>> const* recorded_handles) noexcept
+        {
+            try
+            {
+                std::lock_guard lock{mutex};
+                if(retired||virtual_replay_only)return false;
+                for(auto const& [name,entry]:environments)
+                {
+                    (void)name;
+                    if(entry.generation&&entry.generation!=previous_epoch)return false;
+                    if(entry.live&&entry.live->module_calls.has_active_retained_delivery())return false;
+                }
+                for(auto& [name,entry]:environments)
+                {
+                    if(!entry.live)continue;
+                    std::span<handle const> retained_span{};
+                    std::span<handle const>* retained_ptr{};
+                    if(recorded_handles)
+                    {
+                        if(auto it=recorded_handles->find(name);it!=recorded_handles->end())
+                            retained_span={it->second.data(),it->second.size()};
+                        retained_ptr=&retained_span;
+                    }
+                    if(entry.generation==previous_epoch)
+                    {
+                        if(!entry.live->permissions.rebind_principals(mapping,retained_ptr))return false;
+                        entry.live->module_calls.rebind_principals(mapping);
+                        if(entry.live->driver_store)entry.live->driver_store->rebind_principals(mapping);
+                        if(entry.live->recording_store)entry.live->recording_store->rebind_principals(mapping);
+                        if(entry.live->bridge_store)entry.live->bridge_store->rebind_principals(mapping);
+                        entry.generation=replacement_epoch;
+                    }
+                    else if(retained_ptr)
+                    {
+                        if(!entry.live->permissions.rebind_principals(mapping,retained_ptr))return false;
+                    }
+                }
+                return true;
+            }
+            catch(...){return false;}
         }
         /** @brief Read only bounded logical labels and stored resource counters.
          * @details Never freezes policy, enrolls callers, replenishes quotas,

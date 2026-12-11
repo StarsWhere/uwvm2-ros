@@ -121,6 +121,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         bool (*draw)(void*, console_editing::editor const&, console_editing::action){};
         void (*candidates)(void*,console_editing::editor const&,bool){};
         bool (*input)(void*,console_editing::editor&,int){};
+        ::fast_io::string (*take_ui_command)(void*){};
     };
     [[nodiscard]] inline console_line read_console_line(console_io io, console_editing::editor& editor,
         console_read_hooks hooks = {})
@@ -158,11 +159,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 auto const rendered{console_tui::command_line(editor, console_tui::terminal_dimensions().columns)};
                 io.write(io.context, ::fast_io::string_view{rendered.data(), rendered.size()});
             }
+            if(hooks.take_ui_command != nullptr)
+            {
+                auto const ui_cmd{hooks.take_ui_command(hooks.context)};
+                if(!ui_cmd.empty() && ui_cmd.size() <= console_editing::maximum_bytes)
+                {
+                    console_line ui_line{};
+                    ui_line.size = ui_cmd.size();
+                    for(::std::size_t index{}; index != ui_line.size; ++index) { ui_line.bytes[index] = ui_cmd[index]; }
+                    return ui_line;
+                }
+            }
             if(action == console_editing::action::changed || action == console_editing::action::unchanged || action==console_editing::action::idle ||
                 action == console_editing::action::redraw || action == console_editing::action::candidates ||
                 action == console_editing::action::tui_toggle || action == console_editing::action::tui_single ||
                 action == console_editing::action::tui_split || action == console_editing::action::page_up ||
-                action == console_editing::action::page_down || action == console_editing::action::mouse) { continue; }
+                action == console_editing::action::page_down || action == console_editing::action::mouse ||
+                action == console_editing::action::focus_next || action == console_editing::action::focus_prev ||
+                action == console_editing::action::scroll_up || action == console_editing::action::scroll_down ||
+                action == console_editing::action::fkey_continue || action == console_editing::action::fkey_next ||
+                action == console_editing::action::fkey_step || action == console_editing::action::fkey_finish ||
+                action == console_editing::action::fkey_toggle_bp) { continue; }
             console_line line{};
             line.physical_input_eof = input_byte == -1;
             switch(action)
@@ -1334,6 +1351,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             if(command.kind == console_command_kind::source_print_options || command.kind == console_command_kind::source_printer_config)
             { return control.configure_transport_source_print(command); }
             if(command.kind == console_command_kind::wasm_disassemble) { return control.wasm_code_page(command); }
+            if(command.kind == console_command_kind::boundary_snapshot) { return control.boundary_snapshot_page(command); }
             if(command.kind == console_command_kind::module_list)
             {
                 auto const text{console_module_help::format(control.source_module_page(command.module_help_page), false, 80u)};
@@ -1469,7 +1487,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         // comes first so a small pane cannot hide all of its available values.
         template<typename Format>
         [[nodiscard]] inline ::fast_io::string register_panel(controller_reply const& reply,::std::uint64_t thread,
-            ::std::uint64_t stop,::std::uint64_t pc,Format&& format)
+            ::std::uint64_t stop,::std::uint64_t pc,Format&& format,native_registers::display_snapshot const* previous = nullptr)
         {
             auto const& state{reply.registers};auto const pc_index{native_registers::pc_index(state.machine)};
             if(!pc) { return ::fast_io::concat_fast_io("Wasm stop; use si or ni for native registers\n"); }
@@ -1478,12 +1496,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 (state.word_bits!=32u && state.word_bits!=64u) || pc_index>=state.size() || state.known_bits[pc_index]!=state.word_bits)
             { return ::fast_io::concat_fast_io("Registers unavailable at this native stop\n"); }
             ::fast_io::string text{};::std::size_t count{};
+            bool const has_prev{previous != nullptr && previous->machine == state.machine && previous->size() == state.size()};
             auto append{[&](char8_t const* label)
             {
                 if(!label) { return; }
                 auto name{::fast_io::concat_fast_io(::fast_io::mnp::code_cvt(::fast_io::mnp::os_c_str(label)))};
                 auto value{register_preview(state,name.subview(0u))};if(!value.available) { return; }
-                text.append(format(name.subview(0u),value.type.subview(0u),value.value.subview(0u),true));++count;
+                auto display_val{value.value};
+                if(has_prev)
+                {
+                    auto prev_val{register_preview(*previous,name.subview(0u))};
+                    if(prev_val.available && prev_val.value != value.value)
+                    { display_val.append(::fast_io::concat_fast_io("  <- ",prev_val.value)); }
+                }
+                text.append(format(name.subview(0u),value.type.subview(0u),display_val.subview(0u),true));++count;
             }};
             append(native_registers::name(state.machine,pc_index));
             for(::std::size_t i{};i<state.size();++i) { if(i!=pc_index) { append(native_registers::name(state.machine,i)); } }
@@ -1506,6 +1532,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         bool refresh_needed_{true},deferred_mouse_frame_{};
         ::std::chrono::steady_clock::time_point mouse_batch_start_{};
         ::std::size_t mouse_batch_count_{};
+        unsigned step_mode_{}; // 0=auto, 1=src, 2=wasm, 3=asm
+        ::std::uint64_t selected_thread_id_{};
+        native_registers::display_snapshot prev_registers_{}, curr_registers_{};
+        ::std::uint64_t curr_registers_stop_{};
+        bool has_prev_registers_{}, has_curr_registers_{};
+        [[nodiscard]] stopped_thread const* find_active_thread(controller_reply const& actual) const noexcept
+        {
+            if(actual.execution != execution_status::stopped || actual.stop_identifier == 0u || actual.threads.empty()) { return nullptr; }
+            if(selected_thread_id_ != 0u)
+            {
+                for(auto const& t : actual.threads) { if(t.identifier == selected_thread_id_) { return ::std::addressof(t); } }
+            }
+            return ::std::addressof(actual.threads.front());
+        }
         [[nodiscard]] controller_reply query(::fast_io::string_view input)
         { auto command{parse_console_command(input)}; source_print_.apply(command); return control_.execute(command); }
         void panel_reply(console_tui::layout which, ::fast_io::string const& input) { panel_reply(which,input.subview(0u)); }
@@ -1573,6 +1613,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 screen_.assembly_bound(first<inside,inside);first=inside;probe=read(first,1u);
                 if(!valid(probe) || !occupied(probe)) { return; }
             }
+            auto const bps{query("info breakpoints")};
             auto const symbol{control_.wasm_function_label(probe.disassembly_code.module,probe.disassembly_code.function)};
             auto listing{::fast_io::concat_fast_io(symbol.empty()?::fast_io::string_view{"JIT"}:symbol.subview(0u),
                 " [",probe.disassembly_code.module,":",probe.disassembly_code.function,"]\n")};
@@ -1591,15 +1632,24 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                     auto const& instruction{page.disassembly[i]};
                     if(instruction.pc<page.disassembly_owner_begin || instruction.pc>=page.disassembly_owner_end)
                     { screen_.assembly_bound(false,first+static_cast<::std::int64_t>(shown+i)-1);end=true;break; }
+                    auto const fn_off{static_cast<::std::uint64_t>(instruction.pc-page.disassembly_owner_begin)};
+                    bool has_bp{};
+                    for(auto const& bp : bps.breakpoints)
+                    {
+                        if(bp.identifier!=0u && bp.assembly && bp.enabled && bp.module==page.disassembly_code.module &&
+                           bp.function==page.disassembly_code.function && bp.offset==fn_off) { has_bp=true; break; }
+                    }
                     // Both a native trap PC and the authenticated cooperative
                     // JIT return edge are the selected frame's exact resume PC.
                     // This display marker never grants native register/jump access.
-                    auto const marker{instruction.pc==page.disassembly_code.pc ? "=> " : "   "};
+                    auto const marker{has_bp ? (instruction.pc==page.disassembly_code.pc ? "*> " : "*  ") :
+                        (instruction.pc==page.disassembly_code.pc ? "=> " : "   ")};
                     listing.append(::fast_io::concat_fast_io(::fast_io::mnp::os_c_str(marker),::fast_io::mnp::hex0x(instruction.pc),"  "));
                     if(instruction && native_branch_display::displayable(decoder,instruction,page.disassembly_destinations[i],page.disassembly_owner_begin,page.disassembly_owner_end,true))
                     { listing.append(console_tui::clean(::fast_io::string_view{instruction.text.data(),
                         static_cast<::std::size_t>(::std::find(instruction.text.begin(),instruction.text.end(),'\0')-instruction.text.begin())})); }
                     else { listing.append("<instruction unavailable>"); }
+                    listing.append(::fast_io::concat_fast_io("  <+",::fast_io::mnp::hex0x(fn_off),">"));
                     listing.push_back('\n');
                 }
                 shown+=requested;
@@ -1626,28 +1676,62 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             ::uwvm2::utils::container::std_string row{};wasm_state::details::print_value(::uwvm2::utils::container::ostring_ref{::std::addressof(row)},value);
             auto separator{row.find(" = ")};return ::fast_io::concat_fast_io(::std::string_view{row}.substr(separator==row.npos?0u:separator+3u));
         }
-        void wasm_values_panel(console_tui::layout pane,::std::uint64_t thread,bool native)
+        void append_source_locals_lines(::fast_io::string& text, ::uwvm2::utils::container::std_vector<source_dwarf::numeric_variable> const& vars)
         {
+            for(auto const& v : vars)
+            {
+                auto val{scalar_text(v.kind, v.bits, v.byte_count)};
+                text.append(inspection_line(::fast_io::string_view{v.name.data(), v.name.size()},
+                    ::fast_io::string_view{v.type_name.data(), v.type_name.size()}, val.subview(0u),
+                    v.kind != source_dwarf::numeric_kind::unavailable));
+            }
+        }
+        void append_wasm_rows(::fast_io::string& text, wasm_state::view const& values, console_tui::layout pane)
+        {
+            for(auto const& row:values.rows)
+            {
+                auto name{::fast_io::concat_fast_io("[",row.index,"]")};::uwvm2::utils::container::std_string type{};
+                wasm_state::details::print_type(::uwvm2::utils::container::ostring_ref{::std::addressof(type)},row.data.type);
+                auto value{wasm_value_text(row.data)};
+                text.append(inspection_line(name.subview(0u),::fast_io::string_view{type.data(),type.size()},value.subview(0u),row.data.available));
+            }
+            if(values.rows.empty()) { text.append(pane==console_tui::layout::locals ? ::fast_io::string_view{"No locals\n"} : ::fast_io::string_view{"Empty stack\n"}); }
+            if(values.rows.size()<values.total_values)
+            { text.append(::fast_io::concat_fast_io(values.rows.size()," / ",values.total_values," values; use ",
+                pane==console_tui::layout::locals ? ::fast_io::string_view{"locals wasm"} : ::fast_io::string_view{"operands"}," for more\n")); }
+        }
+        void wasm_values_panel(console_tui::layout pane,::std::uint64_t thread,::std::uint64_t stop,bool native)
+        {
+            ::fast_io::string text{};
+            if(native)
+            {
+                auto const snap{control_.boundary_snapshot_view(thread, stop)};
+                auto const& values{pane==console_tui::layout::locals ? snap.wasm_locals : snap.wasm_operands};
+                if(snap.valid && ((pane==console_tui::layout::locals && snap.source_locals_available) ||
+                   (wasm_state::valid(values) && values.result==wasm_state::status::available)))
+                {
+                    text.append(::fast_io::concat_fast_io("Snapshot at last Wasm boundary (@",::fast_io::mnp::dec(snap.wasm_offset),")\n"));
+                    if(pane==console_tui::layout::locals && snap.source_locals_available && !snap.source_locals.empty())
+                    { append_source_locals_lines(text, snap.source_locals); }
+                    if(wasm_state::valid(values) && values.result==wasm_state::status::available)
+                    { append_wasm_rows(text, values, pane); }
+                }
+                else { text=::fast_io::concat_fast_io("Unavailable at this stop\n"); }
+                screen_.set_value_panel(pane,text.subview(0u));
+                return;
+            }
+            if(pane==console_tui::layout::locals)
+            {
+                auto const src_reply{query(::fast_io::concat_fast_io("locals source ",thread," ",stop," 0").subview(0u))};
+                if(src_reply.status==::uwvm2::utils::control::error::none && src_reply.source_locals_available && !src_reply.source_locals.empty())
+                { append_source_locals_lines(text, src_reply.source_locals); }
+            }
             auto reply{query(::fast_io::concat_fast_io(pane==console_tui::layout::locals?::fast_io::string_view{"locals wasm "} : ::fast_io::string_view{"operands "},
                 thread," 0 0 64").subview(0u))};
-            auto const& values{reply.wasm_state_values};::fast_io::string text{};
+            auto const& values{reply.wasm_state_values};
             if(reply.status!=::uwvm2::utils::control::error::none || !wasm_state::valid(values) || values.result!=wasm_state::status::available)
-            { text=::fast_io::concat_fast_io("Unavailable at this stop\n"); }
-            else
-            {
-                if(native) { text.append("Snapshot at last Wasm boundary\n"); }
-                for(auto const& row:values.rows)
-                {
-                    auto name{::fast_io::concat_fast_io("[",row.index,"]")};::uwvm2::utils::container::std_string type{};
-                    wasm_state::details::print_type(::uwvm2::utils::container::ostring_ref{::std::addressof(type)},row.data.type);
-                    auto value{wasm_value_text(row.data)};
-                    text.append(inspection_line(name.subview(0u),::fast_io::string_view{type.data(),type.size()},value.subview(0u),row.data.available));
-                }
-                if(values.rows.empty()) { text.append(pane==console_tui::layout::locals ? ::fast_io::string_view{"No locals\n"} : ::fast_io::string_view{"Empty stack\n"}); }
-                if(values.rows.size()<values.total_values)
-                { text.append(::fast_io::concat_fast_io(values.rows.size()," / ",values.total_values," values; use ",
-                    pane==console_tui::layout::locals ? ::fast_io::string_view{"locals wasm"} : ::fast_io::string_view{"operands"}," for more\n")); }
-            }
+            { if(text.empty()) { text=::fast_io::concat_fast_io("Unavailable at this stop\n"); } }
+            else { append_wasm_rows(text, values, pane); }
             screen_.set_value_panel(pane,text.subview(0u));
         }
         [[nodiscard]] static ::fast_io::string scalar_text(source_dwarf::numeric_kind kind,::std::uint64_t bits,unsigned bytes)
@@ -1746,10 +1830,238 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         [[nodiscard]] bool enabled() const noexcept { return screen_.enabled(); }
         void disable() noexcept { screen_.disable(); }
         void output(::fast_io::string const& text) { output(text.subview(0u)); }
+        [[nodiscard]] ::std::uint64_t selected_thread() const noexcept { return selected_thread_id_; }
+        [[nodiscard]] ::fast_io::string_view translate_step_command(::fast_io::string_view input) const noexcept
+        {
+            auto const trimmed{console_execution::trim(input)};
+            if(step_mode_ == 2u)
+            {
+                if(trimmed == "s" || trimmed == "step") { return "sw"; }
+                if(trimmed == "n" || trimmed == "next") { return "nw"; }
+                if(trimmed == "finish" || trimmed == "fin") { return "fw"; }
+            }
+            else if(step_mode_ == 3u)
+            {
+                if(trimmed == "s" || trimmed == "step") { return "si"; }
+                if(trimmed == "n" || trimmed == "next") { return "ni"; }
+                if(trimmed == "finish" || trimmed == "fin") { return "fi"; }
+            }
+            return input;
+        }
+        bool capture_native_entry_if_cooperative()
+        {
+            auto const actual{control_.inspect()};
+            auto const* thread{find_active_thread(actual)};
+            if(thread == nullptr) { return false; }
+            if(thread->native_pc) { return true; }
+            auto const cmd{parse_console_command(::fast_io::concat_fast_io("inspect asm ",
+                ::fast_io::mnp::dec(thread->identifier)," ",::fast_io::mnp::dec(actual.stop_identifier)).subview(0u))};
+            if(!cmd.retain_native_entry) { return false; }
+            auto const reply{control_.execute(cmd)};
+            return reply.status == ::uwvm2::utils::control::error::none;
+        }
+        void toggle_breakpoint_at(unsigned pane, ::fast_io::string_view token)
+        {
+            auto const actual{control_.inspect()};
+            auto const* thread{find_active_thread(actual)};
+            if(thread == nullptr) { output("error: breakpoint toggle requires a stopped thread\n"); return; }
+            auto const bps{query("info breakpoints")};
+            if(pane == 0u)
+            {
+                ::std::uint64_t line{};
+                auto p{::fast_io::parse_by_scan(token.begin(),token.end(),::fast_io::mnp::dec_get<true,true>(line))};
+                if(token.empty() || p.code!=::fast_io::parse_code::ok || p.iter!=token.end() || line==0u) { return; }
+                ::fast_io::string_view file{};
+                if(!screen_.source_override().empty()) { file = screen_.source_override(); }
+                else if(thread->source) { file = ::fast_io::string_view{thread->source->file.data(),thread->source->file.size()}; }
+                else if(auto const snap{control_.boundary_snapshot_view(thread->identifier,actual.stop_identifier)}; snap.valid && snap.source)
+                { file = ::fast_io::string_view{snap.source->file.data(),snap.source->file.size()}; }
+                if(file.empty()) { output("error: source file unavailable for breakpoint\n"); return; }
+                auto const set_cmd{parse_console_command(::fast_io::concat_fast_io("breaksrc ",
+                    ::fast_io::mnp::dec(thread->location.code_unit)," ",file,":",::fast_io::mnp::dec(line)).subview(0u))};
+                auto const reply{control_.execute(set_cmd)};
+                if(reply.status == ::uwvm2::utils::control::error::none && reply.breakpoint_identifier != 0u)
+                {
+                    for(auto const& existing : bps.breakpoints)
+                    {
+                        if(existing.identifier == reply.breakpoint_identifier)
+                        {
+                            auto const del_cmd{parse_console_command(::fast_io::concat_fast_io("delete ",::fast_io::mnp::dec(existing.identifier)).subview(0u))};
+                            static_cast<void>(control_.execute(del_cmd));
+                            output(::fast_io::concat_fast_io("Removed breakpoint ",::fast_io::mnp::dec(existing.identifier),"\n"));
+                            refresh_needed_ = true; return;
+                        }
+                    }
+                    output(::fast_io::concat_fast_io("Breakpoint ",::fast_io::mnp::dec(reply.breakpoint_identifier)," set at ",file,":",::fast_io::mnp::dec(line),"\n"));
+                    refresh_needed_ = true; return;
+                }
+                auto const text{details::format_cli_reply(reply,set_cmd)};
+                output(::fast_io::string_view{text.data(),text.size()}); return;
+            }
+            if(pane == 4u)
+            {
+                ::std::uint64_t offset{};
+                auto p{::fast_io::parse_by_scan(token.begin(),token.end(),::fast_io::mnp::dec_get<true,true>(offset))};
+                if(token.empty() || p.code!=::fast_io::parse_code::ok || p.iter!=token.end()) { return; }
+                for(auto const& existing : bps.breakpoints)
+                {
+                    if(existing.identifier!=0u && !existing.assembly && !existing.source_level &&
+                       existing.module==thread->location.code_unit && existing.function==thread->location.function && existing.offset==offset)
+                    {
+                        auto const del_cmd{parse_console_command(::fast_io::concat_fast_io("delete ",::fast_io::mnp::dec(existing.identifier)).subview(0u))};
+                        static_cast<void>(control_.execute(del_cmd));
+                        output(::fast_io::concat_fast_io("Removed Wasm breakpoint ",::fast_io::mnp::dec(existing.identifier),"\n"));
+                        refresh_needed_ = true; return;
+                    }
+                }
+                auto const set_cmd{parse_console_command(::fast_io::concat_fast_io("breakwasm ",
+                    ::fast_io::mnp::dec(thread->location.code_unit)," ",::fast_io::mnp::dec(thread->location.function)," ",::fast_io::mnp::dec(offset)).subview(0u))};
+                auto const reply{control_.execute(set_cmd)};
+                auto const text{details::format_cli_reply(reply,set_cmd)};
+                output(::fast_io::string_view{text.data(),text.size()});
+                refresh_needed_ = true; return;
+            }
+            if(pane == 1u && token.starts_with("0x"))
+            {
+                auto hex{token.subview(2u)}; ::std::uint64_t pc{};
+                for(char c : hex)
+                {
+                    unsigned d{c>='0'&&c<='9' ? static_cast<unsigned>(c-'0') : c>='a'&&c<='f' ? static_cast<unsigned>(c-'a'+10u) : static_cast<unsigned>(c-'A'+10u)};
+                    pc = (pc << 4u) | d;
+                }
+                if(!thread->native_pc && !capture_native_entry_if_cooperative())
+                { output("error: native instruction stop required for assembly breakpoints\n"); return; }
+                auto const refreshed{control_.inspect()};
+                auto const* active{find_active_thread(refreshed)};
+                if(active == nullptr) { return; }
+                auto const probe{query(::fast_io::concat_fast_io("disassemble-range ",active->identifier," ",refreshed.stop_identifier," 1 0 0 0").subview(0u))};
+                if(probe.status!=::uwvm2::utils::control::error::none || pc<probe.disassembly_owner_begin || pc>=probe.disassembly_owner_end)
+                { output("error: instruction is outside the owned JIT function\n"); return; }
+                auto const fn_off{static_cast<::std::uint64_t>(pc - probe.disassembly_owner_begin)};
+                auto const latest_bps{query("info breakpoints")};
+                for(auto const& existing : latest_bps.breakpoints)
+                {
+                    if(existing.identifier!=0u && existing.assembly && existing.module==probe.disassembly_code.module &&
+                       existing.function==probe.disassembly_code.function && existing.offset==fn_off)
+                    {
+                        auto const del_cmd{parse_console_command(::fast_io::concat_fast_io("delete ",::fast_io::mnp::dec(existing.identifier)).subview(0u))};
+                        static_cast<void>(control_.execute(del_cmd));
+                        output(::fast_io::concat_fast_io("Removed assembly breakpoint ",::fast_io::mnp::dec(existing.identifier),"\n"));
+                        refresh_needed_ = true; return;
+                    }
+                }
+                auto const set_cmd{parse_console_command(::fast_io::concat_fast_io("breakasm ",::fast_io::mnp::dec(fn_off)).subview(0u))};
+                auto const reply{control_.execute(set_cmd)};
+                auto const text{details::format_cli_reply(reply,set_cmd)};
+                output(::fast_io::string_view{text.data(),text.size()});
+                refresh_needed_ = true;
+            }
+        }
         [[nodiscard]] bool command(::fast_io::string_view input)
         {
             auto parts{console_aliases::split(input)};
-            if(parts.word=="inspect") { output(inspect_value(parts.tail));return true; }
+            if(parts.word=="inspect")
+            {
+                if(parse_console_command(input).retain_native_entry) { return false; }
+                if(parts.tail=="asm")
+                {
+                    if(capture_native_entry_if_cooperative()) { output("Captured JIT instruction trap; native registers and bi breakpoints active.\n"); refresh_needed_=true; }
+                    else { output("error: inspect asm requires a stopped thread with full debugger permission\n"); }
+                    return true;
+                }
+                output(inspect_value(parts.tail));return true;
+            }
+            if(parts.word=="enter" && parts.tail=="asm")
+            {
+                if(capture_native_entry_if_cooperative()) { output("Captured JIT instruction trap; native registers and bi breakpoints active.\n"); refresh_needed_=true; }
+                else { output("error: enter asm requires a stopped thread with full debugger permission\n"); }
+                return true;
+            }
+            if(parts.word=="mode")
+            {
+                auto const sub{console_aliases::split(parts.tail)};
+                if(parts.tail.empty())
+                {
+                    auto const name{step_mode_==1u ? ::fast_io::string_view{"src"} : step_mode_==2u ? ::fast_io::string_view{"wasm"} : step_mode_==3u ? ::fast_io::string_view{"asm"} : ::fast_io::string_view{"auto"}};
+                    output(::fast_io::concat_fast_io("Step mode is ",name,".\n")); return true;
+                }
+                if(!sub.tail.empty() || (sub.word!="auto" && sub.word!="src" && sub.word!="wasm" && sub.word!="asm"))
+                { output("error: mode auto|src|wasm|asm\n"); return true; }
+                step_mode_ = sub.word=="src" ? 1u : sub.word=="wasm" ? 2u : sub.word=="asm" ? 3u : 0u;
+                screen_.set_step_mode(sub.word);
+                if(screen_.enabled() && !screen_.custom_layout())
+                {
+                    if(sub.word=="src") { screen_.select(console_tui::layout::src); }
+                    else if(sub.word=="wasm") { screen_.select(console_tui::layout::wasm); }
+                    else if(sub.word=="asm") { screen_.select(console_tui::layout::registers); }
+                }
+                if(sub.word=="asm") { static_cast<void>(capture_native_entry_if_cooperative()); }
+                output(::fast_io::concat_fast_io("Step mode set to ",sub.word,
+                    sub.word=="asm" ? ::fast_io::string_view{" (JIT trap captured).\n"} : ::fast_io::string_view{".\n"}));
+                refresh_needed_=true; return true;
+            }
+            if(parts.word=="thread")
+            {
+                auto const sub{console_aliases::split(parts.tail)};
+                if(parts.tail.empty())
+                { output(::fast_io::concat_fast_io("Selected thread: ",::fast_io::mnp::dec(selected_thread_id_),"\n")); return true; }
+                ::std::uint64_t tid{};
+                auto p{::fast_io::parse_by_scan(sub.word.begin(),sub.word.end(),::fast_io::mnp::dec_get<true,true>(tid))};
+                if(!sub.tail.empty() || sub.word.empty() || p.code!=::fast_io::parse_code::ok || p.iter!=sub.word.end())
+                { output("error: thread [THREAD_ID]\n"); return true; }
+                selected_thread_id_=tid; refresh_needed_=true;
+                output(::fast_io::concat_fast_io("Selected thread ",::fast_io::mnp::dec(tid),".\n")); return true;
+            }
+            if(input=="toggle-bp")
+            {
+                auto actual{control_.inspect()};
+                if(auto const* thread{find_active_thread(actual)})
+                {
+                    if(step_mode_==3u || thread->native_pc)
+                    {
+                        if(!thread->native_pc && capture_native_entry_if_cooperative())
+                        {
+                            actual = control_.inspect();
+                            thread = find_active_thread(actual);
+                        }
+                        if(thread && thread->native_pc)
+                        { toggle_breakpoint_at(1u, ::fast_io::concat_fast_io(::fast_io::mnp::hex0x(*thread->native_pc)).subview(0u)); }
+                        else
+                        { output("error: native instruction stop required for assembly breakpoints\n"); }
+                    }
+                    else if(step_mode_==2u || !thread->source)
+                    { toggle_breakpoint_at(4u, ::fast_io::concat_fast_io(::fast_io::mnp::dec(thread->location.offset)).subview(0u)); }
+                    else { toggle_breakpoint_at(0u, ::fast_io::concat_fast_io(::fast_io::mnp::dec(thread->source->line)).subview(0u)); }
+                }
+                return true;
+            }
+            if((parts.word=="step-back" || parts.word=="sb" || parts.word=="rs") && parts.tail.empty())
+            {
+                auto const actual{control_.inspect()};
+                auto const* thread{find_active_thread(actual)};
+                if(actual.execution!=execution_status::stopped || !thread || !actual.stop_identifier)
+                { output("error: step-back requires a stopped thread\n"); return true; }
+                auto const lvl{step_mode_==2u ? ::fast_io::string_view{"wasm "} : ::fast_io::string_view{"source "}};
+                auto const cmd_str{::fast_io::concat_fast_io("step-back ",lvl,::fast_io::mnp::dec(thread->identifier)," ",::fast_io::mnp::dec(actual.stop_identifier))};
+                auto const cmd{parse_console_command(cmd_str.subview(0u))};
+                auto const reply{control_.execute(cmd)};
+                auto const text{details::format_cli_reply(reply,cmd)};
+                output(::fast_io::string_view{text.data(),text.size()});
+                refresh_needed_=true; return true;
+            }
+            if((parts.word=="reverse-continue" || parts.word=="rc") && parts.tail.empty())
+            {
+                auto const actual{control_.inspect()};
+                auto const* thread{find_active_thread(actual)};
+                if(actual.execution!=execution_status::stopped || !thread || !actual.stop_identifier)
+                { output("error: reverse-continue requires a stopped thread\n"); return true; }
+                auto const cmd_str{::fast_io::concat_fast_io("reverse-continue ",::fast_io::mnp::dec(thread->identifier)," ",::fast_io::mnp::dec(actual.stop_identifier))};
+                auto const cmd{parse_console_command(cmd_str.subview(0u))};
+                auto const reply{control_.execute(cmd)};
+                auto const text{details::format_cli_reply(reply,cmd)};
+                output(::fast_io::string_view{text.data(),text.size()});
+                refresh_needed_=true; return true;
+            }
             if(parts.word == "list")
             {
                 auto level{console_aliases::split(parts.tail)};
@@ -1783,6 +2095,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         {
             auto const hover{screen_.take_hover_query()};
             if(!hover.empty()) { auto const text{inspect_value(hover.subview(0u),true)};screen_.hover_reply(text.subview(0u)); }
+            auto const bp{screen_.take_gutter_breakpoint()};
+            if(!bp.empty())
+            {
+                auto const split_bp{console_aliases::split(bp.subview(0u))};
+                unsigned pane{};
+                auto p{::fast_io::parse_by_scan(split_bp.word.begin(),split_bp.word.end(),::fast_io::mnp::dec_get<true,true>(pane))};
+                if(p.code==::fast_io::parse_code::ok && p.iter==split_bp.word.end() && !split_bp.tail.empty())
+                { toggle_breakpoint_at(pane, split_bp.tail); }
+            }
             auto const query{screen_.take_query()}; if(query.empty()) { return; }
             refresh_needed_=true;
             // Mouse and typed `info wasip1 fd` use exactly the same authenticated query.
@@ -1837,58 +2158,84 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             auto const phase{actual.execution == execution_status::stopped ? ::fast_io::string_view{"stopped"} :
                 actual.execution == execution_status::running ? ::fast_io::string_view{"running"} :
                 actual.execution == execution_status::stopping ? ::fast_io::string_view{"stopping"} : ::fast_io::string_view{"exited/closed"}};
-            screen_.set_status(::fast_io::concat_fast_io(phase," | stop=",::fast_io::mnp::dec(actual.stop_identifier),
-                " | threads=",::fast_io::mnp::dec(actual.threads.size())));
-            if(actual.execution != execution_status::stopped || actual.stop_identifier == 0u || actual.threads.size() != 1u)
+            auto const* active_thread{find_active_thread(actual)};
+            if(active_thread == nullptr)
             {
+                screen_.set_status(::fast_io::concat_fast_io(phase," | stop=",::fast_io::mnp::dec(actual.stop_identifier),
+                    " | threads=",::fast_io::mnp::dec(actual.threads.size())));
                 for(auto layout : {console_tui::layout::src,console_tui::layout::assembly,console_tui::layout::registers,
                     console_tui::layout::wasm,console_tui::layout::wasip1,console_tui::layout::locals,console_tui::layout::operands,console_tui::layout::memory})
                 { screen_.set_panel(layout,"view unavailable: requires one currently stopped Wasm thread\n"); }
                 return;
             }
-            auto const& thread{actual.threads.front()}; auto const id{thread.identifier};
+            auto const& thread{*active_thread}; auto const id{thread.identifier};
+            auto const level_tag{thread.native_pc ? ::fast_io::string_view{"ASM trap"} :
+                actual.source_statement_stop ? ::fast_io::string_view{"Source"} : ::fast_io::string_view{"Wasm"}};
+            screen_.set_status(::fast_io::concat_fast_io(phase," (",level_tag,") | stop=",::fast_io::mnp::dec(actual.stop_identifier),
+                " | thread=",::fast_io::mnp::dec(id),"/",::fast_io::mnp::dec(actual.threads.size()),
+                " | mod=",::fast_io::mnp::dec(thread.location.code_unit)," fn=",::fast_io::mnp::dec(thread.location.function)));
 
             auto const prefix{::fast_io::concat_fast_io("thread=",::fast_io::mnp::dec(id)," module=",
                 ::fast_io::mnp::dec(thread.location.code_unit)," function=",::fast_io::mnp::dec(thread.location.function),
                 " wasm-offset=",::fast_io::mnp::dec(thread.location.offset),"\n")};
+            auto const boundary{thread.native_pc ? control_.boundary_snapshot_view(id, actual.stop_identifier) : cooperative_boundary_snapshot{}};
             if(screen_.wants(console_tui::layout::src))
             {
                 auto const command{parse_console_command("frame")};
                 auto const frames{thread.native_pc ? controller_reply{} : control_.execute(command)};
                 auto source{::fast_io::string{}};
                 console_source_highlight::line_styles source_styles{};
-                if(thread.source && (!frames.source_frames_available || frames.selected_source_frame == 0u))
+                auto const src_loc{thread.source ? thread.source : (boundary.valid ? boundary.source : ::std::optional<source_location>{})};
+                if(src_loc && (!frames.source_frames_available || frames.selected_source_frame == 0u))
                 {
-                    auto const& at{*thread.source};
+                    auto const& at{*src_loc};
                     source.append(::fast_io::concat_fast_io(console_tui::clean(::fast_io::string_view{at.file.data(),at.file.size()}),":",
-                        ::fast_io::mnp::dec(at.line),"\n"));
+                        ::fast_io::mnp::dec(at.line),
+                        !thread.source && boundary.valid ? ::fast_io::string_view{" (last Wasm safepoint)\n"} : ::fast_io::string_view{"\n"}));
                     auto const path{screen_.source_override().empty() ? ::fast_io::string_view{at.file.data(),at.file.size()} : screen_.source_override()};
                     screen_.prepare_source(path,at.line,actual.stop_identifier); ::std::uint64_t source_lines{};
-                    source.append(console_tui::source_text(path,at.line,::std::addressof(source_styles),!actual.source_statement_stop,
+                    source.append(console_tui::source_text(path,at.line,::std::addressof(source_styles),!actual.source_statement_stop || thread.native_pc.has_value(),
                         screen_.source_first_line(),::std::addressof(source_lines))); screen_.source_bounds(source_lines);
                 }
                 else { source.append("source text unavailable at this selected stop/frame\n"); }
-                if(!thread.source) { source.append(prefix); }
+                if(!src_loc) { source.append(prefix); }
                 screen_.set_panel(console_tui::layout::src,source);
                 screen_.set_source_styles(::std::move(source_styles),1u);
             }
             if(screen_.wants(console_tui::layout::assembly))
             { assembly_panel(id,actual.stop_identifier); }
             if(screen_.wants(console_tui::layout::registers))
-            { auto reply{thread.native_pc ? query(::fast_io::concat_fast_io("info registers ",id," ",actual.stop_identifier).subview(0u)) : controller_reply{}};
-              auto text{console_inspection::register_panel(reply,id,actual.stop_identifier,thread.native_pc.value_or(0u),inspection_line)};
-              screen_.set_value_panel(console_tui::layout::registers,text.subview(0u)); }
+            {
+                auto reply{thread.native_pc ? query(::fast_io::concat_fast_io("info registers ",id," ",actual.stop_identifier).subview(0u)) : controller_reply{}};
+                if(!thread.native_pc) { has_prev_registers_=has_curr_registers_=false; curr_registers_stop_=0u; }
+                else if(reply.status==::uwvm2::utils::control::error::none && reply.registers_stop_identifier==actual.stop_identifier && curr_registers_stop_!=actual.stop_identifier)
+                {
+                    if(has_curr_registers_) { prev_registers_=curr_registers_; has_prev_registers_=true; }
+                    curr_registers_=reply.registers; curr_registers_stop_=actual.stop_identifier; has_curr_registers_=true;
+                }
+                auto text{console_inspection::register_panel(reply,id,actual.stop_identifier,thread.native_pc.value_or(0u),inspection_line,
+                    has_prev_registers_ ? ::std::addressof(prev_registers_) : nullptr)};
+                screen_.set_value_panel(console_tui::layout::registers,text.subview(0u));
+            }
             if(screen_.wants(console_tui::layout::wasm))
             { screen_.set_panel(console_tui::layout::wasm,control_.wasm_instruction_listing(id,actual.stop_identifier)); }
             if(screen_.wants(console_tui::layout::memory))
             { if(screen_.memory_query().empty()) { panel_reply(console_tui::layout::memory,::fast_io::concat_fast_io("memory ",thread.location.code_unit," 0 0 128")); }
               else { panel_reply(console_tui::layout::memory,screen_.memory_query()); } }
-            if(screen_.wants(console_tui::layout::locals)) { wasm_values_panel(console_tui::layout::locals,id,thread.native_pc.has_value()); }
-            if(screen_.wants(console_tui::layout::operands)) { wasm_values_panel(console_tui::layout::operands,id,thread.native_pc.has_value()); }
+            if(screen_.wants(console_tui::layout::locals)) { wasm_values_panel(console_tui::layout::locals,id,actual.stop_identifier,thread.native_pc.has_value()); }
+            if(screen_.wants(console_tui::layout::operands)) { wasm_values_panel(console_tui::layout::operands,id,actual.stop_identifier,thread.native_pc.has_value()); }
             screen_.wasip1_module(thread.location.code_unit);
             if(screen_.wants(console_tui::layout::wasip1))
-            { if(screen_.fd_query().empty()) { panel_reply(console_tui::layout::wasip1,::fast_io::concat_fast_io("info wasip1 fds ",::fast_io::mnp::dec(thread.location.code_unit)," 0 64")); }
-              else { panel_reply(console_tui::layout::wasip1,screen_.fd_query()); } }
+            {
+                if(thread.native_pc && screen_.fd_query().empty() && boundary.valid && boundary.wasip1_fds.result==wasip1_state::status::ok)
+                {
+                    ::uwvm2::utils::container::std_string fds_text{"Snapshot at last Wasm boundary\n"};
+                    wasip1_state::print(::uwvm2::utils::container::ostring_ref{::std::addressof(fds_text)}, boundary.wasip1_fds);
+                    screen_.set_panel(console_tui::layout::wasip1,::fast_io::string_view{fds_text.data(),fds_text.size()});
+                }
+                else if(screen_.fd_query().empty()) { panel_reply(console_tui::layout::wasip1,::fast_io::concat_fast_io("info wasip1 fds ",::fast_io::mnp::dec(thread.location.code_unit)," 0 64")); }
+                else { panel_reply(console_tui::layout::wasip1,screen_.fd_query()); }
+            }
         }
         [[nodiscard]] console_editing::action complete(console_editing::editor& editor)
         {
@@ -2020,7 +2367,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 +[](void* self,console_editing::editor& editor) { return static_cast<console_visual_session*>(self)->complete(editor); },
                 +[](void* self,console_editing::editor const& editor,console_editing::action action) { return static_cast<console_visual_session*>(self)->draw(editor,action); },
                 +[](void* self,console_editing::editor const& editor,bool dynamic) { static_cast<console_visual_session*>(self)->show_candidates(editor,dynamic); },
-                +[](void* self,console_editing::editor& editor,int key) { return static_cast<console_visual_session*>(self)->screen_.input_key(editor,key); }};
+                +[](void* self,console_editing::editor& editor,int key) { return static_cast<console_visual_session*>(self)->screen_.input_key(editor,key); },
+                +[](void* self) { return static_cast<console_visual_session*>(self)->screen_.take_ui_command(); }};
         }
     };
     // Normal CLI management only. No OS callback, guest address, synthetic
@@ -2347,6 +2695,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             { editor.forget_repeat(); output("error: command exceeds 8448 input bytes or contains an unsupported escape; entire line discarded\n"); continue; }
             auto const input{::fast_io::string_view{line.bytes.data(), line.size}};
             auto const trimmed{console_execution::trim(input)};
+            auto const saved_repeat{editor.repeat_line()};
             // History is what the user submitted, independent of parser or runtime success.
             if(!trimmed.empty()) { editor.remember(input,false); }
             visual.submitted(input);
@@ -2438,7 +2787,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 }
                 continue;
             }
-            if(visual.command(trimmed)) {  continue; }
+            if(visual.command(trimmed)) { editor.restore_repeat(saved_repeat); continue; }
             if(documentation.valid && documentation.view() == "quit force")
             {
                 editor.forget_repeat();
@@ -2509,17 +2858,26 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 else { output("automatic source display policy updated\n"); }
                 continue;
             }
-            if(console_aliases::uses_current_thread(input))
+            auto const effective_input{visual.translate_step_command(input)};
+            if(console_aliases::uses_current_thread(effective_input))
             {
                 auto const actual{control.inspect()};
-                if(actual.execution == execution_status::stopped && actual.stop_identifier != 0u && actual.threads.size() == 1u)
-                { current_thread = actual.threads.front().identifier; current_stop = actual.stop_identifier; }
+                if(actual.execution == execution_status::stopped && actual.stop_identifier != 0u)
+                {
+                    if(actual.threads.size() == 1u)
+                    { current_thread = actual.threads.front().identifier; current_stop = actual.stop_identifier; }
+                    else if(visual.selected_thread() != 0u)
+                    {
+                        for(auto const& t : actual.threads)
+                        { if(t.identifier == visual.selected_thread()) { current_thread = t.identifier; current_stop = actual.stop_identifier; break; } }
+                    }
+                }
             }
-            auto const resume_policy{console_execution::classify_resume(input)};
+            auto const resume_policy{console_execution::classify_resume(effective_input)};
             // The ampersand is a CLI-only scheduling choice, never a new wire
             // operation. Controller/server/DAP resume grammar remains unchanged.
             auto const parsed{console_aliases::parse(resume_policy.recognized ?
-                (resume_policy.from_entry ? console_execution::launch_word(resume_policy.launch_action) : ::fast_io::string_view{"continue"}) : input,
+                (resume_policy.from_entry ? console_execution::launch_word(resume_policy.launch_action) : ::fast_io::string_view{"continue"}) : effective_input,
                 current_thread, current_stop)};
             if(parsed.ambiguous)
             { editor.forget_repeat(); output(console_aliases::ambiguity_error(input).subview(0u)); continue; }
@@ -2587,6 +2945,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             {
                 case console_command_kind::wasm_disassemble:
                     { auto text{control.wasm_code_page(command)}; output(::fast_io::string_view{text.data(),text.size()}); continue; }
+                case console_command_kind::boundary_snapshot:
+                    { auto text{control.boundary_snapshot_page(command)}; output(::fast_io::string_view{text.data(),text.size()}); continue; }
                 case console_command_kind::host_interfaces:
                 {
                     auto const text{details::execute_control_command(control,command)};
@@ -2651,6 +3011,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 case console_command_kind::breakpoint_commands:
                 case console_command_kind::snapshot_record:
                 case console_command_kind::snapshot_restore:
+                case console_command_kind::reverse_step:
                     case console_command_kind::wasm_dump:
                 case console_command_kind::callback_echo:
                 case console_command_kind::breakpoint_control:

@@ -19,14 +19,16 @@ namespace uwvm2::utils::control::host_diagnostics
     };
     // Configured by host CLI before workers start; guest code has no setter.
     inline settings configuration{};
+    inline bool deployer_managed{};
     inline void (*sink)(std::string_view) noexcept{};
     inline void (*fatal)() noexcept{};
     inline constexpr severity selected(std::size_t id,event kind) noexcept
     { return id<api::invalid?(kind==event::denied?configuration.denied[id]:configuration.limited[id]):severity::off; }
     template<typename Text> bool configure(Text const& input,severity value)
     {
-        ::uwvm2::utils::container::std_string text;for(auto c:input)text+=static_cast<char>(c);
+        ::uwvm2::utils::container::std_string text;for(auto c:input)if(c)text+=static_cast<char>(c);
         bool deny{},limit{};std::string_view selector{text};
+        if(selector=="wros_deployer_managed") { deployer_managed=(value!=severity::off);return true; }
         if(selector=="all") { configuration.denied.fill(value);configuration.limited.fill(value);return true; }
         if(selector.substr(0,14)=="all_host_calls"){deny=limit=true;selector.remove_prefix(14);}
         else if(selector.substr(0,15)=="all_host_denied"){deny=true;selector.remove_prefix(15);}
@@ -79,10 +81,20 @@ namespace uwvm2::utils::control::host_diagnostics
 #endif
         {
             auto const& entry=api::catalogue[id];
-            ::uwvm2::utils::container::std_string text=level==severity::error?"uwvm: [error] ":"uwvm: [warning] ";
+            ::uwvm2::utils::container::std_string text=deployer_managed?
+                (level==severity::error?"wros-deployer: [error] ":"wros-deployer: [alert] "):
+                (level==severity::error?"uwvm: [error] ":"uwvm: [warning] ");
             text+=api::name(entry.group);text+='.';text+=entry.key;text+=" ";text+=kind==event::denied?"denied":"limited";
             text+=" for ";text+=scope;text+=' ';text+=quote_argument(target);text+=": ";text+=reason;
-            text+=". Configure: ";text+=remedy.empty()?command(entry.group,scope,target,"interface")+" "+::uwvm2::utils::container::std_string(entry.key)+" allow": ::uwvm2::utils::container::std_string(remedy);
+            if(deployer_managed)
+            {
+                text+=". Managed by wros-deployer: review ";text+=quote_argument(entry.key);
+                text+=" in deployment recommendations XML via 'wros-deployer review'";
+            }
+            else
+            {
+                text+=". Configure: ";text+=remedy.empty()?command(entry.group,scope,target,"interface")+" "+::uwvm2::utils::container::std_string(entry.key)+" allow": ::uwvm2::utils::container::std_string(remedy);
+            }
             text+=". [host_";text+=kind==event::denied?"denied_":"limited_";text+=api::name(entry.group);text+='.';text+=entry.key;text+="]";
             if(sink)sink(text);
         }
@@ -116,9 +128,14 @@ namespace uwvm2::utils::control::host_diagnostics
         try
 #endif
         {
-            ::uwvm2::utils::container::std_string text{"uwvm: [error] Cannot link import "};text+=quote_argument(name_space);text+='.';text+=quote_argument(function);
+            ::uwvm2::utils::container::std_string text{deployer_managed?"wros-deployer: [error] Cannot link import ":"uwvm: [error] Cannot link import "};text+=quote_argument(name_space);text+='.';text+=quote_argument(function);
             text+=" for ";text+=scope;text+=' ';text+=quote_argument(target);text+=": ";
             if(id==api::invalid)text+="unknown host interface; no permission can enable an unregistered interface";
+            else if(deployer_managed)
+            {
+                text+=enabled?"the interface exposure permission is hidden":"the namespace permission is disabled";
+                text+=". Managed by wros-deployer: declare an explicit allow/deny decision in recommendations XML and run 'wros-deployer review'";
+            }
             else
             {
                 text+=enabled?"the interface exposure permission is hidden":"the namespace permission is disabled";

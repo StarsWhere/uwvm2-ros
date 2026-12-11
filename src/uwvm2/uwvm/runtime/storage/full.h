@@ -567,10 +567,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
             ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const* module) const noexcept
         {
             if(!actual_debug_memory_provider_census(id,epoch,module))return false;
-            // Stable v1 only. RMW/portable/scene providers keep their existing
-            // behavior and need independent executable-snapshot adapters.
+            // Stable v1 and independent scene (u2rosv2) providers are adapted;
+            // RMW/portable providers still need independent adapters.
             for(::std::size_t n{4u};n<debug_ros_identities_.size();++n)
-                if(debug_ros_identities_[n])return false;
+                if(n!=static_cast<::std::size_t>(builtin_ros_kind::scene) && debug_ros_identities_[n])return false;
             return true;
         }
         [[nodiscard]] bool actual_checkpoint_builtin_function(::std::size_t id,
@@ -583,7 +583,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
                 {output=candidate;return true;}
             builtin_ros_function_data ros{};
             if(!actual_builtin_ros_function(id,epoch,module,imported,ros) ||
-               static_cast<unsigned>(ros.kind)>=4u)return false;
+               (static_cast<unsigned>(ros.kind)>=4u && ros.kind!=builtin_ros_kind::scene))return false;
             candidate.ros_family=static_cast<unsigned>(ros.kind)+1u;
             candidate.function_index=ros.function_index;candidate.interface_sha256=ros.interface_sha256;
             candidate.parameter_count=ros.parameter_count;candidate.result_count=ros.result_count;
@@ -693,8 +693,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
             for(auto const& [name,module]:registry_)
             {
                 auto const member=bound_initialized_module_id(&module);
+                bool module_checks{}, main_checks{};
                 if(!actual_validated_file(member,epoch,&module) ||
-                   module.memory_policy.mode!=main_module_->memory_policy.mode)return false;
+                   !module.has_uniform_tagged_memory_checks(module_checks) ||
+                   !main_module_->has_uniform_tagged_memory_checks(main_checks) ||
+                   module_checks != main_checks)return false;
                 for(auto const& local:module.local_defined_memory_vec_storage)
                 {
                     auto const& shadow=local.memory.memtag_shadow;

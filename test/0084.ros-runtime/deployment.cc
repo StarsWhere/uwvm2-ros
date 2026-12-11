@@ -59,6 +59,22 @@ int main()
     checked.retire_generation(11);
     assert(checked.select_exposed("main","abi",{&instance,12},second)==error::denied);
 
+    deployment adjacent;
+    assert(adjacent.create("left")==error::success&&adjacent.create("right")==error::success);
+    assert(adjacent.bind("left","left-module")==error::success);
+    assert(adjacent.bind("right","right-module")==error::success);
+    assert(adjacent.bind("right","left-module")==error::conflict);
+    constexpr auto read=callable_index("clock.read");
+    assert(adjacent.expose("left","clock.read",exposure::deny)==error::success);
+    assert(adjacent.expose("right","clock.read",exposure::allow)==error::success);
+    assert(adjacent.expose("left","clock.read",exposure::allow)==error::conflict);
+    assert(adjacent.select_exposed("right-module",callable_names.size(),{&instance,13},first)==error::denied);
+    assert(adjacent.select_exposed("right-module",read,{&instance,13},first)==error::success);
+    assert(adjacent.select_exposed("left-module",read,{&instance,13},second)==error::denied);
+    assert(adjacent.select_exposed("right-module",read,{&instance,14},second)==error::denied);
+    adjacent.retire_member({&instance,13});
+    assert(adjacent.select_exposed("right-module",read,{&instance,13},second)==error::denied);
+
     // Concurrent first calls cannot enroll two runtime epochs in one deployment.
     deployment concurrent;
     assert(concurrent.create("robot")==error::success);

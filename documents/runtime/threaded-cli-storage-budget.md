@@ -56,6 +56,12 @@ native-function correspondence retain the conservative maximum-frame/depth
 envelope. Both proofs remain subject to the usable bytes in the actual native
 stack mapping. No frame-pointer heuristic or instruction-based unwind is used.
 
+On ARM Linux EHABI builds with the repaired TailCC backend, the machine-frame
+check also admits fixed-size outgoing call areas in frame-pointer-backed
+functions. It charges the largest outgoing area observed by LLVM, rounded to
+the eight-byte AAPCS boundary, in addition to the authenticated fixed prologue
+size and its alignment slack.
+
 A native stack quota rejection reports the proven frame-byte requirement, usable
 allowance, guard bytes and smallest representable 64-KiB-aligned CLI mapping
 that covers those frames and guards. Increasing the native-stack argument does not

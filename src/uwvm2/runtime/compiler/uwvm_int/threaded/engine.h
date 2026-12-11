@@ -513,7 +513,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
             auto const& instance{*bound.program.instance};
             auto const& source{bound.program.functions[function-instance.imported_function_vec_storage.size()]};
             ::std::span<instruction const> const code{source.instructions.data(),source.instructions.size()};
-            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{instance.memory_policy.check_tags()};
+            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{instance.effective_module_checks_tags()};
             result_.module=module;
             result_.function=function;
             do

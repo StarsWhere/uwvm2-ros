@@ -1896,6 +1896,15 @@ Report recoverable host allocation/commit failures from `memory.grow` as -1; Was
 
 Set a default Wasm parser, initializer or runtime policy before loading any module.
 
+## `--wasm-policy-global-add-module`
+
+```text
+[--wasm-policy-global-add-module] <module>
+```
+
+Bind a Wasm module explicitly to global policy. A named module can belong to
+one policy scope.
+
 ## `--wasm-policy-group`
 
 ```text
@@ -1923,11 +1932,11 @@ Select the tag backend for one local memory definition of its owner module.
 ## `--wasm-policy-memory`
 
 ```text
-[--wasm-policy-memory] <module> <local-definition-index> runtime.memtag <on|no>
+[--wasm-policy-memory] <module> <memory-index> runtime.memtag <checked|unchecked|no>
 ```
 
-Override tag storage for one local WasmMTE definition. All imports and
-re-exports use the defining owner's policy.
+Set the WasmMTE mode for one imported or locally defined memory at its module
+memory index.
 
 ## `--wasm-policy-single`
 
@@ -1935,7 +1944,7 @@ re-exports use the defining owner's policy.
 [--wasm-policy-single] <module> <key> <value>
 ```
 
-Override one Wasm policy setting for a named module after its group settings.
+Override a global Wasm policy setting for a named module in the single-module scope.
 
 ## `--wasm-preload-library`
 

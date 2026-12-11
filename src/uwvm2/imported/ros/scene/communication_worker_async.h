@@ -20,12 +20,40 @@
 #include "communication_pipe.h"
 #include "erased_buffer.h"
 #include "authority.h"
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#endif
 namespace uwvm2::imported::ros::scene::communication_worker_async
 {
 #if defined(__linux__)
     namespace protocol=communication_worker_protocol;
     namespace channel=communication_worker_channel;
     using error=communication::error;using effect=communication::effect;
+    /// @brief One process-local wakeup shared by the queues of a supervised pair.
+    class wake_event
+    {
+        int const fd_{::eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC)};
+        pid_t const process_{::getpid()};
+    public:
+        wake_event()=default;
+        wake_event(wake_event const&)=delete;
+        wake_event& operator=(wake_event const&)=delete;
+        ~wake_event(){if(fd_>=0)::close(fd_);}
+        int descriptor()const noexcept{return process_==::getpid()?fd_:-1;}
+        void notify()const noexcept
+        {
+            auto fd=descriptor();if(fd<0)return;
+            std::uint64_t count{1};
+            // A saturated counter already has an unread notification.
+            while(::write(fd,&count,sizeof(count))<0&&errno==EINTR){}
+        }
+        void consume()const noexcept
+        {
+            auto fd=descriptor();if(fd<0)return;
+            std::uint64_t count{};
+            while(::read(fd,&count,sizeof(count))<0&&errno==EINTR){}
+        }
+    };
     enum class phase:std::uint8_t{unconfigured,idle,staged,sending,header,body,ready,failed};
     struct ticket
     {std::uint64_t incarnation{},request{};friend bool operator==(ticket const&,ticket const&)=default;};
@@ -65,14 +93,19 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
             pollfd identity{fds.process,POLLIN,0};auto count=::poll(&identity,1,0);
             if(count<0&&errno!=EINTR)return fail(error::io);
             if(count>0)return fail(error::io);
-            std::array<std::uint8_t,1024> text{};
-            struct cleanup{std::span<std::uint8_t> bytes;~cleanup(){erase_bytes(bytes);}} clear{text};
+            std::array<std::uint8_t,1024> text;
             for(unsigned i{};i<4;++i)
             {
                 status=check_live();if(status!=error::ok)return status;
                 auto got=::read(fds.diagnostics,text.data(),text.size());
                 if(got>0)
-                {auto n=static_cast<std::uint64_t>(got);if(n>limits.stderr_bytes-diagnostic_bytes)return fail(error::too_large);diagnostic_bytes+=n;continue;}
+                {
+                    auto n=static_cast<std::size_t>(got);
+                    erase_bytes(std::span{text}.first(n));
+                    if(n>limits.stderr_bytes-diagnostic_bytes)return fail(error::too_large);
+                    diagnostic_bytes+=n;
+                    continue;
+                }
                 if(!got)break;
                 if(errno==EINTR)continue;
                 if(errno==EAGAIN||errno==EWOULDBLOCK)break;
@@ -183,11 +216,9 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
             }
             return error::again;
         }
-        /** @brief Copy a complete receipt into the coordinator's pre-reserved storage.
-         * @details No guest callback runs here. The coordinator revalidates its
-         * full origin group before any later guest delivery or handle publication.
-         */
-        error copy(ticket selected,std::span<std::uint8_t> output,result& answer)noexcept
+    private:
+        template<bool Consume>
+        error copy_reply(ticket selected,std::span<std::uint8_t> output,result& answer)noexcept
         {
             if(!same_process())return error::denied;
             std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return error::again;
@@ -195,8 +226,21 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
             if(state!=phase::ready&&state!=phase::failed)return error::again;
             if(output.size()<receipt.bytes)return error::too_large;
             if(receipt.bytes)std::memcpy(output.data(),incoming.data(),static_cast<std::size_t>(receipt.bytes));
-            answer=receipt;return error::ok;
+            answer=receipt;
+            if constexpr(Consume)
+            {
+                // Keep a failed incarnation fenced with its terminal receipt.
+                if(state==phase::ready){wipe();state=phase::idle;}
+            }
+            return error::ok;
         }
+    public:
+        /// @brief Inspect a retained receipt without consuming the frame.
+        error copy(ticket selected,std::span<std::uint8_t> output,result& answer)noexcept
+        {return copy_reply<false>(selected,output,answer);}
+        /// @brief Copy the complete receipt and release a successful frame under one lock.
+        error collect(ticket selected,std::span<std::uint8_t> output,result& answer)noexcept
+        {return copy_reply<true>(selected,output,answer);}
         /** @brief Drop an owned frame only while no byte has reached the worker.
          * @details This does not consume a wire sequence. A partial/full write
          * can never use this path; its result and cleanup debt must be retained.
@@ -219,6 +263,19 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
             wipe();state=phase::idle;return error::ok;
         }
         void request_stop()noexcept{if(same_process())stopped.store(true,std::memory_order_release);}
+        /** @brief Borrow readiness interests for one supervisor wait.
+         * @details The deployment keeps the descriptors alive through the wait.
+         * Readiness only schedules a pump. Send still requires live authority.
+         */
+        void poll_interests(std::span<pollfd,2> interests)const noexcept
+        {
+            if(!same_process()||stopped.load(std::memory_order_acquire))return;
+            std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return;
+            if(state==phase::staged||state==phase::sending)interests[0]={fds.input,POLLOUT,0};
+            else if(state==phase::header||state==phase::body)interests[0]={fds.output,POLLIN,0};
+            else return;
+            interests[1]={fds.process,POLLIN,0};
+        }
         /** @brief Fence and drain short descriptor users outside authority locks. */
         void retire()noexcept
         {if(!same_process())return;request_stop();std::lock_guard lock{mutex};if(state!=phase::idle&&state!=phase::unconfigured&&state!=phase::ready&&state!=phase::failed)fail(error::cancelled);}

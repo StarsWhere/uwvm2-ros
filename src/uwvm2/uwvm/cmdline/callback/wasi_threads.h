@@ -120,9 +120,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         value.max_live_native_stack_bytes=unlimited_active?maximum:native_slots*stack;
         if((!unlimited_active&&value.max_live_native_stack_bytes==maximum)||!multiply(storage,value.max_live_storage_bytes)||
            !multiply(code,value.max_live_code_bytes))return false;
-        value.max_value_stack_bytes=(::std::min)(storage/16u,static_cast<::std::size_t>(1048576u))&~static_cast<::std::size_t>(7u);
-        value.max_control_frames=(::std::min)(storage/4096u,static_cast<::std::size_t>(4096u));
-        value.max_call_frames=(::std::min)(storage/65536u,static_cast<::std::size_t>(256u));
+        value.max_value_stack_bytes=(::std::min)(storage/16u,static_cast<::std::size_t>(4194304u))&~static_cast<::std::size_t>(7u);
+        value.max_control_frames=(::std::min)(storage/4096u,static_cast<::std::size_t>(8192u));
+        value.max_call_frames=(::std::min)(storage/65536u,static_cast<::std::size_t>(2048u));
         value.max_table_elements=(::std::min)(storage/128u,static_cast<::std::size_t>(65536u));
         value.max_local_memory_bytes=storage;value.max_shared_memory_bytes=shared;
         value.max_total_segment_bytes=(::std::min)(storage/8u,static_cast<::std::size_t>(64u*1024u*1024u));

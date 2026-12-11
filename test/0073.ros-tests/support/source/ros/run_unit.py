@@ -11,13 +11,13 @@ import sys
 import tempfile
 
 p = argparse.ArgumentParser()
-p.add_argument('--suite', choices=['security', 'ipc', 'ipc-handshake', 'ipc-client-deadline', 'sorted-rows', 'sdk', 'unified-events',
+p.add_argument('--suite', choices=['security', 'scene-authority', 'sdk-v2-wire', 'ipc', 'ipc-handshake', 'ipc-client-deadline', 'sorted-rows', 'sdk', 'unified-events',
     'unified-event-queue', 'unified-event-async', 'unified-event-manager', 'unified-event-server', 'all'], default='all')
 p.add_argument('--out', type=Path, required=True)
 p.add_argument('--require-exec-observation', action='store_true',
     help='On Linux, retain exact kernel exec-stop identity and exit evidence for every selected unit')
 p.add_argument('--sdk-root', type=Path, default=os.environ.get('UWVM_ROS_SDK_ROOT'),
-    help='Installed SDK containing src/gateway/common; required by the security suite')
+    help='SDK checkout or fixture root for the selected SDK generation')
 a = p.parse_args()
 root = Path(__file__).resolve().parents[5]
 a.out.mkdir(parents=True, exist_ok=True)
@@ -59,7 +59,14 @@ event_units = [('unified-event-queue', root/'test/0073.ros-tests/support/source/
                ('unified-event-async', root/'test/0073.ros-tests/support/source/ros_unified_events/async_contract.cc'),
                ('unified-event-manager', root/'test/0073.ros-tests/support/source/ros_unified_events/manager_contract.cc'),
                ('unified-event-server', root/'test/0073.ros-tests/support/source/ros_unified_events/server_contract.cc')]
-for name, source in [('security', root/'test/0073.ros-tests/support/source/ros_security/capability_policy_test.cc'), ('ipc', root/'test/0073.ros-tests/support/source/ros_ipc/protocol_test.cc'), ('ipc-handshake', root/'test/0073.ros-tests/support/source/ros_ipc/client_handshake_contract.cc'), ('ipc-client-deadline', root/'test/0073.ros-tests/support/source/ros_ipc_client_deadline/unit.cc'), ('sorted-rows', root/'test/0073.ros-tests/support/source/ros_sorted_rows/unit.cc'), ('sdk', root/'test/0073.ros-tests/support/source/ros/sdk_codec.cpp'), *event_units]:
+scene_units = [('scene-authority', root/'test/0084.ros-runtime/authority.cc'),
+               ('sdk-v2-wire', root/'test/0084.ros-runtime/sdk_v2_wire.cc')]
+current_suites = {'scene-authority', 'sdk-v2-wire', 'ipc', 'ipc-handshake', 'ipc-client-deadline'}
+legacy_sdk = a.sdk_root and (a.sdk_root/'src/gateway/common/config.h').is_file() and not (a.sdk_root/'include/u2rosv2').is_dir()
+for name, source in [('security', root/'test/0073.ros-tests/support/source/ros_security/capability_policy_test.cc'), ('ipc', root/'test/0073.ros-tests/support/source/ros_ipc/protocol_test.cc'), ('ipc-handshake', root/'test/0073.ros-tests/support/source/ros_ipc/client_handshake_contract.cc'), ('ipc-client-deadline', root/'test/0073.ros-tests/support/source/ros_ipc_client_deadline/unit.cc'), ('sorted-rows', root/'test/0073.ros-tests/support/source/ros_sorted_rows/unit.cc'), ('sdk', root/'test/0073.ros-tests/support/source/ros/sdk_codec.cpp'), *event_units, *scene_units]:
+    if a.suite == 'all':
+        if (legacy_sdk and (name, source) in scene_units) or (not legacy_sdk and name not in current_suites):
+            continue
     if a.suite not in ('all', name) and not (a.suite=='ipc' and name in ('ipc-handshake','ipc-client-deadline')) and not (a.suite=='unified-events' and (name,source) in event_units):
         continue
     binary = a.out/name
@@ -81,6 +88,18 @@ for name, source in [('security', root/'test/0073.ros-tests/support/source/ros_s
             fixture_inputs.append({'path':str(path), 'bytes':path.stat().st_size,
                 'sha256':hashlib.sha256(path.read_bytes()).hexdigest()})
         sdk_flags = ['-I', str(sdk/'src')]
+    elif name == 'sdk-v2-wire':
+        include = a.sdk_root/'include/u2rosv2/universal/c' if a.sdk_root else None
+        headers = [include/'uwrosv2'/part for part in ('base.h', 'wire.h')] if include else []
+        if not headers or not all(path.is_file() for path in headers):
+            rows.append({'suite':name, 'status':'BLOCKED', 'stage':'fixture',
+                         'reason':'Missing SDK v2 public C wire headers', 'compiled':False, 'executed':False})
+            continue
+        fixture_inputs = [{'path':str(path.resolve()), 'bytes':path.stat().st_size,
+                           'sha256':hashlib.sha256(path.read_bytes()).hexdigest()} for path in headers]
+        sdk_flags = ['-I', str(include.resolve())]
+    elif name == 'ipc-client-deadline':
+        flags.append('-Wl,--wrap=malloc')
     command = [*compiler, *flags, '-UNDEBUG', '-MD', '-MF', str(dependency_path), '-MT', name, *sdk_flags, *(['-I', str(root)] if name=='sorted-rows' else []), '-I', str(root/'src'), '-I', str(root/'third-parties/fast_io/include'), str(source), '-pthread', '-o', str(binary)]
     compiled = executed = False
     try:

@@ -8,6 +8,7 @@
  */
 #pragma once
 #include <uwvm2/utils/container/standard.h>
+#include <uwvm2/utils/container/unique.h>
 #include "authority.h"
 #include "module_exchange.h"
 #include "artifacts.h"
@@ -32,6 +33,7 @@
 #include "parameter_host.h"
 #include "../runtime/contract.h"
 #include <bit>
+#include <cstring>
 #include <functional>
 #include <uwvm2/utils/container/function_ref.h>
 #include <span>
@@ -746,12 +748,13 @@ namespace uwvm2::imported::ros::scene
             auto const& spec=admitted.specification();auto const& alias=spec.alias;
             std::array<std::uint64_t,5> arguments{};for(std::size_t n{};n<description.words;++n)arguments[n]=word(request,n);
             std::array<std::uint8_t,32> output{};
+            auto recheck=[&]{return permissions.recheck_runtime(admitted,who,cap,action);};
             auto emit=[&](std::initializer_list<std::uint64_t> values)
             {
                 std::size_t at{};for(auto value:values)put(output,at++,value);
                 required=values.size()*8;
-                return callback_checkpoint(who,cap,action)==error::success&&deliver({output.data(),required})&&
-                    callback_checkpoint(who,cap,action)==error::success;
+                return recheck()==error::success&&deliver({output.data(),required})&&
+                    recheck()==error::success;
             };
             auto created=[&](error status,handle id)
             {
@@ -771,7 +774,7 @@ namespace uwvm2::imported::ros::scene
             if(description.bytes==0)
             {
                 if(!deliver({}))return error::invalid;
-                result=callback_checkpoint(who,cap,action);if(result!=error::success)return result;
+                result=recheck();if(result!=error::success)return result;
             }
             handle id{};lease dependency;
             switch(action)
@@ -826,21 +829,19 @@ namespace uwvm2::imported::ros::scene
             case op::wait_set_wait:
             {
                 auto duration=arguments[1];if(duration>spec.max_wait_ns)return error::denied;
+                auto set=arguments[0];
+                auto checkpoint=[&]
+                {
+                    if(cancelled&&cancelled())return error::cancelled;
+                    return recheck();
+                };
                 // A zero-duration poll cannot block. Keep its original lease
                 // through the only readiness scan and delivery; retirement is
                 // excluded, so releasing and repeating both is unnecessary.
                 if(duration==0)
                 {
-                    result=callback_checkpoint(who,cap,action,cancelled);if(result!=error::success)return result;
-                    ::uwvm2::utils::container::std_vector<resources::ready_record> records;std::size_t count{};
-                    result=runtime.wait(alias,arguments[0],std::chrono::steady_clock::time_point::min(),capacity/32,records,count);
-                    required=count*32;if(result!=error::success)return result;
-                    ::uwvm2::utils::container::std_vector<std::uint8_t> encoded(records.size()*32);
-                    for(std::size_t n{};n<records.size();++n)
-                    {auto const& value=records[n];put(encoded,n*4,value.source);put(encoded,n*4+1,value.token);put(encoded,n*4+2,value.events);put(encoded,n*4+3,value.sequence);}
-                    result=callback_checkpoint(who,cap,action,cancelled);if(result!=error::success)return result;
-                    if(!deliver(encoded))return error::invalid;
-                    return callback_checkpoint(who,cap,action,cancelled);
+                    result=checkpoint();if(result!=error::success)return result;
+                    return deliver_wait_snapshot(alias,set,capacity,required,deliver,checkpoint);
                 }
                 auto until=std::chrono::steady_clock::time_point::max();
                 if(duration==UINT64_MAX){if(!spec.infinite_wait)return error::denied;}
@@ -851,35 +852,67 @@ namespace uwvm2::imported::ros::scene
                     if(available<0||duration>static_cast<std::uint64_t>(available))return error::invalid;
                     until=now+std::chrono::nanoseconds(static_cast<std::int64_t>(duration));
                 }
-                admitted.release();::uwvm2::utils::container::std_vector<resources::ready_record> records;std::size_t count{};
+                admitted.release();
+                std::size_t count{};
                 auto stop=[&]
                 {
                     if(cancelled&&cancelled())return true;
                     lease check;return permissions.admit(who,cap,action,0,check,false)!=error::success;
                 };
-                result=runtime.wait(alias,arguments[0],until,capacity/32,records,count,stop);
-                required=count*32;
+                result=runtime.wait_ready(alias,set,until,capacity/contract::wait_record_bytes,count,stop);
+                required=count*contract::wait_record_bytes;
                 if(result!=error::success)return result;
                 result=permissions.admit(who,cap,action,0,admitted,false);if(result!=error::success)return result;
-                result=callback_checkpoint(who,cap,action,cancelled);if(result!=error::success)return result;
+                result=checkpoint();if(result!=error::success)return result;
                 // Revocation/detach may race the first snapshot. The renewed
                 // authority lease excludes those changes during this final
                 // nonblocking readiness observation and guest delivery.
-                result=runtime.wait(alias,arguments[0],std::chrono::steady_clock::now(),capacity/32,records,count);
-                required=count*32;
-                if(result==error::timeout)return error::again;
-                if(result!=error::success)return result;
-                ::uwvm2::utils::container::std_vector<std::uint8_t> encoded(records.size()*32);
-                for(std::size_t n{};n<records.size();++n)
-                {auto const& value=records[n];put(encoded,n*4,value.source);put(encoded,n*4+1,value.token);put(encoded,n*4+2,value.events);put(encoded,n*4+3,value.sequence);}
-                result=callback_checkpoint(who,cap,action,cancelled);if(result!=error::success)return result;
-                if(!deliver(encoded))return error::invalid;
-                return callback_checkpoint(who,cap,action,cancelled);
+                result=deliver_wait_snapshot(alias,set,capacity,required,deliver,checkpoint);
+                return result==error::timeout?error::again:result;
             }
             }
             return error::unsupported;
         }
     private:
+        /** @brief Encode an admitted wait result directly in owned wire storage.
+         * @details The registry writes only scratch bytes under its mutex. The
+         * authority lease and checkpoints surround the single delivery after
+         * the complete observation fits, with the registry lock released.
+         */
+        error deliver_wait_snapshot(std::string_view alias,handle set,std::size_t capacity,
+                                    std::size_t& required,sink const& deliver,
+                                    ::uwvm2::utils::container::function_ref<error()> checkpoint)
+        {
+            constexpr auto record_bytes=runtime_contract::wait_record_bytes;
+            constexpr std::size_t inline_records=64;
+            std::array<std::uint8_t,inline_records*record_bytes> inline_storage;
+            ::uwvm2::utils::container::std_unique_ptr<std::uint8_t[]> overflow;
+            auto* output=inline_storage.data();
+            auto append=[&](std::size_t index,resources::ready_record const& record,std::size_t limit)
+            {
+                if(index==inline_records)
+                {
+                    overflow=::uwvm2::utils::container::make_unique_for_overwrite<std::uint8_t[]>(limit*record_bytes);
+                    std::memcpy(overflow.get(),output,inline_storage.size());
+                    output=overflow.get();
+                }
+                auto* destination=output+index*record_bytes;
+                std::array words{record.source,record.token,record.events,record.sequence};
+                if constexpr(std::endian::native==std::endian::little)
+                    std::memcpy(destination,words.data(),record_bytes);
+                else
+                    for(std::size_t i{};i<words.size();++i) put({destination,record_bytes},i,words[i]);
+            };
+            std::size_t count{};
+            auto status=runtime.poll(alias,set,capacity/record_bytes,count,append);
+            required=count*record_bytes;
+            if(status!=error::success) return status;
+            status=checkpoint();
+            if(status!=error::success) return status;
+            if(!deliver({output,required})) return error::invalid;
+            return checkpoint();
+        }
+
         /** @brief Notify all owned providers under the authority fence, without joining workers. */
         void notify_revocation(std::string_view grant)
         {module_calls.revoke(grant);runtime.revoke(grant);inputs.revoke(grant);output_store.revoke(grant);managed_nodes.revoke(grant);buffer_store.revoke(grant);model_store.revoke(grant);transform_store.revoke(grant);

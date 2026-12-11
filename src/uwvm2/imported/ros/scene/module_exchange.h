@@ -339,6 +339,26 @@ namespace uwvm2::imported::ros::scene::module_exchange
         void revoke(std::string_view alias)noexcept
         {std::lock_guard lock{mutex};auto owner=aliases.find(alias);if(owner==aliases.end())return;
             auto it=routes.find(owner->second);if(it==routes.end())return;it->second.retired=true;for(auto& item:it->second.slots)(void)item->erase();}
+        bool has_active_retained_delivery() const noexcept
+        {
+            std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return true;
+            for(auto const& [name,route]:routes){(void)name;for(auto const& item:route.slots)if(item->state!=phase::free)return true;}
+            return false;
+        }
+        void rebind_principals(std::span<std::pair<caller,caller> const> mapping) noexcept
+        {
+            std::lock_guard lock{mutex};
+            auto remap=[&](caller& who) noexcept
+            {
+                if(!who.instance)return;
+                for(auto const& [from,to]:mapping)if(same(who,from)){who=to;return;}
+            };
+            for(auto& [name,route]:routes)
+            {
+                (void)name;remap(route.client);remap(route.server);
+                for(auto& item:route.slots){remap(item->client);remap(item->server);remap(item->request_region.owner);remap(item->response_region.owner);}
+            }
+        }
         void retire_member(caller who)noexcept
         {std::lock_guard lock{mutex};for(auto& [name,route]:routes){(void)name;
             if(same(route.client,who)||same(route.server,who)){route.retired=true;for(auto& item:route.slots)(void)item->erase();}}}

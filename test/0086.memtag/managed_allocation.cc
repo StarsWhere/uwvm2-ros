@@ -83,6 +83,7 @@ void cases()
     entropy_ok=true; byte=0; before=consumed;
     CHECK(!run(op::claimz,144,16) && consumed==before+32);
     CHECK(owner.memory_begin[144]==std::byte{0x55} && registry.empty());
+    registry.reset(); // Force the next claim to allocate directory storage.
     byte=0x80;
     auto& limits=resource::policies[static_cast<unsigned>(resource::pool::memtag)];
     auto const saved=limits; limits.single=0;

@@ -339,9 +339,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                         }
                     }
 #endif
+#if defined(UWVM_IMPORT_ROSV2)
+                    if(ctx.private_thread_replay)
+                    { ::uwvm2::uwvm::imported::scene::configuration.enter_virtual_replay(); }
+#endif
                     // Native standard pipeline, with original provider behavior.
                     // No guest may execute inside this maintenance callback.
-                    if(auto const code{load_local_modules(ctx.preserve_host_state)}; code != static_cast<int>(retval::ok))
+                    if(auto const code{load_local_modules(ctx.preserve_host_state, !ctx.private_thread_replay)}; code != static_cast<int>(retval::ok))
                     { ctx.result = code; return false; }
 
                     if(::uwvm2::uwvm::wasm::loader::construct_all_module_and_check_duplicate_module() !=

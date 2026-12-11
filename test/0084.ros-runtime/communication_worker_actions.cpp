@@ -151,9 +151,12 @@ int main(int argc,char** argv)
             assert(status==c::error::ok||status==c::error::again);ready[i]=status==c::error::ok;}
         assert(c::now()<deadline);if(!(ready[0]&&ready[1]))::poll(nullptr,0,1);
     }
-    for(auto& item:state)
-    {auto i=item.side;assert(item.registry->open_node(env.input[i].node.authority,env.input[i].context.authority,item.context,env.input[i].node.selected,item.node)==c::error::ok);}
-    assert(factory->inspect().link.active);
+    auto open_node=[&](std::size_t i)
+    {
+        auto& item=state[i];
+        assert(item.registry->open_node(env.input[i].node.authority,env.input[i].context.authority,item.context,env.input[i].node.selected,item.node)==c::error::ok);
+    };
+    open_node(0);
     for(auto& item:state)
     {
         auto i=item.side;assert(item.registry->attach_node(env.input[i].node.authority,item.node,env.input[i].node.selected,item.parent)==c::error::ok);
@@ -167,7 +170,16 @@ int main(int argc,char** argv)
         origin.origins[5]={creation::dependency::schema,item.policy.result.authority,env.result_caps[i],0};
         auto body=item.carrier();creation::view receipt,retry;wire::writer corrupt{body};assert(corrupt.u64(env.request[i].context_capability));
         assert(factory->open_action_request(item.parent,origin,body,receipt)==c::error::denied&&!receipt.receipt.request_id);
-        body=item.carrier();assert(factory->open_action_request(item.parent,origin,body,receipt)==c::error::ok);
+        body=item.carrier();
+        if(i==0)
+        {
+            assert(!factory->inspect().link.active);
+            for(unsigned attempt{};attempt!=2;++attempt)
+                assert(factory->open_action_request(item.parent,origin,body,receipt)==c::error::again&&!receipt.receipt.request_id);
+            open_node(1);
+            assert(factory->inspect().link.active);
+        }
+        assert(factory->open_action_request(item.parent,origin,body,receipt)==c::error::ok);
         assert(factory->open_action_request(item.parent,origin,body,retry)==c::error::ok&&retry.receipt.request_id==receipt.receipt.request_id);
         item.request=receipt.receipt.request_id;assert(item.request!=item.resource);
     }

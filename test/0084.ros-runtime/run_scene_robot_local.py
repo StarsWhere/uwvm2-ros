@@ -234,7 +234,7 @@ def main():
         (out/(name+'.stdout')).write_text(done.stdout);(out/(name+'.stderr')).write_text(done.stderr)
         passed=done.returncode==expected if expected is not None else done.returncode!=0
         if crash:
-            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(28 if width==32 else 56))
+            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(width-4))
             passed=done.returncode==-signal.SIGILL and all(t in done.stderr for t in ['[crash] memory-protection','Exit status: 122',f'Memory index: {memory}',f'Pointer: {pointer}','Pointer tag: 5','Allocation tag: 3'])
         if aliases:
             violations=[json.loads(line)for line in done.stderr.splitlines()if line.startswith('{"schema":"uwvm.memtag.violation.')]

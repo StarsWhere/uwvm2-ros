@@ -48,11 +48,13 @@ def main():
         subprocess.run(["wat2wasm", "--enable-memory64", "--enable-multi-memory", wat, "-o", wasm],
                        check=True, timeout=60)
         for engine in ["int", "aot"]:
-            proc = subprocess.run([vm, "--runtime-" + engine, *flags, "--run", wasm],
-                                  capture_output=True, timeout=120)
             log = output / f"w{width}-m{index}-{engine}.stderr"
-            log.write_bytes(proc.stderr)
-            events = [json.loads(line) for line in proc.stderr.splitlines()
+            # A full nonblocking pipe is allowed to drop audit records. A
+            # regular sink lets this matrix verify every return independently.
+            with log.open('wb') as sink:
+                proc = subprocess.run([vm, "--runtime-" + engine, *flags, "--run", wasm],
+                                      stdout=subprocess.PIPE, stderr=sink, timeout=120)
+            events = [json.loads(line) for line in log.read_bytes().splitlines()
                       if line.startswith(b'{"ros":"uwvm_ros_v2",')]
             passed = (proc.returncode == 0 and [row["function"] for row in events] == expected
                       and all(row["result"] == 13 and row["phase"] == "return" and row["generation"] > 0

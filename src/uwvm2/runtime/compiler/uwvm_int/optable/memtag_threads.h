@@ -68,20 +68,24 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                 // affect these low bits; no host address or memory is touched.
                 if(((memory.memtag_shadow.canonical_address(pointer)+offset)&(bytes-1u))!=0u)
                 { details::atomic_unaligned_terminate(); }
-                auto const checked{::uwvm2::runtime::memtag::with_guest_access<Address,Shared>(
-                    memory,pointer,offset,bytes,[&](::std::span<::std::byte> data) noexcept
-                    {
-                        if constexpr(descriptor.kind==kind::load)
-                        { value=static_cast<value_type>(operations::atomic_load_le<bytes>(data.data())); }
-                        else if constexpr(descriptor.kind==kind::store)
-                        { operations::atomic_store_le<bytes>(data.data(),input); }
-                        else
+                auto const checked{descriptor.kind==kind::load
+                    ? ::uwvm2::runtime::memtag::with_guest_op_access<false,Address,Shared>(
+                        memory,pointer,offset,bytes,[&](::std::span<::std::byte> data) noexcept
                         {
-                            constexpr auto operation{static_cast<operations::atomic_rmw_operation>(
-                                static_cast<unsigned>(descriptor.kind)-static_cast<unsigned>(kind::add))};
-                            value=static_cast<value_type>(operations::atomic_rmw_le<operation,bytes>(data.data(),input,expected));
-                        }
-                    })};
+                            value=static_cast<value_type>(operations::atomic_load_le<bytes>(data.data()));
+                        })
+                    : ::uwvm2::runtime::memtag::with_guest_op_access<true,Address,Shared>(
+                        memory,pointer,offset,bytes,[&](::std::span<::std::byte> data) noexcept
+                        {
+                            if constexpr(descriptor.kind==kind::store)
+                            { operations::atomic_store_le<bytes>(data.data(),input); }
+                            else if constexpr(descriptor.kind!=kind::load)
+                            {
+                                constexpr auto operation{static_cast<operations::atomic_rmw_operation>(
+                                    static_cast<unsigned>(descriptor.kind)-static_cast<unsigned>(kind::add))};
+                                value=static_cast<value_type>(operations::atomic_rmw_le<operation,bytes>(data.data(),input,expected));
+                            }
+                        })};
                 if(!checked) { access_failed(memory,pointer,offset,bytes,checked); }
                 if constexpr(descriptor.has_result) { push(stack,value); }
             }

@@ -120,7 +120,7 @@ namespace uwvm2::imported::ros::scene
         for(auto const& [name,owner]:memberships)
         {
             if(!out.row(first))return error::too_large;
-            out.module(name);out.append(",\"environment\":");out.quoted(owner);out.append("}");
+            out.module(name);out.append(",\"environment\":");out.quoted(owner->name);out.append("}");
         }
         out.append("],\"environments\":[");first=true;
         auto exposure_text=[](exposure mode){return mode==exposure::allow?"allow":mode==exposure::deny?"deny":"hidden";};

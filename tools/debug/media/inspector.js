@@ -9,7 +9,10 @@
   const post = message => vscode.postMessage({...message, epoch: view.epoch});
   const local = {selection: state.get("selection") || null, anchor: undefined, editing: undefined,
     filter: state.get("filter") || "", openDetail: state.get("openDetail") || null, endian: state.get("endian") || "little",
-    rounding: state.get("rounding") || "nearest_to_even", digits: state.get("digits") || "", valuesOpen: state.get("valuesOpen") !== false};
+    rounding: state.get("rounding") || "nearest_to_even", digits: state.get("digits") || "", valuesOpen: state.get("valuesOpen") !== false,
+    regShowAll: !!state.get("regShowAll"), regFormat: state.get("regFormat") || "hex",
+    bpAddLevel: state.get("bpAddLevel") || "wasm", memSearchMode: state.get("memSearchMode") || "text",
+    memSearchQuery: "", memMatches: [], memMatchCursor: -1};
 
   let navigation = {back: false, forward: false};
   // ----------------------------------------------------------- shared chrome
@@ -119,6 +122,22 @@
              input: event => event.target.classList.remove("invalid")}})),
       h("label.field", "Per row", h("select", {name: "columns", "aria-label": "Bytes per row", on: {change: event => { mem.initialTop = topAddress(); post({action: "columns", value: event.target.value}); }}},
         m.columns.map(n => h("option", {value: n, selected: n === sel.columns || undefined}, n)))),
+      h("label.field", "Find",
+        h("select", {name: "searchMode", "aria-label": "Memory search mode", on: {change: event => { local.memSearchMode = event.target.value; state.set("memSearchMode", local.memSearchMode); }}},
+          [["text", "UTF-8"], ["hex", "Hex"], ["i32", "Int32"], ["i64", "Int64"]].map(([k, t]) => h("option", {value: k, selected: local.memSearchMode === k || undefined}, t))),
+        h("input.mono#mem-search-input", {name: "memSearch", value: local.memSearchQuery, size: 14, spellcheck: "false", placeholder: "Ctrl+F search…",
+          on: {input: event => { local.memSearchQuery = event.target.value; },
+               keydown: event => {
+                 if (event.key === "Enter") {
+                   event.preventDefault();
+                   if (event.shiftKey && local.memMatches.length) stepMemMatch(-1);
+                   else post({action: "mem-search", query: event.target.value, mode: local.memSearchMode});
+                 }
+               }}})),
+      button("Find", () => post({action: "mem-search", query: local.memSearchQuery, mode: local.memSearchMode}), {small: true, secondary: true, disabled: !info || view.busy}),
+      h("span.v-null#mem-search-status", local.memMatches.length ? (local.memMatchCursor + 1) + "/" + local.memMatches.length : ""),
+      action("chevron-left", "Previous match", () => stepMemMatch(-1), {disabled: !local.memMatches.length}),
+      action("chevron-right", "Next match", () => stepMemMatch(1), {disabled: !local.memMatches.length}),
       h("span.spacer"),
       h("label.field", {title: info && info.status === "available" ? "Colour each byte by its MTE allocation tag" : "Runtime MTE is not enabled for this memory"},
         h("input", {type: "checkbox", id: "memtag", checked: m.showTags || undefined, disabled: !info || undefined,
@@ -539,7 +558,24 @@
     catch (error) { rows = [{name: "Error", value: String(error.message || error)}]; }
     tableNode.replaceChildren(...rows.map(row => h("tr", {title: row.exact ? (row.rounded ? "Rounded display (" + local.rounding.replaceAll("_", " ") + "). " : "") + "Exact: " + row.exact : undefined, on: {dblclick: () => copy(row.value)}},
       h("td.name", row.name), h("td.val", typedValue(row)))));
+    if ((picked.count === 4n || picked.count === 8n) && mem.size > 0n) {
+      let ptr = 0n;
+      for (let i = 0; i < picked.bytes.length; i++) ptr |= BigInt(picked.bytes[i]) << BigInt(i * 8);
+      if (ptr < mem.size) {
+        tableNode.append(h("tr", h("td.name", "Pointer"), h("td.val", button("Follow → 0x" + ptr.toString(16), () => goToAddress("0x" + ptr.toString(16), true), {small: true, secondary: true, icon: "arrow-right"}))));
+      }
+    }
     if (!rows.length) tableNode.append(h("tr", h("td.val", {colspan: 2}, h("span.v-empty", "No fixed-width interpretation for " + plural(picked.count.toString(), "byte") + "."))));
+  }
+  function stepMemMatch(delta) {
+    if (!local.memMatches.length || !mem.scroller) return;
+    local.memMatchCursor = (local.memMatchCursor + delta + local.memMatches.length) % local.memMatches.length;
+    const hit = local.memMatches[local.memMatchCursor];
+    const start = BigInt(hit.offset), end = start + BigInt(Math.max(1, hit.length || 1)) - 1n;
+    scrollRowToTop(start / BigInt(mem.cols)); renderVisible();
+    mem.anchor = start; mem.focus = end < mem.size ? end : mem.size - 1n; paintSelection();
+    const label = document.getElementById("mem-search-status");
+    if (label) label.textContent = (local.memMatchCursor + 1) + "/" + local.memMatches.length;
   }
   function openWriteBox() {
     const box = document.getElementById("write-box"), picked = selectedBytes(); if (!box || !picked || !picked.bytes) return;
@@ -728,6 +764,37 @@
   }
 
   // ------------------------------------------------------------------- WASI
+  const wasiUI = {slot: "0", resourceMode: "bindings", checkpointPath: "", bindings: ""};
+  function wasiCheckpointsPane(w) {
+    const canEdit = !!w.canEdit && !view.busy;
+    if (w.checkpointPath && !wasiUI.checkpointPath) wasiUI.checkpointPath = w.checkpointPath;
+    return h("div.pane", h("div.diagnostic-columns",
+      diagnosticCard("wasi-slots", "In-memory checkpoints (Slots 0–7)", "history", "Save, restore or drop WASIp1 environment slots for Module " + w.module + " at the current cooperative stop.",
+        h("div.toolrow",
+          h("label.field", "Slot", h("select", {name: "wasiSlot", on: {change: e => { wasiUI.slot = e.target.value; }}},
+            [0, 1, 2, 3, 4, 5, 6, 7].map(s => h("option", {value: String(s), selected: String(s) === wasiUI.slot || undefined}, "Slot " + s)))),
+          h("label.field", "Restore mode", h("select", {name: "wasiMode", on: {change: e => { wasiUI.resourceMode = e.target.value; }}},
+            h("option", {value: "bindings", selected: wasiUI.resourceMode === "bindings" || undefined}, "Bindings (rebind live FDs)"),
+            h("option", {value: "strict", selected: wasiUI.resourceMode === "strict" || undefined}, "Strict (exact FD state)")))),
+        h("div.diagnostic-actions",
+          button("Save slot", () => post({action: "wasi-checkpoint", fields: {operation: "saveCheckpoint", slot: wasiUI.slot}}), {icon: "save", disabled: !canEdit}),
+          button("Restore slot", () => post({action: "wasi-checkpoint", fields: {operation: "restoreCheckpoint", slot: wasiUI.slot, resourceMode: wasiUI.resourceMode}}), {secondary: true, icon: "history", disabled: !canEdit}),
+          button("Drop slot", () => post({action: "wasi-checkpoint", fields: {operation: "dropCheckpoint", slot: wasiUI.slot}}), {secondary: true, icon: "trash", disabled: !canEdit})),
+        !w.canEdit ? h("p.diagnostic-note", "Requires a paused cooperative stop with full debugger permission.") : null),
+      diagnosticCard("wasi-portable", "Portable checkpoint file", "export", "Export or import a portable WASIp1 environment file on the VM host.",
+        h("label.diagnostic-field.wide", h("span", "Checkpoint file on VM host"),
+          h("input.mono", {name: "wasiCheckpointPath", value: wasiUI.checkpointPath, placeholder: "/absolute/path/wasip1.uwcp",
+            on: {input: e => { wasiUI.checkpointPath = e.target.value; }}})),
+        h("label.diagnostic-field.wide", h("span", "Import FD bindings (optional)"),
+          h("input.mono", {name: "wasiCheckpointBindings", value: wasiUI.bindings, placeholder: "0=3, 1=4",
+            on: {input: e => { wasiUI.bindings = e.target.value; }}}),
+          h("small", "resource=descriptor pairs used when importing.")),
+        h("div.diagnostic-actions",
+          button("Browse…", () => post({action: "browse-wasi-checkpoint", save: true, fields: {checkpointPath: wasiUI.checkpointPath}}), {secondary: true, disabled: w.picking || view.busy}),
+          button("Export", () => post({action: "wasi-checkpoint", fields: {operation: "exportPortableCheckpoint", checkpointPath: wasiUI.checkpointPath}}), {icon: "export", disabled: !canEdit}),
+          button("Import", () => post({action: "wasi-checkpoint", fields: {operation: "importPortableCheckpoint", checkpointPath: wasiUI.checkpointPath, bindings: wasiUI.bindings}}), {secondary: true, icon: "folder-opened", disabled: !canEdit})),
+        w.checkpointResult ? diagnosticFold("wasi-cp-result", "Last checkpoint result", tree(w.checkpointResult, "$wasicp", {expandDepth: 0})) : null)));
+  }
   function wasiWindow() {
     const w = view.wasip1, groups = Object.entries(w.groups);
     const nav = h("nav.nav", {"aria-label": "WASI sections"}, h("div.nav-head", "Environment"),
@@ -738,6 +805,7 @@
     const denied = blocked();
     if (denied) content = denied;
     else if (w.active === "policy") content = policyPane(w.policyRows, w.policy, "Policy rows describe what the runtime admitted at launch.");
+    else if (w.active === "checkpoints") content = wasiCheckpointsPane(w);
     else if (w.active === "calls") content = w.group ? [recordingBar(w.group, "wasip1"), h("div.pane", callsTable(w.group, "wasip1"), payloadView(w.payload, w.payloadSelector)), exportBar(w.exportPath, w.exportResult)]
       : genericGroup(undefined);
     else content = [h("div.toolrow", h("span", h("b", w.groups[w.active]), " ", h("span.v-null", w.group ? plural(w.group.total || 0, "entry", "entries") : "")), h("span.spacer"),
@@ -946,13 +1014,28 @@
   function breakpointsWindow() {
     const b = view.breakpoints, canWrite = b.canWrite && !view.busy;
     const denied = blocked();
+    const lvl = local.bpAddLevel || "wasm";
     const add = h("form.toolrow", {on: {submit: event => { event.preventDefault(); const f = event.target.elements;
-        post({action: "breakpoint-create", fields: {module: f.module.value, function: f.function.value, offset: f.offset.value, temporary: f.temporary.checked}}); }}},
-      h("span", h("b", "Add Wasm breakpoint")),
-      h("label.field", "Module", h("input.num", {name: "module", value: "0", disabled: !canWrite || undefined})),
-      h("label.field", "Function", h("input.num", {name: "function", value: "0", disabled: !canWrite || undefined})),
-      h("label.field", "Offset", h("input.mono", {name: "offset", value: "0x0", size: 8, disabled: !canWrite || undefined})),
-      h("label.field", h("input", {type: "checkbox", name: "temporary", disabled: !canWrite || undefined}), "Remove after first hit"),
+        post({action: "breakpoint-create", fields: {
+          level: lvl,
+          module: f.module ? f.module.value : "0",
+          function: f.function ? f.function.value : "0",
+          offset: f.offset ? f.offset.value : "0x0",
+          file: f.file ? f.file.value : "",
+          line: f.line ? f.line.value : "1",
+          temporary: f.temporary.checked
+        }}); }}},
+      h("span", h("b", "Add")),
+      h("div.seg", {role: "group", "aria-label": "Breakpoint level"},
+        [["wasm", "Wasm"], ["asm", "Assembly"], ["source", "Source"]].map(([k, label]) =>
+          h("button", {type: "button", "aria-pressed": String(lvl === k), on: {click: () => { local.bpAddLevel = k; state.set("bpAddLevel", k); draw(); }}}, label))),
+      lvl === "source"
+        ? [h("label.field", "File", h("input.mono", {name: "file", placeholder: "/path/to/file.cpp", size: 22, disabled: !canWrite || undefined})),
+           h("label.field", "Line", h("input.num", {name: "line", value: "1", size: 6, disabled: !canWrite || undefined}))]
+        : [h("label.field", "Module", h("input.num", {name: "module", value: "0", disabled: !canWrite || undefined})),
+           h("label.field", "Function", h("input.num", {name: "function", value: "0", disabled: !canWrite || undefined})),
+           h("label.field", lvl === "asm" ? "JIT +Offset" : "Offset", h("input.mono", {name: "offset", value: lvl === "asm" ? "+0x0" : "0x0", size: 9, disabled: !canWrite || undefined}))],
+      h("label.field", h("input", {type: "checkbox", name: "temporary", disabled: !canWrite || undefined}), "Once"),
       button("Add", null, {submit: true, small: true, icon: "add", disabled: !canWrite}));
     const collapsed = state.get("bpCollapsed") || {};
     const body = h("tbody");
@@ -989,8 +1072,13 @@
     const table = h("table.grid", {role: "treegrid"}, h("thead", h("tr", h("th"), h("th"), h("th", "#"), h("th", "Location"), h("th", "Condition"), h("th", "Hits"), h("th", "Skip"), h("th"))), body);
     listKeys(body, "tr[tabindex]", null, tr => tr.dispatchEvent(new MouseEvent(tr.classList.contains("level-row") ? "click" : "dblclick")));
     return [titlebar([], [action("refresh", "Refresh", () => post({action: "refresh"}), {disabled: view.busy, key: "Ctrl+R"})]),
-      banners(), denied ? denied : [add, h("div.toolrow", h("span", h("b", plural(b.rows.length, "breakpoint")), " ", h("span.v-null", "all levels stop the guest, whatever the S/W/A step level")), h("span.spacer"),
-        filterBox("Filter breakpoints", b.rows.length, all.length)), h("div.pane", table)], statusline()];
+      banners(), denied ? denied : [add, h("div.toolrow", h("span", h("b", plural(b.rows.length, "breakpoint")), " ", h("span.v-null", "all levels remain armed across S/W/A")),
+        b.rows.length ? [
+          button("Enable all", () => post({action: "breakpoint-batch", batchAction: "enable"}), {small: true, secondary: true, disabled: !canWrite}),
+          button("Disable all", () => post({action: "breakpoint-batch", batchAction: "disable"}), {small: true, secondary: true, disabled: !canWrite}),
+          button("Remove all", () => post({action: "breakpoint-batch", batchAction: "delete"}), {small: true, secondary: true, disabled: !canWrite})
+        ] : null,
+        h("span.spacer"), filterBox("Filter breakpoints", b.rows.length, all.length)), h("div.pane", table)], statusline()];
   }
   function breakpointDetail(row, canWrite) {
     const condition = h("form.row", {style: {display: "flex", gap: "6px", marginBottom: "8px"}, on: {submit: event => { event.preventDefault(); post({action: "breakpoint-condition", id: row.id, fields: {value: event.target.elements.value.value}}); }}},
@@ -1048,19 +1136,89 @@
   }
 
   // -------------------------------------------------------------- registers
+  function formatRegisterValue(raw, fmt) {
+    const str = String(raw || "");
+    if (!str.startsWith("0x") || fmt === "hex") return str;
+    const hexBody = str.slice(2);
+    // Support partial 32-bit projection (e.g. 0x????????12345678) as well as full hex
+    const cleanTail = hexBody.replace(/^\?+/, "");
+    const partial = cleanTail.length < hexBody.length;
+    if (!cleanTail || !/^[0-9a-f]+$/i.test(cleanTail)) return str;
+    const bitWidth = cleanTail.length * 4;
+    const big = BigInt("0x" + cleanTail);
+    const suffix = partial ? " (low " + bitWidth + "b)" : "";
+    if (fmt === "unsigned") return big.toString(10) + suffix;
+    if (fmt === "signed") return BigInt.asIntN(bitWidth, big).toString(10) + suffix;
+    if (fmt === "float") {
+      const buf = new ArrayBuffer(8), dv = new DataView(buf);
+      if (bitWidth <= 32) {
+        dv.setUint32(0, Number(BigInt.asUintN(32, big)), true);
+        return Number(dv.getFloat32(0, true).toPrecision(7)) + " (f32)";
+      }
+      dv.setBigUint64(0, BigInt.asUintN(64, big), true);
+      return Number(dv.getFloat64(0, true).toPrecision(12)) + (bitWidth > 64 ? " (low f64)" : " (f64)");
+    }
+    if (fmt === "lanes") {
+      if (bitWidth >= 128) {
+        const lanes = [];
+        for (let i = 0; i < 4; i++) {
+          const lane = Number((big >> BigInt(i * 32)) & 0xffffffffn);
+          lanes.push("0x" + lane.toString(16).padStart(8, "0"));
+        }
+        return "[" + lanes.join(", ") + "]";
+      }
+      if (bitWidth === 64) {
+        const lo = Number(big & 0xffffffffn), hi = Number((big >> 32n) & 0xffffffffn);
+        return "[lo=0x" + lo.toString(16).padStart(8, "0") + ", hi=0x" + hi.toString(16).padStart(8, "0") + "]";
+      }
+    }
+    return str;
+  }
+  function isMappedRegister(row) {
+    return row && row.value !== "<unavailable>" && row.availability !== "unavailable";
+  }
   function registersWindow() {
     const r = view.registers, denied = blocked();
-    const rows = r.rows.filter(matches);
-    const body = denied || (r.available ? grid([
-      {title: "Register", width: "120px", cls: "nowrap code", render: row => h("span.v-name", row.name)},
-      {title: "Value", cls: "nowrap code", render: row => value(row.value)},
-      {title: "Type", cls: "nowrap", render: row => row.type ? h("span.v-type", row.type) : null},
-      {title: "Availability", render: row => h("span", row.availability || "")}
-    ], rows, {key: row => row.name, actions: row => [action("copy", "Copy value", () => copy(row.value))]}) :
-      emptyState("symbol-numeric", "No native stop", "Registers require a captured JIT instruction stop. Full permission captures it when this window opens, without executing the instruction. Read-only mode can inspect an existing native capture."));
+    const mappedCount = r.rows.filter(isMappedRegister).length;
+    const unmappedCount = r.rows.length - mappedCount;
+    const changedCount = r.rows.filter(row => row.changed).length;
+    const baseRows = local.regShowAll ? r.rows : r.rows.filter(isMappedRegister);
+    const rows = baseRows.filter(matches);
+    const fmt = local.regFormat || "hex";
+    const snap = r.boundary;
+    const contextStrip = snap && snap.valid ? h("div.reg-context",
+      h("span.kind-pill", icon("history"), "Safepoint"),
+      snap.wasmOffset !== undefined ? h("span.mono", "func " + snap.function + " @0x" + BigInt(snap.wasmOffset).toString(16)) : null,
+      snap.source && snap.source.path ? h("span.mono.v-null", String(snap.source.path).split(/[\\/]/).pop() + ":" + snap.source.line) : null,
+      (snap.sourceLocals && snap.sourceLocals.length) ? h("span.mono.v-null", snap.sourceLocals.slice(0, 3).map(v => v.name + "=" + v.value).join(" · ")) : null
+    ) : null;
+    const body = denied || (r.available ? (rows.length ? grid([
+      {title: "Register", width: "110px", cls: "nowrap code", render: row => h("span", row.changed ? h("span.reg-diff-dot", {title: "Changed since previous stop"}, "★ ") : null, h("span.v-name", row.name))},
+      {title: "Value", cls: "nowrap code", render: row => {
+        const formatted = formatRegisterValue(row.value, fmt);
+        return h("span", value(formatted), row.changed && row.previousValue ? h("span.reg-prev", " ← " + formatRegisterValue(row.previousValue, fmt)) : null);
+      }},
+      {title: "Type", width: "80px", cls: "nowrap", render: row => row.type ? h("span.v-type", row.type) : null},
+      {title: "Provenance", render: row => h("span.v-null", row.availability || (isMappedRegister(row) ? "mapped" : "unmapped / ABI-protected"))}
+    ], rows, {key: row => row.name, rowClass: row => row.changed ? "reg-changed" : (!isMappedRegister(row) ? "dim" : ""), actions: row => [action("copy", "Copy value", () => copy(row.value))]})
+      : emptyState("filter", "No matching mapped registers", unmappedCount ? "Only mapped guest-value registers are shown by default." : "",
+          unmappedCount ? button("Show all " + r.rows.length + " registers", () => { local.regShowAll = true; state.set("regShowAll", true); draw(); }, {secondary: true}) : null)) :
+      emptyState("chip", "At a cooperative Wasm / Source stop",
+        r.canCapture
+          ? "Click below (or switch to A · Assembly) to capture the current JIT machine instruction in-place without advancing guest execution."
+          : "Registers require a captured JIT instruction stop. Switch to A · Assembly or step an instruction with full permission.",
+        r.canCapture ? button("Capture JIT Instruction & Show Live Registers", () => post({action: "capture-native"}), {icon: "chip"}) : null));
+    const toolbar = r.available ? h("div.toolrow",
+      h("span", h("b", mappedCount + " mapped"), changedCount ? h("span.chip.ok", {style: {marginLeft: "6px"}}, changedCount + " changed") : null),
+      h("div.seg", {role: "group", "aria-label": "Register visibility"},
+        h("button", {type: "button", "aria-pressed": String(!local.regShowAll), on: {click: () => { local.regShowAll = false; state.set("regShowAll", false); draw(); }}}, "Mapped (" + mappedCount + ")"),
+        h("button", {type: "button", "aria-pressed": String(!!local.regShowAll), on: {click: () => { local.regShowAll = true; state.set("regShowAll", true); draw(); }}}, "All (" + r.rows.length + ")")),
+      h("div.seg", {role: "group", "aria-label": "Value format"},
+        [["hex", "Hex"], ["signed", "Signed"], ["unsigned", "Unsigned"], ["float", "Float"], ["lanes", "Lanes"]].map(([k, label]) =>
+          h("button", {type: "button", "aria-pressed": String(fmt === k), on: {click: () => { local.regFormat = k; state.set("regFormat", k); draw(); }}}, label))),
+      h("span.spacer"), filterBox("Filter registers", baseRows.length, rows.length)) : null;
     return [titlebar(r.frame ? [h("span.sep", "›"), h("span.crumb", r.frame)] : [], [action("refresh", "Refresh", () => post({action: "refresh"}), {disabled: view.busy, key: "Ctrl+R", spin: view.busy})]),
-      banners(), r.available ? h("div.toolrow", h("span", h("b", plural(r.rows.length, "register"))), h("span.spacer"), filterBox("Filter registers", r.rows.length, rows.length)) : null,
-      h("div.pane", body), statusline()];
+      banners(), contextStrip, toolbar, h("div.pane", body), statusline()];
   }
 
   // ------------------------------------------------------------ diagnostics
@@ -1076,7 +1234,7 @@
       diagnosticUI.remote = {}; diagnosticUI.open.clear(); diagnosticUI.scrolls = {};
       diagnosticUI.section = d.initialSection || "overview";
     }
-    for (const key of ["dumpPath", "restorePath", "restoreEnvironment", "restoreBindings", "replayCursor"]) {
+    for (const key of ["dumpPath", "recordPath", "historyPath", "restorePath", "restoreEnvironment", "restoreBindings", "replayCursor"]) {
       const next = d[key] ?? "";
       if (!Object.hasOwn(diagnosticUI.fields, key) || diagnosticUI.remote[key] !== next) diagnosticUI.fields[key] = next;
       diagnosticUI.remote[key] = next;
@@ -1119,11 +1277,12 @@
   }
   function historicalEnvironment(reply) {
     const env = reply.environment, selected = (reply.environments || []).find(row =>
-      row.kind === (env.backend === 1 ? "ros1" : env.backend === 2 ? "ros2" : "wasip1") && String(row.id) === String(env.module ?? "0"));
+      row.kind === (env.backend === 1 ? "ros1" : env.backend === 2 ? "ros2" : env.backend === 3 ? "rosv2" : "wasip1") && String(row.id) === String(env.module ?? "0"));
     const identity = "$historical-environment/" + reply.recording + "/" + (env.backend || "wasip1") + "/" + (selected?.id ?? env.module ?? "0");
     if (Array.isArray(env.groups)) {
-      const backend = env.backend === 1 ? "ros1" : env.backend === 2 ? "ros2" : "Unknown backend";
-      return h("div.historical-environment", h("div.diagnostic-subhead", h("h3", "u2rosv1", h("span.path-separator", "›"), backend),
+      const familyLabel = env.backend === 3 ? "u2rosv2" : "u2rosv1";
+      const backend = env.backend === 1 ? "ros1" : env.backend === 2 ? "ros2" : env.backend === 3 ? "scene" : "Unknown backend";
+      return h("div.historical-environment", h("div.diagnostic-subhead", h("h3", familyLabel, h("span.path-separator", "›"), backend),
         h("span.diagnostic-muted", plural(env.groups.length, "policy group"))),
         h("p.diagnostic-note", "Recorded local state only. Viewing grants no restore authority and reconnects no external resources."),
         env.groups.map((group, index) => {
@@ -1179,29 +1338,51 @@
         h("p.diagnostic-note", "Diagnostic: original Wasm and basic fault locations. Full: sensitive runtime state. Disclosure is fixed by the launch policy."),
         !d.stopId || d.stopId === "0" ? h("p.diagnostic-note", "Pause the guest before saving a dump.") : null,
         d.dumpReply ? diagnosticFold("dump-result", "Saved dump details", tree(d.dumpReply, "$dump", {expandDepth: 0})) : null),
-      diagnosticCard("recording", "Execution recording", "record", d.threaded ? "Save and replay a dynamic WASI Threads cohort." : "Record between paused instruction boundaries.",
-        h("p.diagnostic-note", "Replay consumes recorded WASI / u2rosv1 effects without repeating external operations."),
-        h("div.diagnostic-actions", button("Save recording", () => post({action: "record-snapshot", fields: {action: "save", path: fields.dumpPath}}), {icon: "save", disabled: !d.canRecord || view.busy}),
-          !d.threaded ? button("Start recording", () => post({action: "record-snapshot", fields: {action: "start"}}), {secondary: true, disabled: !d.canRecord || view.busy}) : null),
-        h("div.diagnostic-actions.secondary-actions", button("Capture environment checkpoint", () => post({action: "record-snapshot", fields: {action: "mark"}}), {secondary: true, disabled: !d.canRecord || view.busy}),
-          button(d.threaded ? "Launch recording status" : "Recording status", () => post({action: "record-snapshot", fields: {action: "status"}}), {secondary: true, disabled: d.permission !== "full" || view.busy})),
-        h("p.diagnostic-note", "Uses the output file in Save Wasm dump. Requires full debugger permission and full dump disclosure."),
+      diagnosticCard("recording", "Execution recording & reverse replay", "record", d.threaded ? "Save and replay a dynamic WASI Threads cohort." : "Record Wasm / WASI / u2rosv1 / u2rosv2 execution for deterministic replay and reverse stepping.",
+        (() => {
+          const rec = d.recordingReply;
+          if (!rec || rec.mode === undefined) return null;
+          const m = Number(rec.mode);
+          const label = m === 1 ? "Recording · " + (rec.instructions ?? "0") + " insns · " + (rec.events ?? "0") + " events"
+            : m === 2 ? "Saved · " + (rec.instructions ?? "0") + " insns"
+            : m === 3 ? "Replaying · cursor " + (rec.cursor ?? "0") + " / " + (rec.events ?? "0")
+            : m === 4 ? "Replay endpoint · " + (rec.instructions ?? "0") + " insns"
+            : "Idle (not recording)";
+          return h("div.toolrow", h("span.kind-pill.recording-state" + (m === 1 || m === 3 ? ".on" : ".off"), icon("record"), label));
+        })(),
+        h("p.diagnostic-note", "Replay and Step Back consume recorded WASI / u2rosv1 / u2rosv2 effects without repeating external operations."),
+        diagnosticInput("recordPath", "Recording file on VM host", {wide: true, placeholder: "/absolute/path/recording.uwsnap", ariaLabel: "Recording file path on the VM host"}),
+        h("div.diagnostic-actions",
+          button("Browse…", () => post({action: "browse-record", fields: {recordPath: fields.recordPath}}), {secondary: true, disabled: d.picking || view.busy}),
+          !d.threaded ? button("Start recording", () => post({action: "record-snapshot", fields: {action: "start"}}), {icon: "record", disabled: !d.canRecord || view.busy}) : null,
+          button("Save recording", () => post({action: "record-snapshot", fields: {action: "save", path: fields.recordPath || fields.dumpPath}}), {secondary: !d.threaded, icon: "save", disabled: !d.canRecord || view.busy})),
+        h("div.diagnostic-actions.secondary-actions",
+          button("Capture environment checkpoint", () => post({action: "record-snapshot", fields: {action: "mark"}}), {secondary: true, disabled: !d.canRecord || view.busy}),
+          (fields.recordPath || fields.restorePath) ? button("Replay saved file", () => post({action: "restore-snapshot", fields: {restorePath: fields.recordPath || fields.restorePath, restoreEnvironment: "replay", restoreBindings: "", replayCursor: fields.replayCursor || "0"}}), {secondary: true, icon: "play", disabled: !d.canRestore || view.busy || d.restorePending}) : null,
+          button(d.threaded ? "Launch recording status" : "Refresh status", () => post({action: "record-snapshot", fields: {action: "status"}}), {secondary: true, disabled: d.permission !== "full" || view.busy})),
+        h("p.diagnostic-note", "Requires full debugger permission and full dump disclosure. Once recording is active, Step Back and Reverse Continue work directly."),
         d.recordingReply ? diagnosticFold("recording-result", "Recording details", tree(d.recordingReply, "$recording", {expandDepth: 0})) : null));
     if (section === "history") {
       const reply = d.canInspectHistory ? d.historyReply : undefined;
-      const environments = reply?.environments || [], wasi = environments.filter(row => row.kind === "wasip1"), ros = environments.filter(row => ["ros1", "ros2"].includes(row.kind));
+      const environments = reply?.environments || [], wasi = environments.filter(row => row.kind === "wasip1"),
+        ros = environments.filter(row => ["ros1", "ros2"].includes(row.kind)),
+        rosv2 = environments.filter(row => row.kind === "rosv2");
       const environmentButton = row => button((row.kind === "wasip1" ? "Module " : row.kind + " · Environment ") + row.id,
         () => post({action: "snapshot-history", fields: {kind: row.kind, id: row.id}}), {secondary: true, disabled: !d.canInspectHistory || view.busy});
-      content = h("div.diagnostic-stack", diagnosticCard("history", "Historical environments", "inbox", "Inspect recorded WASI and u2rosv1 state without restoring or running the program.",
+      content = h("div.diagnostic-stack", diagnosticCard("history", "Historical environments", "inbox", "Inspect recorded WASI, u2rosv1 and u2rosv2 state without restoring or running the program.",
         h("form.diagnostic-form.history-form", {on: {submit: event => { event.preventDefault(); post({action: "snapshot-history", fields: {path: fields.historyPath, event: fields.historyEvent || "0"}}); }}},
           diagnosticInput("historyPath", "Saved history on VM host", {wide: true, placeholder: "/absolute/path/state.uwsnap", ariaLabel: "Historical snapshot file"}),
           diagnosticInput("historyEvent", "Environment sample / event", {numeric: true, hint: "0 selects the origin.", ariaLabel: "Environment event; zero selects origin"}),
-          h("div.diagnostic-actions", button("Open saved history", null, {submit: true, icon: "folder-opened", disabled: !d.canInspectHistory || view.busy}),
+          h("div.diagnostic-actions",
+            button("Browse…", () => post({action: "browse-history", fields: {historyPath: fields.historyPath}}), {secondary: true, disabled: d.picking || view.busy}),
+            button("Open saved history", null, {submit: true, icon: "folder-opened", disabled: !d.canInspectHistory || view.busy}),
             button("List historical environments", () => post({action: "snapshot-history"}), {secondary: true, disabled: !d.canInspectHistory || view.busy}))),
         !d.canInspectHistory ? h("p.diagnostic-note", "Historical environments require full or read-only inspection with full dump disclosure.") : null,
         reply ? [diagnosticFacts([["Position", reply.position], ["Event", reply.event], ["Instruction", reply.instruction], ["Journal cursor", reply.cursor], ["Environment samples", reply.sampleCount]]),
-          h("div.history-families", wasi.length ? h("div.history-family", h("h3", icon("terminal"), "WASIp1"), h("div.diagnostic-actions", wasi.map(environmentButton))) : null,
-            ros.length ? h("div.history-family", h("h3", icon("radio-tower"), "u2rosv1"), h("div.diagnostic-actions", ros.map(environmentButton))) : null),
+          h("div.history-families",
+            wasi.length ? h("div.history-family", h("h3", icon("terminal"), "WASIp1"), h("div.diagnostic-actions", wasi.map(environmentButton))) : null,
+            ros.length ? h("div.history-family", h("h3", icon("radio-tower"), "u2rosv1"), h("div.diagnostic-actions", ros.map(environmentButton))) : null,
+            rosv2.length ? h("div.history-family", h("h3", icon("shield"), "u2rosv2"), h("div.diagnostic-actions", rosv2.map(environmentButton))) : null),
           !environments.length ? h("p.diagnostic-note", "No historical environments at this selection.") : null,
           diagnosticFold("history-identity", "Recording identity & sample range", diagnosticFacts([["Recording", reply.recording],
             ["Sample range", reply.threaded && reply.sampleCount && BigInt(reply.sampleCount) > 0n ? "0 – " + (BigInt(reply.sampleCount) - 1n) : undefined]]))] : null),
@@ -1268,6 +1449,14 @@
     if (message.action === "navigation") { navigation = message; draw(); return; }
     if (message.action === "editorStyle") { applyEditorStyle(message); return; }
     if (message.action === "mem-pages") { receivePages(message); return; }
+    if (message.action === "mem-search-results") {
+      local.memMatches = Array.isArray(message.matches) ? message.matches : [];
+      local.memMatchCursor = -1;
+      const statusNode = document.getElementById("mem-search-status");
+      if (local.memMatches.length) stepMemMatch(1);
+      else if (statusNode) statusNode.textContent = "0 hits";
+      return;
+    }
     if (message.action === "view" && message.view && message.view.epoch >= (view.epoch || 0)) {
       const sameStop = view.session && message.view.session && view.session.stopId === message.view.session.stopId;
       view = message.view;
@@ -1277,7 +1466,10 @@
   });
   addEventListener("keydown", event => {
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "r") { event.preventDefault(); event.stopPropagation(); post({action: "refresh"}); }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { const box = document.querySelector(".filter input"); if (box) { event.preventDefault(); box.focus(); box.select(); } }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+      const box = view.kind === "memory" ? document.getElementById("mem-search-input") : document.querySelector(".filter input");
+      if (box) { event.preventDefault(); box.focus(); box.select(); }
+    }
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "g" && view.kind === "memory") { event.preventDefault(); focusAddress(); }
   }, true);
   let narrow = innerWidth < 330 + 16 * 26 + 120;

@@ -171,6 +171,13 @@ namespace uwvm2::imported::ros::scene::transforms
             for(auto const& item:queries_)if(item.used){++value.requests;if(item.status.state==query_state::queued)++value.pending;}
             out=value;return error::success;
         }
+        /** @brief Read the two configured clock handles without walking pending queries. */
+        error clock_binding(resources::handle& capability,resources::handle& clock) const noexcept
+        {
+            if(!same_process())return error::denied;
+            std::unique_lock lock{mutex_,std::try_to_lock};if(!lock.owns_lock())return error::again;
+            capability=clock_capability_;clock=clock_;return error::success;
+        }
         /** @brief Recover the last accepted receipt using origin authority only.
          * @details The broker must compute digest from the complete owned
          * canonical request. This method never re-reads a clock or source.

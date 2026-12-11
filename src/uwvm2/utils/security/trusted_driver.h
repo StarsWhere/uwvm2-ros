@@ -249,5 +249,122 @@ namespace uwvm2::utils::security::trusted_driver
             (void)path;(void)executable;(void)why;(void)limit;return "trusted-driver verifier is unavailable";
 #endif
         }
+        [[nodiscard]] static char const* verify_cms_buffer_with_signer(
+            unsigned char const* bytes,::std::size_t size,
+#if defined(UWVM_WSEA_OPENSSL)
+            X509* signer,
+#else
+            void* signer,
+#endif
+            refusal* why=nullptr) noexcept
+        {
+#if defined(UWVM_WSEA_OPENSSL)
+            constexpr char marker[]="~Module signature appended~\n";
+            constexpr ::std::size_t trailer_size=12u+sizeof(marker)-1u;
+            if(!bytes || size<trailer_size)
+            {
+                if(why)*why=refusal::unsigned_elf;
+                return "driver has no Linux appended module signature";
+            }
+            auto const* trailer=bytes+(size-trailer_size);
+            if(::std::memcmp(trailer+12u,marker,sizeof(marker)-1u)!=0)
+            {
+                if(why)*why=refusal::unsigned_elf;
+                return "driver has no Linux appended module signature";
+            }
+            for(unsigned i{};i<8u;++i)
+                if(trailer[i]!=(i==2u?2u:0u))return "invalid Linux signature trailer";
+            ::std::uint64_t signature_size{};
+            for(unsigned i=8u;i<12u;++i)signature_size=(signature_size<<8u)|trailer[i];
+            if(signature_size==0u || signature_size>=static_cast<::std::uint64_t>(size)-trailer_size ||
+                signature_size>static_cast<::std::uint64_t>((::std::numeric_limits<long>::max)()))
+                return "invalid CMS signature length";
+            auto const payload_size=static_cast<::std::size_t>(size-trailer_size-signature_size);
+            if(payload_size>static_cast<::std::size_t>((::std::numeric_limits<int>::max)()))
+                return "signed driver payload exceeds memory BIO limit";
+            auto const* first=bytes+payload_size;
+            auto const* cursor=first;
+            struct cms_owner{CMS_ContentInfo* value{};~cms_owner(){if(value)CMS_ContentInfo_free(value);}} cms;
+            cms.value=d2i_CMS_ContentInfo(nullptr,&cursor,static_cast<long>(signature_size));
+            if(!cms.value || cursor!=first+static_cast<::std::size_t>(signature_size) || CMS_is_detached(cms.value)!=1)
+                return "malformed or non-detached CMS signature";
+            auto* signers=CMS_get0_SignerInfos(cms.value);
+            if(!signers || sk_CMS_SignerInfo_num(signers)==0)return "CMS has no signer";
+            for(int i{};i<sk_CMS_SignerInfo_num(signers);++i){
+                X509_ALGOR* algorithm{};
+                CMS_SignerInfo_get0_algs(sk_CMS_SignerInfo_value(signers,i),nullptr,nullptr,&algorithm,nullptr);
+                if(!algorithm)return "CMS digest algorithm unavailable";
+                int nid=OBJ_obj2nid(algorithm->algorithm);
+                if(nid!=NID_sha256 && nid!=NID_sha384 && nid!=NID_sha512 &&
+                    nid!=NID_sha3_256 && nid!=NID_sha3_384 && nid!=NID_sha3_512)
+                    return "CMS digest must be SHA-2 or SHA-3 with at least 256 bits";
+            }
+            if(!signer)return "driver signature verification was not selected";
+            struct certs_owner{STACK_OF(X509)* value{sk_X509_new_null()};~certs_owner(){sk_X509_free(value);}} certs;
+            if(!certs.value || !sk_X509_push(certs.value,signer))return "signer allocation failed";
+            struct bio_owner{BIO* value{};~bio_owner(){if(value)BIO_free(value);}} data{BIO_new_mem_buf(bytes,static_cast<int>(payload_size))};
+            if(!data.value)return "cannot read signed driver payload";
+            ERR_clear_error();
+            if(CMS_verify(cms.value,certs.value,nullptr,data.value,nullptr,
+                CMS_BINARY|CMS_NOINTERN|CMS_NO_SIGNER_CERT_VERIFY)!=1)
+            {
+                if(why)*why=refusal::invalid_signature;
+                return "driver signature invalid or signer is not the host-pinned certificate";
+            }
+            return nullptr;
+#else
+            (void)bytes;(void)size;(void)signer;(void)why;return "trusted-driver verifier is unavailable";
+#endif
+        }
+        [[nodiscard]] static char const* verify_cms_buffer(unsigned char const* bytes,::std::size_t size,refusal* why=nullptr) noexcept
+        {
+#if defined(UWVM_WSEA_OPENSSL)
+            if(!process_verifier.selected())return "driver signature verification was not selected";
+            return verify_cms_buffer_with_signer(bytes,size,process_verifier.signer(),why);
+#else
+            (void)bytes;(void)size;(void)why;return "trusted-driver verifier is unavailable";
+#endif
+        }
+        [[nodiscard]] static char const* verify_only(char const* path,bool executable=false,refusal* why=nullptr,
+                                                      ::std::uint64_t limit=UINT64_MAX) noexcept
+        {
+#if defined(__linux__) && defined(UWVM_WSEA_OPENSSL)
+            if(!process_verifier.selected())return "driver signature verification was not selected";
+            image input;
+            input.fd_=::open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+            if(input.fd_<0)return "cannot open driver input";
+            struct stat before{};
+            if(::fstat(input.fd_,&before)!=0 || !S_ISREG(before.st_mode))
+                return "driver input must be a regular file";
+            if(before.st_size<0 || static_cast<::std::uint64_t>(before.st_size)>limit ||
+                static_cast<::std::uint64_t>(before.st_size)>static_cast<::std::uint64_t>(SIZE_MAX))
+                return "driver input exceeds its byte limit";
+            if(auto error=check_elf(input.fd_,executable))return error;
+            auto const map_size=static_cast<::std::size_t>(before.st_size);
+            if(map_size==0u)
+            {
+                if(why)*why=refusal::unsigned_elf;
+                return "driver has no Linux appended module signature";
+            }
+            struct mapping{
+                void* data{MAP_FAILED};::std::size_t size{};
+                ~mapping(){if(data!=MAP_FAILED)::munmap(data,size);}
+            } mapped;
+            mapped.size=map_size;
+            mapped.data=::mmap(nullptr,mapped.size,PROT_READ,MAP_PRIVATE,input.fd_,0);
+            if(mapped.data==MAP_FAILED)return "cannot map driver input";
+            if(auto error=verify_cms_buffer(static_cast<unsigned char const*>(mapped.data),mapped.size,why))
+                return error;
+            struct stat after{};
+            if(::fstat(input.fd_,&after)!=0 || before.st_dev!=after.st_dev || before.st_ino!=after.st_ino ||
+                before.st_size!=after.st_size || before.st_mtim.tv_sec!=after.st_mtim.tv_sec ||
+                before.st_mtim.tv_nsec!=after.st_mtim.tv_nsec || before.st_ctim.tv_sec!=after.st_ctim.tv_sec ||
+                before.st_ctim.tv_nsec!=after.st_ctim.tv_nsec)
+                return "driver input changed during verification";
+            return nullptr;
+#else
+            (void)path;(void)executable;(void)why;(void)limit;return "trusted-driver verifier is unavailable";
+#endif
+        }
     };
 }

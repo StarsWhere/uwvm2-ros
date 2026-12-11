@@ -4,7 +4,7 @@
 // every inspector has a visible entry; unavailable ones explain why inline.
 // No VM call is made until a real session exists; every action still goes
 // through the authenticated adapter.
-function register(vscode, context, sessions, inspection, wasmView) {
+function register(vscode, context, sessions, inspection, wasmView, asmView) {
   if (!vscode.window || !vscode.window.registerTreeDataProvider || !vscode.EventEmitter) return;
   const changed = new vscode.EventEmitter(), permissions = new Map(), levels = new Map(), locks = new Map(), states = new Map(), hostBuilds = new Map();
   const active = () => { const s = vscode.debug.activeDebugSession; return s && sessions.get(s.id) === s ? s : undefined; };
@@ -39,13 +39,15 @@ function register(vscode, context, sessions, inspection, wasmView) {
   ];
   const items = {
     code: [
+      {label: "Assembly instructions", command: "uwvm.openAssembly", icon: "chip", tooltip: "Function-scoped JIT machine assembly with 1-click breakpoints, capture and Wasm/source safepoint context", access: "inspect", stop: true},
       {label: "Wasm instructions", command: "uwvm.openWasmInstructions", icon: "symbol-method", tooltip: "Instruction listing of the current Wasm function", access: "inspect", stop: true},
-      {label: "Breakpoints", command: "uwvm.openBreakpoints", icon: "debug-breakpoint-conditional", tooltip: "Every breakpoint from the editor gutter and the console, with conditions, hit counts and callbacks", access: "inspect"},
+      {label: "Tri-level split (Src · Wasm · ASM)", command: "uwvm.openTriView", icon: "split-horizontal", tooltip: "Open Source, Wasm instructions and JIT Assembly side by side", access: "inspect", stop: true},
+      {label: "Breakpoints", command: "uwvm.openBreakpoints", icon: "debug-breakpoint-conditional", tooltip: "Every Source, Wasm and Assembly breakpoint, with conditions, hit counts and callbacks", access: "inspect"},
       {label: "Watch", command: "uwvm.openWatch", icon: "eye", tooltip: "Independent Source, Wasm and Assembly watches; the native WATCH list is unchanged", access: "inspect"}
     ],
     state: [
-      {label: "Memory", command: "uwvm.openMemory", icon: "database", tooltip: "Linear memory bytes, allocation tags and typed values; edit in place with full permission", access: "inspect", stop: true},
-      {label: "Registers", command: "uwvm.openRegisters", icon: "symbol-numeric", tooltip: "Machine registers at an owned native instruction stop", access: "inspect", stop: true}
+      {label: "Registers", command: "uwvm.openRegisters", icon: "symbol-numeric", tooltip: "Machine registers with live step-to-step diff and multi-format decode (auto-captures JIT instruction with full permission)", access: "inspect", stop: true},
+      {label: "Memory", command: "uwvm.openMemory", icon: "database", tooltip: "Linear memory bytes, search, allocation tags and typed values; edit in place with full permission", access: "inspect", stop: true}
     ],
     host: [
       {label: "WASI", command: "uwvm.openWasip1", icon: "terminal", tooltip: "Arguments, environment, descriptors, preopens and the launch policy", access: "inspect", stop: true},
@@ -55,9 +57,13 @@ function register(vscode, context, sessions, inspection, wasmView) {
       {label: "preloaddl", command: "uwvm.openPreloadDl", icon: "file-binary", tooltip: "Actual build availability and loaded native libraries. Read-only; never enables native code debugging.", access: "inspect"}
     ],
     session: [
-      {label: "Diagnostics", command: "uwvm.showDiagnostics", icon: "pulse", tooltip: "Runtime state, stop reason and participants", access: "diagnostics"},
+      {label: "Diagnostics", command: "uwvm.showDiagnostics", icon: "pulse", tooltip: "Runtime state, stop reason, snapshots and replay", access: "diagnostics"},
+      {label: "Start / Save recording…", command: "uwvm.toggleRecording", icon: "record", tooltip: "Start execution recording, mark checkpoints or save a deterministic replay archive (WASIp1, u2rosv1, u2rosv2)", access: "inspect", stop: true},
+      {label: "Step back", command: "uwvm.stepBack", icon: "debug-step-back", tooltip: "Reverse-step one statement or Wasm instruction across an active recording or replay", access: "inspect", stop: true},
       {label: "Save Wasm dump…", command: "uwvm.dump", icon: "save", tooltip: "Write the stopped state to a file on the VM host", access: "diagnostics", stop: true},
-      {label: "Hot update…", command: "uwvm.submitSignedUpdate", icon: "cloud-upload", tooltip: "Submit an existing signed update frame. Independent of debugger permission.", access: "independent"}
+      {label: "Hot update…", command: "uwvm.submitSignedUpdate", icon: "cloud-upload", tooltip: "Submit an existing signed update frame. Independent of debugger permission.", access: "independent"},
+      {label: "Open Terminal TUI…", command: "uwvm.openTerminalTui", icon: "terminal-tmux", tooltip: "Open the interactive UWVM Terminal TUI debugger in an integrated terminal", access: "independent"},
+      {label: "Quick Debug Wasm…", command: "uwvm.launchWasm", icon: "play", tooltip: "Pick a .wasm binary and start a full-featured UWVM debug session in one click", access: "independent"}
     ]
   };
   function denial(row, session, permission) {
@@ -164,47 +170,136 @@ function register(vscode, context, sessions, inspection, wasmView) {
     if (session.type === "uwvm-llvm-full") { publish(); setTimeout(() => void revealOnce(), 300); }
   }));
   context.subscriptions.push(vscode.commands.registerCommand("uwvm.explainUnavailable", text => vscode.window.showInformationMessage(text)));
+  const lockChanging = new Set(), levelChanging = new Set();
   for (const [command, level] of [["uwvm.levelSource", "source"], ["uwvm.levelWasm", "wasm"], ["uwvm.levelAsm", "native"]])
     context.subscriptions.push(vscode.commands.registerCommand(command, async () => {
       const session = active(); if (!session) throw new Error("Start or select a UWVM debug session first.");
-      const isCurrent = navigation.begin(session);
-      pendingNativeReveals.delete(session.id);
-      const reply = await session.customRequest("uwvm/stepLevel", {level});
-      if (!isCurrent() || active() !== session) return;
-      if (reply?.level !== level) throw new Error("The adapter did not acknowledge the selected step level.");
-      levels.set(session.id, level); publish();
-      if (active() !== session) return;
-      if (level === "source") {
-        const location = await session.customRequest("uwvm/codeLocation", {level: "source"});
-        await require("./code_navigation.js").reveal(vscode, session, location, {isCurrent});
+      if (locks.get(session.id) === true) {
+        await vscode.window.showInformationMessage("Step level is locked. Unlock it first before switching levels.");
+        return;
       }
-      if (level === "wasm" && wasmView) await wasmView.open({isCurrent});
-      if (level === "native") {
-        const location = await session.customRequest("uwvm/codeLocation", {level: "native"});
-        await require("./code_navigation.js").reveal(vscode, session, location, {isCurrent});
+      if (levelChanging.has(session.id)) return;
+      levelChanging.add(session.id);
+      try {
+        const isCurrent = navigation.begin(session);
+        pendingNativeReveals.delete(session.id);
+        const reply = await session.customRequest("uwvm/stepLevel", {level});
+        if (!isCurrent() || active() !== session) return;
+        if (reply?.level !== level) throw new Error("The adapter did not acknowledge the selected step level.");
+        levels.set(session.id, level); publish();
+        if (active() !== session) return;
+        if (level === "source") {
+          try {
+            const location = await session.customRequest("uwvm/codeLocation", {level: "source"});
+            await require("./code_navigation.js").reveal(vscode, session, location, {isCurrent});
+          } catch (_) {
+            try {
+              const pos = await session.customRequest("uwvm/positions", {});
+              const snapSrc = pos?.boundarySnapshot?.source;
+              if (snapSrc?.path && Number.isSafeInteger(snapSrc.line)) {
+                await require("./code_navigation.js").reveal(vscode, session, {level: "source", source: {path: snapSrc.path}, line: snapSrc.line, column: snapSrc.column || 1}, {isCurrent});
+              }
+            } catch (_) {}
+          }
+        }
+        if (level === "wasm" && wasmView) {
+          try { await wasmView.open({isCurrent}); } catch (_) {}
+        }
+        if (level === "native") {
+          let perm = permissions.get(session.id);
+          if (!perm) {
+            try { perm = (await session.customRequest("uwvm/permissions", {}))?.permissions; if (perm) permissions.set(session.id, perm); } catch (_) {}
+          }
+          if (perm === "full") {
+            try {
+              const pos = await session.customRequest("uwvm/positions", {});
+              if (isCurrent() && active() === session && pos?.state === "stopped" && pos.stopId && !pos.native) {
+                await session.customRequest("uwvm/nativeEntry", {ifStop: pos.stopId});
+              }
+            } catch (_) {}
+          }
+          if (!isCurrent() || active() !== session) return;
+          if (asmView) {
+            await asmView.open({sessionId: session.id, isCurrent});
+          } else {
+            const location = await session.customRequest("uwvm/codeLocation", {level: "native"});
+            await require("./code_navigation.js").reveal(vscode, session, location, {isCurrent});
+          }
+        }
+      } finally {
+        levelChanging.delete(session.id);
       }
     }));
   context.subscriptions.push(vscode.commands.registerCommand("uwvm.toggleStepLock", async () => {
     const session = active(); if (!session) throw new Error("Start or select a UWVM debug session first.");
-    const before = await session.customRequest("uwvm/stepLevel", {});
-    const reply = await session.customRequest("uwvm/stepLevel", {locked: !before.locked});
-    if (typeof reply?.locked !== "boolean" || !LEVELS[reply.level]) throw new Error("The adapter did not acknowledge the step lock.");
-    locks.set(session.id, reply.locked); levels.set(session.id, reply.level); publish();
+    if (lockChanging.has(session.id)) return;
+    lockChanging.add(session.id);
+    try {
+      const before = await session.customRequest("uwvm/stepLevel", {});
+      const reply = await session.customRequest("uwvm/stepLevel", {locked: !before.locked});
+      if (typeof reply?.locked !== "boolean" || !LEVELS[reply.level]) throw new Error("The adapter did not acknowledge the step lock.");
+      locks.set(session.id, reply.locked); levels.set(session.id, reply.level); publish();
+    } finally {
+      lockChanging.delete(session.id);
+    }
   }));
   const switchLevel = async () => {
     const session = active(); if (!session) throw new Error("Start or select a UWVM debug session first.");
     const current = await session.customRequest("uwvm/stepLevel", {});
-    const choice = await vscode.window.showQuickPick([
+    locks.set(session.id, current.locked === true);
+    const itemsList = [
       {label: current.locked ? "$(lock) Unlock step level" : "$(unlock) Lock step level", description: current.locked ? "locked" : "unlocked",
        detail: "Lock S / W / A stepping while breakpoint navigation stays automatic.", command: "uwvm.toggleStepLock"},
-      ...Object.entries(LEVELS).map(([level, item]) => ({
-      label: "$(" + item.icon + ") " + item.letter + " · " + item.label, description: [level === current.level ? "active" : "", current.locked ? "locked" : ""].filter(Boolean).join(" · "), detail: item.detail,
-      level, command: {source: "uwvm.levelSource", wasm: "uwvm.levelWasm", native: "uwvm.levelAsm"}[level], picked: level === current.level}))],
+      ...(current.locked ? [] : Object.entries(LEVELS).map(([level, item]) => ({
+      label: "$(" + item.icon + ") " + item.letter + " · " + item.label, description: level === current.level ? "active" : "", detail: item.detail,
+      level, command: {source: "uwvm.levelSource", wasm: "uwvm.levelWasm", native: "uwvm.levelAsm"}[level], picked: level === current.level})))];
+    const choice = await vscode.window.showQuickPick(itemsList,
       {title: "Step level · " + session.name, placeHolder: "Granularity used by Step Over (F10), Step Into (F11) and Step Out (Shift+F11)"});
     if (choice && active() === session) await vscode.commands.executeCommand(choice.command);
   };
   for (const suffix of ["Source", "Wasm", "Asm"]) context.subscriptions.push(vscode.commands.registerCommand("uwvm.switchFrom" + suffix, switchLevel));
   context.subscriptions.push(vscode.commands.registerCommand("uwvm.switchLevel", switchLevel));
+  context.subscriptions.push(vscode.commands.registerCommand("uwvm.toggleRecording", async () => {
+    const session = active(); if (!session) throw new Error("Start or select a UWVM debug session first.");
+    const diag = await session.customRequest("uwvm/diagnostics", {});
+    const stopId = diag?.details?.Participants?.[0]?.stop_id;
+    const status = await session.customRequest("uwvm/recordSnapshot", {action: "status"});
+    if (Number(status?.mode) === 0) {
+      if (!stopId) throw new Error("Pause at a cooperative guest stop before starting execution recording.");
+      await session.customRequest("uwvm/recordSnapshot", {action: "start", stopId: String(stopId)});
+      void vscode.window.showInformationMessage("UWVM execution recording started (stop " + stopId + "). Step or continue, then Step Back or save recording.");
+      return;
+    }
+    const picked = await vscode.window.showQuickPick([
+      {label: "$(save) Save execution recording…", action: "save", detail: "Seal recorded instructions (" + (status?.instructions ?? "0") + " insns) to a .uwsnap archive"},
+      {label: "$(milestone) Capture environment checkpoint (mark)", action: "mark", detail: "Record an intermediate WASIp1 / u2rosv1 / u2rosv2 snapshot sample"},
+      {label: "$(pulse) Open Diagnostics · Save & record", action: "open", detail: "Inspect full recording, history and replay controls"}
+    ], {title: "UWVM Execution Recording · " + session.name});
+    if (!picked || active() !== session) return;
+    if (picked.action === "open") { await vscode.commands.executeCommand("uwvm.dump"); return; }
+    if (!stopId) throw new Error("Pause at a cooperative guest stop first.");
+    if (picked.action === "mark") {
+      await session.customRequest("uwvm/recordSnapshot", {action: "mark", stopId: String(stopId)});
+      void vscode.window.showInformationMessage("Captured intermediate environment checkpoint.");
+      return;
+    }
+    const filePicker = require("./file_picker");
+    filePicker.requireLocal(await filePicker.localSession(session));
+    const savePath = await filePicker.pick(vscode, {title: "Save UWVM execution recording", save: true});
+    if (!savePath) return;
+    await session.customRequest("uwvm/recordSnapshot", {action: "save", stopId: String(stopId), path: savePath});
+    void vscode.window.showInformationMessage("Saved execution recording to " + savePath + ".");
+  }));
+  for (const [cmdName, dapCmd] of [["uwvm.stepBack", "stepBack"], ["uwvm.reverseContinue", "reverseContinue"]]) {
+    context.subscriptions.push(vscode.commands.registerCommand(cmdName, async () => {
+      const session = active(); if (!session) throw new Error("Start or select a UWVM debug session first.");
+      const tReply = await session.customRequest("threads", {});
+      const tid = tReply?.threads?.[0]?.id;
+      if (typeof tid !== "number") throw new Error("Pause at a stopped guest thread before reverse stepping.");
+      const granularity = levels.get(session.id) === "wasm" ? "instruction" : "statement";
+      await session.customRequest(dapCmd, dapCmd === "stepBack" ? {threadId: tid, granularity} : {threadId: tid});
+    }));
+  }
   if (inspection) {
     context.subscriptions.push(vscode.commands.registerCommand("uwvm.openBreakpoints", () => inspection.open("breakpoints")));
   }

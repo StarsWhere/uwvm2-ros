@@ -172,6 +172,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
         };
         // Retained activation callback outlives all participant startup/drain work.
         std::shared_ptr<void> activation_authority_owner;
+        std::shared_ptr<communication_worker_async::wake_event> wake;
         std::array<::uwvm2::utils::container::std_unique_ptr<participant>,2> peers;
         communication_transport::private_link link;
         communication::admit_pair admission{};void* admission_context{};
@@ -438,6 +439,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 }
                 if(same(pending[0]->node_plan,pending[1]->node_plan)||same(pending[0]->context_plan,pending[1]->context_plan)||
                     pending[0]->stage.retained_process()->overlaps(*pending[1]->stage.retained_process()))return error::invalid;
+                wake=::uwvm2::utils::container::make_shared<communication_worker_async::wake_event>();
                 peers=std::move(pending);admission=admit;admission_context=user;retirement_ns=retirement_wait_ns;
                 activation_authority_owner=std::move(authority_owner);
                 configured.store(true,std::memory_order_release);return error::ok;
@@ -502,6 +504,8 @@ namespace uwvm2::imported::ros::scene::communication_worker
          * factory lock is held across authority admission, and no bytes are sent
          * until pump_topics obtains fresh complete authority. The reserved host
          * endpoint remains unusable until typed adoption and publication.
+         * The first committed node can precede bilateral activation. An exact
+         * open in that interval returns again without issuing or charging a ticket.
          */
         error open_topic_request(communication::node_lease const& node,communication_creation::identity const& origin,
                                  wire::bytes canonical,communication_creation::view& output)noexcept
@@ -512,7 +516,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 !communication_contract::decode(communication_contract::operation::topic_open,semantic,decoded))return error::invalid;
             participant* selected{};std::size_t selected_index{};
             {
-                std::lock_guard lock{mutex};if(stopping.load()||!link_active)return error::cancelled;
+                std::lock_guard lock{mutex};if(stopping.load())return error::cancelled;
                 for(auto& peer:peers)
                 {
                     auto parent=peer->node.lock();if(!parent||parent.get()!=node.get())continue;
@@ -533,6 +537,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                         matched=true;selected_index=i;break;
                     }
                     if(!matched)return error::denied;
+                    if(!link_active)return error::again;
                     selected=peer.get();break;
                 }
             }
@@ -588,7 +593,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                     if(account.bytes!=needed||account.request!=request||!account.preparation)return error::again;
                     auto endpoint=::uwvm2::utils::container::make_shared<topic_endpoint>();
                     communication_jobs::plan queue{policy.authority,communication::operation_family::topic,host_resource,work.binding->worker_binding,
-                        work.binding->provider_generation,1,request_bytes,reply_bytes,policy.max_deadline_ns,needed};
+                        work.binding->provider_generation,1,request_bytes,reply_bytes,policy.max_deadline_ns,needed,wake};
                     status=endpoint->configure(policy,schema,std::move(node),queue,native,{request_bytes,reply_bytes,needed},revalidate,charge,context,&account.preparation,std::move(authority_owner));
                     if(status!=error::ok)return status;
                     if(stopping.load())return error::cancelled;
@@ -641,6 +646,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 if(status==error::ok)progress=true;else if(status!=error::again&&status!=error::busy)return status;
                 for(std::size_t i{};i<peer->topics.size();++i)
                 {
+                    if(!peer->topic_accounts[i].bytes)continue; // Binding budgets are immutable after configure.
                     std::shared_ptr<topic_endpoint> endpoint;
                     {std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return progress?error::ok:error::again;endpoint=peer->topics[i];}
                     if(!endpoint)continue;
@@ -664,7 +670,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 !communication_contract::decode(communication_contract::operation::service_open,semantic,decoded))return error::invalid;
             participant* selected{};std::size_t selected_index{};
             {
-                std::lock_guard lock{mutex};if(stopping.load()||!link_active)return error::cancelled;
+                std::lock_guard lock{mutex};if(stopping.load())return error::cancelled;
                 for(auto& peer:peers)
                 {
                     auto parent=peer->node.lock();if(!parent||parent.get()!=node.get())continue;
@@ -683,6 +689,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                         matched=true;selected_index=i;break;
                     }
                     if(!matched)return error::denied;
+                    if(!link_active)return error::again;
                     selected=peer.get();break;
                 }
             }
@@ -737,7 +744,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                     if(!needed||account.bytes!=needed||account.request!=request||!account.preparation)return error::again;
                     auto endpoint=::uwvm2::utils::container::make_shared<service_endpoint>();
                     communication_jobs::plan queue{policy.authority,communication::operation_family::service,host_resource,work.binding->worker_binding,
-                        work.binding->provider_generation,1,request_bytes,reply_bytes,policy.max_deadline_ns,needed};
+                        work.binding->provider_generation,1,request_bytes,reply_bytes,policy.max_deadline_ns,needed,wake};
                     status=endpoint->configure(policy,request_schema,response_schema,std::move(node),queue,native,{request_bytes,reply_bytes,needed},revalidate,charge,context,&account.preparation,std::move(authority_owner));
                     if(status!=error::ok)return status;
                     if(stopping.load())return error::cancelled;
@@ -784,6 +791,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 if(status==error::ok)progress=true;else if(status!=error::again&&status!=error::busy)return status;
                 for(std::size_t i{};i<peer->services.size();++i)
                 {
+                    if(!peer->service_accounts[i].bytes)continue;
                     std::shared_ptr<service_endpoint> endpoint;
                     {std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return progress?error::ok:error::again;endpoint=peer->services[i];}
                     if(!endpoint)continue;
@@ -808,7 +816,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 !action_contract::decode(action_contract::operation::open,semantic,decoded))return error::invalid;
             participant* selected{};std::size_t index{};
             {
-                std::lock_guard lock{mutex};if(stopping.load()||!link_active)return error::cancelled;
+                std::lock_guard lock{mutex};if(stopping.load())return error::cancelled;
                 for(auto& peer:peers)
                 {
                     auto parent=peer->node.lock();if(!parent||parent.get()!=node.get())continue;
@@ -826,6 +834,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                         index=i;matched=true;break;
                     }
                     if(!matched)return error::denied;
+                    if(!link_active)return error::again;
                     selected=peer.get();break;
                 }
             }
@@ -874,7 +883,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                     auto facade=::uwvm2::utils::container::make_shared<action_endpoint>();
                     auto core=::uwvm2::utils::container::make_shared<communication::actions::endpoint>();
                     communication_jobs::plan queue{policy.authority,communication::operation_family::action,resource,work.binding->worker_binding,
-                        work.binding->provider_generation,1,peer->capacity.request_bytes,peer->capacity.response_bytes,policy.max_deadline_ns,account.bytes};
+                        work.binding->provider_generation,1,peer->capacity.request_bytes,peer->capacity.response_bytes,policy.max_deadline_ns,account.bytes,wake};
                     status=facade->configure(policy,std::move(node),queue,native,revalidate,charge,context,nullptr,std::move(authority_owner));if(status!=error::ok)return status;
                     status=core->configure(policy,resource,facade);if(status!=error::ok)return status;
                     status=facade->attach(core);if(status!=error::ok)return status;
@@ -935,6 +944,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 if(status==error::ok)progress=true;else if(status!=error::again&&status!=error::busy)return status;
                 for(std::size_t i{};i<peer->actions.size();++i)
                 {
+                    if(!peer->action_accounts[i].bytes)continue;
                     std::shared_ptr<action_endpoint> endpoint;
                     {std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return progress?error::ok:error::again;endpoint=peer->actions[i];}
                     if(!endpoint)continue;
@@ -1046,7 +1056,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                         if(peer->graph_reserved>peer->graph_limit||needed>peer->graph_limit-peer->graph_reserved)return error::too_large;
                         auto source=::uwvm2::utils::container::make_shared<graph_source>();
                         communication_jobs::plan queue{plan.authority,communication::operation_family::graph,plan.authority.grant,i+1,
-                            peer->definition.network.generation,1,peer->capacity.request_bytes,peer->capacity.response_bytes,peer->capacity.deadline_ns,needed};
+                            peer->definition.network.generation,1,peer->capacity.request_bytes,peer->capacity.response_bytes,peer->capacity.deadline_ns,needed,wake};
                         auto status=source->configure(plan,std::move(node),queue,revalidate,charge,context,std::move(authority_owner));if(status!=error::ok)return status;
                         if(stopping.load())return error::cancelled;
                         peer->graphs[i]=source;peer->graph_reserved+=needed;output=std::move(source);return error::ok;
@@ -1071,9 +1081,12 @@ namespace uwvm2::imported::ros::scene::communication_worker
             // relay has already fenced both shared RPC sessions; now retire
             // the pair's ledgers through the ordinary supervisor path.
             if(link.inspect().fenced)return failed(error::cancelled);
+            {std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return error::again;
+                if(stopping.load()||!link_active)return error::cancelled;}
             bool progressed{};
             for(auto& peer:peers)for(std::size_t i{};i<peer->graphs.size();++i)
             {
+                if(!peer->graph_limit||peer->definition.definitions[i].kind!=communication_configuration::family::graph)continue;
                 std::shared_ptr<graph_source> source;
                 {std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return progressed?error::ok:error::again;
                     if(stopping.load()||!link_active)return error::cancelled;
@@ -1090,13 +1103,30 @@ namespace uwvm2::imported::ros::scene::communication_worker
         {if(!same_process()||!configured.load()||!cap)return;for(auto const& peer:peers)if(peer->node_capability.load()==cap||peer->context_capability.load()==cap){request_stop();return;}}
         void context_closed(communication::owner selected,communication::handle)noexcept override
         {if(!same_process()||!configured.load())return;for(auto const& peer:peers)if(peer->context_plan.authority==selected){request_stop();return;}}
+        bool stop_requested()const noexcept{return stopping.load(std::memory_order_acquire);}
+        /** @brief Wait for admitted work, active RPC I/O, or the deployment's next deadline check. */
+        void wait_for_work(std::uint64_t interval)noexcept
+        {
+            if(!same_process()||!configured.load(std::memory_order_acquire)||stop_requested())return;
+            std::array<pollfd,5> interests;
+            interests.fill({-1,0,0});
+            interests.front()={wake->descriptor(),POLLIN,0};
+            peers[0]->rpc.poll_interests(std::span{interests}.subspan<1,2>());
+            peers[1]->rpc.poll_interests(std::span{interests}.subspan<3,2>());
+            timespec delay{static_cast<time_t>(interval/1000000000),static_cast<long>(interval%1000000000)};
+            if(::ppoll(interests.data(),interests.size(),&delay,nullptr)<0&&errno!=EINTR)
+                ::nanosleep(&delay,nullptr);
+            if(interests.front().revents&POLLIN)wake->consume();
+        }
         /** @brief Atomically fence the pair without signalling either external peer. */
         void request_stop()noexcept override
         {
             if(!same_process())return;
             stopping.store(true,std::memory_order_release);link.request_stop();
-            if(configured.load(std::memory_order_acquire))for(auto const& peer:peers)
+            if(!configured.load(std::memory_order_acquire))return;
+            for(auto const& peer:peers)
             {peer->topic_creation.request_stop();peer->service_creation.request_stop();peer->action_creation.request_stop();peer->rpc.request_stop();peer->stage.request_stop();}
+            wake->notify();
         }
         /** @brief Stop/drain outside authority locks; unresolved cleanup stays reserved. */
         void retire()noexcept override

@@ -278,6 +278,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         [[nodiscard]] constexpr ::std::atomic_uint* shared_tag_lease_word() const noexcept
         { return shared_tag_gate_ == nullptr ? nullptr : ::std::addressof(shared_tag_gate_->bits); }
 
+        [[nodiscard,gnu::always_inline]] constexpr ::uwvm2::utils::mutex::rwlock_t* shared_tag_gate() const noexcept
+        { return shared_tag_gate_; }
+
         // The caller already owns the source and any relocation pin. The entire
         // tag proof and actual byte effect belong inside this short callback.
         // No Guest call, debugger pause, blocking Host I/O, trap or longjmp may
@@ -292,7 +295,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
                 {
                     if constexpr(Exclusive)
                     {
-                        ::uwvm2::utils::mutex::rw_fair_unique_guard_t held{*shared_tag_gate_};
+                        shared_tag_exclusive_guard held{*shared_tag_gate_};
                         return ::std::forward<Function>(function)();
                     }
                     else
@@ -370,11 +373,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             auto const mapping{hardware_mte::protect_mapping(base, current_bytes, page_size_)};
             if(!mapping) { return mapping; }
             auto const count{tags_for(current_bytes)};
-            for(::std::size_t index{}; index != count; ++index)
+            ::std::size_t index{};
+            while(index != count)
             {
                 auto const tag{shared_ ? static_cast<::std::atomic<::std::uint8_t>*>(data_)[index].load(::std::memory_order_relaxed)
                                        : static_cast<::std::uint8_t*>(data_)[index]};
-                if((tag & 15u) != 0u) { hardware_mte::store_tag(base + index * 16u, tag); }
+                auto const masked{static_cast<::std::uint8_t>(tag & 15u)};
+                if(masked == 0u) { ++index; continue; }
+                ::std::size_t run_end{index + 1u};
+                while(run_end != count)
+                {
+                    auto const next_tag{shared_ ? static_cast<::std::atomic<::std::uint8_t>*>(data_)[run_end].load(::std::memory_order_relaxed)
+                                                : static_cast<::std::uint8_t*>(data_)[run_end]};
+                    if((next_tag & 15u) != masked) { break; }
+                    ++run_end;
+                }
+                hardware_mte::store_tags_span<false>(base + index * 16u, run_end - index, masked);
+                index = run_end;
             }
             hardware_mte::finish_tag_writes();
             hardware_base_ = base;
@@ -479,8 +494,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             // A restored pointer keeps its saved field. Native checked accesses
             // can move any already-validated four-bit field to the host position.
 #if defined(__linux__) && defined(__aarch64__)
-            candidate.hardware_selected_ = (requested == owner_backend::arm_mte || requested == owner_backend::automatic) &&
-                backend == storage_backend::reserved && !logging_requested() && hardware_mte::supported();
+            candidate.hardware_selected_ = hardware_mte::can_select_hardware_backend(
+                hardware_mte::query_capabilities(), requested,
+                backend == storage_backend::reserved, logging_requested(), store_only_requested());
 #endif
             if(requested == owner_backend::arm_mte && !candidate.hardware_selected()) { return storage_error::unsupported_backend; }
             candidate.tag_start_ = static_cast<::std::uint8_t>(saved_tag_start.value_or(

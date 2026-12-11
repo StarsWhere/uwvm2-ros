@@ -66,18 +66,17 @@ def fixtures():
     """Return a real imported guest and a finite-size debugger loop fixture."""
     i32, i64 = 0x7f, 0x7e
     types = [function_type([i32, i64, i32], [i32]), function_type([i32] * 4, [i32]),
-             function_type([i32, i64, i64, i64], [i32]), function_type([i32], [])]
+             function_type([i32, i64, i64, i64], [i32]), function_type([i32], []), function_type([], [i32])]
     imports = [name("wasi_snapshot_preview1") + name("clock_time_get") + b"\x00\x00",
-               name("wasi_snapshot_preview1") + name("fd_write") + b"\x00\x01"]
-    for version in (1, 2):
-        imports.append(name(f"uwvm_ros{version}_v1") + name("capability_open") + b"\x00\x02")
+               name("wasi_snapshot_preview1") + name("fd_write") + b"\x00\x01",
+               name("uwvm_ros_v2") + name("abi") + b"\x00\x04",
+               name("uwvm_ros_v2") + name("capability.open") + b"\x00\x02"]
     # clock_time_get(monotonic, 0, 64), then compare errno with 0 or NOTCAPABLE.
     leaf = b"\x41\x01\x42\x00\x41\xc0\x00\x10\x00\x21\x01"
     leaf += b"\x20\x01\x41\xcc\x00\x41\x00\x20\x00\x41\x02\x46\x1b\x47\x04\x40\x00\x0b"
-    for index in (2, 3):
-        # Empty capability names reach EINVAL only after owner authentication.
-        leaf += b"\x41\x00\x42\x00\x42\x00\x42\x10\x10" + uleb(index)
-        leaf += b"\x41\x16\x47\x04\x40\x00\x0b"
+    # The bound caller observes ABI 2. An empty capability name then yields EINVAL.
+    leaf += b"\x10\x02\x41\x02\x47\x04\x40\x00\x0b"
+    leaf += b"\x41\x00\x42\x00\x42\x00\x42\x10\x10\x03\x41\x16\x47\x04\x40\x00\x0b"
     leaf += b"\x41\x01\x41\x00\x41\x01\x41\x10\x10\x01\x04\x40\x00\x0b"
     leaf += b"\x20\x00\x41\x01\x46\x04\x40\x00\x0b"
     message = b"BASIC_WASI_ROS_OK\n"
@@ -107,7 +106,7 @@ def main():
         parser.error("the ROS product probes require Linux")
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     args.uwvm = args.uwvm.resolve(strict=True)
-    args.out.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=args.out.resolve()))
     report = {"passed": False, "runtime_sha256": hashlib.sha256(args.uwvm.read_bytes()).hexdigest(),
               "machine": os.uname().machine, "commands": [], "checks": {}}
@@ -143,10 +142,15 @@ def main():
         debugger_wasm = output / "debug.wasm"
         debugger_wasm.write_bytes(debug)
         cache = output / "cache"
+        wasi = ["-Wname", "main", "--wasip1-single-create", "main", "--wasip1-single-enable", "main",
+                "--wasip1-single-interface", "main", "clock_time_get", "allow",
+                "--wasip1-single-interface", "main", "fd_write", "allow", "--wasip1-single-grant", "main", "stdout.write"]
+        scene = ["--ros-scene-create", "robot", "--ros-scene-bind", "robot", "main",
+                 "--ros-scene-interface", "robot", "abi", "allow", "--ros-scene-interface", "robot", "capability.open", "allow"]
+        clock_grant = ["--wasip1-single-grant", "main", "monotonic-clock"]
         base = ["-Raot", "-Rct", "0", "--wasm-policy-global", "runtime.llvm.policy", "max", "--log-verbose", "--runtime-compiler-log", "err",
-                "--wasip1-global-noinherit-system-environment",
-                "--runtime-llvm-jit-cache-seal-process", "-Rllvm-cache-path", "path", cache]
-        granted = [*base, "--wasip1-global-grant", "monotonic-clock", "-Wstart", "2", "0", "--run", wasm]
+                "--runtime-llvm-jit-cache-seal-process", "-Rllvm-cache-path", "path", cache, *wasi, *scene]
+        granted = [*base, *clock_grant, "-Wstart", "2", "0", "--run", wasm]
         cold, text = run("cold", granted)
         require(cold.returncode == 0 and cold.stdout == message, "AOT WASI/ROS execution failed (see cold.stderr)")
         require(b"call_stack=unwind " in text and b"unwind_check=live" in text and b"call_stack_frames=omit" in text,
@@ -165,7 +169,7 @@ def main():
                 and b"object-cache-store-enqueue " not in text,
                 "ordinary stdout/stderr redirection disabled signed object reuse")
         report["checks"]["cache_file_output"] = "PASS: verified reuse with ordinary stdout/stderr files"
-        trapped, text = run("unwind-trap", [*base, "--wasip1-global-grant", "monotonic-clock", "-Wstart", "2", "1", "--run", wasm])
+        trapped, text = run("unwind-trap", [*base, *clock_grant, "-Wstart", "2", "1", "--run", wasm])
         require(trapped.returncode < 0 and [int(index) for index in re.findall(rb"func_idx=([0-9]+)", text)] == [4, 5, 6],
                 "native trap did not report the actual leaf/middle/entry chain")
         report["checks"]["unwind"] = "PASS: real three-function native trap chain"
@@ -185,16 +189,17 @@ def main():
             rejected, text = run("removed-eh-" + policy,
                 ["-Rllvm-exception-dispatch", policy, "--run", wasm])
             require(rejected.returncode != 0 and b"Usage:" in text, "removed EH policy was accepted")
-        invalid, text = run("incomplete-ros-policy", ["-Raot", "--ros1-global-enable", "--run", wasm])
-        require(invalid.returncode != 0 and b"ROS policy:" in text,
-                "the owning AOT loader skipped ROS policy validation")
+        invalid, text = run("unbound-ros-scene", ["-Raot", *wasi, "--ros-scene-create", "robot", "--run", wasm])
+        require(invalid.returncode == 127 and b"ROS scene interface is hidden" in text,
+                "the loader did not refuse the unbound ROSv2 guest")
         report["checks"]["policy"] = "PASS: revoked clock and removed stack policies"
         sys.path.insert(0, str(ROOT / "test/0018.debugger"))
         import run_dap_current_broker as live
         debug_output = output / "debugger"
         debug_output.mkdir()
         session = live.BrokerSession(args.uwvm, ROOT / "tools/debug/secure_server.py", ROOT / "tools/debug/dap_adapter.py",
-                                     ["-Raot", "-Rct", "0", "-Rllvm-cache-path", "disable", "--run", str(debugger_wasm)], debug_output)
+                                     ["-Raot", "-Rct", "0", "-Rllvm-cache-path", "disable",
+                                      "--debug-permissions", "full", "--run", str(debugger_wasm)], debug_output)
         try:
             report["native_debugger"] = live.native_case(session, debugger_wasm)
         finally:

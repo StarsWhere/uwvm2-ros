@@ -184,11 +184,14 @@ module;
 # include <llvm/TargetParser/Host.h>
 # include <llvm/Transforms/InstCombine/InstCombine.h>
 # include <llvm/Transforms/Scalar.h>
+# include <llvm/Transforms/Scalar/DCE.h>
+# include <llvm/Transforms/Scalar/EarlyCSE.h>
 # include <llvm/Transforms/Scalar/GVN.h>
 # include <llvm/Transforms/Scalar/SimplifyCFG.h>
 # include <uwvm2/runtime/compiler/llvm_jit/memory_minimum_proof.h>
 # include <uwvm2/runtime/compiler/llvm_jit/memtag_projection.h>
 # include <llvm/Transforms/Utils.h>
+# include <llvm/Transforms/Utils/Mem2Reg.h>
 #endif
 
 #include "uwvm_runtime_native_unwind.h"

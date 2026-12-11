@@ -621,6 +621,45 @@ class DapAdapterTests(unittest.TestCase):
         self.assertFalse(self.send("stackTrace", threadId=1)[0]["success"])
         self.assertEqual(self.adapter.next_reference, 1 << 31)
 
+    def test_reverse_stepping_and_rosv2_history(self):
+        self.assertTrue(dap.debug_capabilities("full")["supportsStepBack"])
+        self.assertFalse(dap.debug_capabilities("read-only")["supportsStepBack"])
+        self.assertFalse(dap.debug_capabilities("full", threaded=True)["supportsStepBack"])
+        broker = FakeBroker()
+        rec_mode = [0]
+        rec_insns = [5]
+        orig_req = broker.request
+
+        def custom_req(cmd):
+            if cmd == "dump record status":
+                return f"snapshot-record mode={rec_mode[0]} instructions={rec_insns[0]} events=8 cursor=0 state-error=0 journal-error=0 saved=0; guest stopped\n"
+            if cmd.startswith("step-back "):
+                broker.status = "stopped: step\nstop-id 42\nthread 1 module=0 function=1 byte-offset=2 generation=2\n"
+                return broker.status
+            if cmd.startswith("reverse-continue "):
+                broker.status = "stopped: breakpoint 1\nstop-id 43\nthread 1 module=0 function=1 byte-offset=0 generation=3\n"
+                return broker.status
+            return orig_req(cmd)
+
+        broker.request = custom_req
+        self.adapter.broker = broker
+        # Refuses cleanly when mode=0 (not recording)
+        r0 = self.send("stepBack", threadId=1, granularity="instruction")[0]
+        self.assertFalse(r0["success"])
+        self.assertIn("recording", r0["message"].lower())
+        # Succeeds when mode=1
+        rec_mode[0] = 1
+        r1 = self.send("stepBack", threadId=1, granularity="instruction")
+        self.assertTrue(r1[0]["success"])
+        self.assertTrue(any(m.get("event") == "stopped" for m in r1[1:]))
+        r2 = self.send("reverseContinue", threadId=1)
+        self.assertTrue(r2[0]["success"])
+        # Refuses at ASM trap stop
+        self.native_frame()
+        r_asm = self.send("stepBack", threadId=1)[0]
+        self.assertFalse(r_asm["success"])
+        self.assertIn("Native ASM trap", r_asm["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,18 +16,20 @@ namespace uwvm2::runtime::lib::details
     {
         // Clang ARM64EC defines __x86_64__ for its hybrid ABI, but executes AArch64 instructions.
 #if (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__) && !defined(_M_ARM64EC)
-        unsigned short x87_control;
+        unsigned short x87_control{};
 # if defined(__SSE__) || defined(__x86_64__)
-        unsigned sse_control;
+        unsigned sse_control{};
 # endif
 #elif defined(__aarch64__) || defined(__arm64ec__) || defined(_M_ARM64EC)
-        unsigned long long control;
+        unsigned long long control{};
 #elif defined(__riscv) && defined(__riscv_flen)
-        unsigned control;
+        unsigned control{};
 #endif
+        bool active{true};
     public:
-        scoped_wasm_native_fp_control_restore() noexcept
+        explicit scoped_wasm_native_fp_control_restore(bool enable = true) noexcept : active{enable}
         {
+            if(!active) { return; }
 #if (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__) && !defined(_M_ARM64EC)
             __asm__ volatile("fnstcw %0" : "=m"(x87_control) : : "memory");
 # if defined(__SSE__) || defined(__x86_64__)
@@ -43,21 +45,33 @@ namespace uwvm2::runtime::lib::details
         scoped_wasm_native_fp_control_restore& operator=(scoped_wasm_native_fp_control_restore const&) = delete;
         ~scoped_wasm_native_fp_control_restore() noexcept
         {
+            if(!active) { return; }
 #if (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__) && !defined(_M_ARM64EC)
             // FLDCW can raise #MF for a callback's deferred unmasked exception. Clear pending x87 status with
-            // no-wait instructions first, keeping FNCLEX off the common SSE-only/no-exception path.
-            unsigned short status;
+            // no-wait instructions first, keeping FNCLEX and serializing writes off the common unchanged path.
+            unsigned short current_x87{};
+            __asm__ volatile("fnstcw %0" : "=m"(current_x87) : : "memory");
+            unsigned short status{};
             __asm__ volatile("fnstsw %0" : "=a"(status) : : "memory");
             if((status & 0x00ffu) != 0u) { __asm__ volatile("fnclex" : : : "memory"); }
-            __asm__ volatile("fldcw %0" : : "m"(x87_control) : "memory");
+            if(current_x87 != x87_control) { __asm__ volatile("fldcw %0" : : "m"(x87_control) : "memory"); }
 # if defined(__SSE__) || defined(__x86_64__)
-            __asm__ volatile("ldmxcsr %0" : : "m"(sse_control) : "memory");
+            unsigned current_sse{};
+            __asm__ volatile("stmxcsr %0" : "=m"(current_sse) : : "memory");
+            if(((current_sse ^ sse_control) & ~0x3fu) != 0u)
+            {
+                __asm__ volatile("ldmxcsr %0" : : "m"(sse_control) : "memory");
+            }
 # endif
 #elif defined(__aarch64__) || defined(__arm64ec__) || defined(_M_ARM64EC)
-            __asm__ volatile("msr fpcr, %0" : : "r"(control) : "memory");
+            unsigned long long current{};
+            __asm__ volatile("mrs %0, fpcr" : "=r"(current) : : "memory");
+            if(current != control) { __asm__ volatile("msr fpcr, %0" : : "r"(control) : "memory"); }
 #elif defined(__riscv) && defined(__riscv_flen)
             // FFLAGS is caller-saved. Gate on ISA FPU availability, not the hard/soft argument-passing ABI.
-            __asm__ volatile("fsrm %0" : : "r"(control) : "memory");
+            unsigned current{};
+            __asm__ volatile("frrm %0" : "=r"(current) : : "memory");
+            if(current != control) { __asm__ volatile("fsrm %0" : : "r"(control) : "memory"); }
 #endif
         }
         [[nodiscard]] static constexpr bool ready() noexcept { return true; }

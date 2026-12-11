@@ -106,11 +106,52 @@ int main(int argc,char** argv)
         require(!delivery::controlled_fault_delivery()&&delivery::poll());
     }
     // Feature decoding is a pure UAPI capability decision, never CPU branding.
-    require(!mt::hardware_mte::decode_capabilities(0,3).checked_mappings);
-    require(mt::hardware_mte::decode_capabilities(1ul<<18,0).minimum_architectural_version==2);
-    require(mt::hardware_mte::decode_capabilities((1ul<<18)|(1ul<<22),0).minimum_architectural_version==3);
-    auto mte4=mt::hardware_mte::decode_capabilities(1ul<<18,3);
-    require(mte4.minimum_architectural_version==4 && mte4.tagged_fault_address && mte4.store_only_checking);
-    std::printf("PASS: %llu copied fault records; 1/2/4/8 workers, 8 concurrent producers; scoped lifecycle and capability checks\n",
+    static_assert(!mt::hardware_mte::decode_capabilities(0, 0).checked_mappings);
+    static_assert(!mt::hardware_mte::decode_capabilities(0, 3).checked_mappings);
+    static_assert(!mt::hardware_mte::can_select_hardware_backend(
+        mt::hardware_mte::decode_capabilities(0, 0), mt::owner_backend::automatic, true, false, false));
+
+    constexpr auto tier1_mte2{mt::hardware_mte::decode_capabilities(mt::hardware_mte::hwcap2_mte, 0)};
+    static_assert(tier1_mte2.checked_mappings && tier1_mte2.minimum_architectural_version == 2 && !tier1_mte2.store_only_checking);
+    static_assert(mt::hardware_mte::can_select_hardware_backend(tier1_mte2, mt::owner_backend::automatic, true, false, false));
+    static_assert(!mt::hardware_mte::can_select_hardware_backend(tier1_mte2, mt::owner_backend::automatic, true, false, true));
+    static_assert(!mt::hardware_mte::can_select_hardware_backend(tier1_mte2, mt::owner_backend::arm_mte, true, false, true));
+
+    constexpr auto tier3_mte3{mt::hardware_mte::decode_capabilities(mt::hardware_mte::hwcap2_mte | mt::hardware_mte::hwcap2_mte3, 0)};
+    static_assert(tier3_mte3.minimum_architectural_version == 3 && tier3_mte3.asymmetric_faults);
+    static_assert(!mt::hardware_mte::can_select_hardware_backend(tier3_mte3, mt::owner_backend::automatic, true, false, true));
+
+    constexpr auto tier4_far_only{mt::hardware_mte::decode_capabilities(mt::hardware_mte::hwcap2_mte, mt::hardware_mte::hwcap3_mte_far)};
+    static_assert(tier4_far_only.minimum_architectural_version == 4 && tier4_far_only.tagged_fault_address && !tier4_far_only.store_only_checking);
+    static_assert(!mt::hardware_mte::can_select_hardware_backend(tier4_far_only, mt::owner_backend::automatic, true, false, true));
+
+    constexpr auto tier4_full{mt::hardware_mte::decode_capabilities(
+        mt::hardware_mte::hwcap2_mte | mt::hardware_mte::hwcap2_mte3,
+        mt::hardware_mte::hwcap3_mte_far | mt::hardware_mte::hwcap3_mte_store_only)};
+    static_assert(tier4_full.minimum_architectural_version == 4 && tier4_full.tagged_fault_address &&
+                  tier4_full.store_only_checking && tier4_full.asymmetric_faults);
+    static_assert(mt::hardware_mte::can_select_hardware_backend(tier4_full, mt::owner_backend::automatic, true, false, true));
+    static_assert(mt::hardware_mte::can_select_hardware_backend(tier4_full, mt::owner_backend::arm_mte, true, false, true));
+
+    // Apple Silicon EMTE (FEAT_MTE4 on M5/A19): unentitled POSIX mmap vs entitled Mach VM.
+    constexpr auto darwin_emte_unentitled{mt::hardware_mte::decode_darwin_emte_capabilities(true, true, true, true, true, false, 64u)};
+    static_assert(darwin_emte_unentitled.darwin_emte_detected && darwin_emte_unentitled.minimum_architectural_version == 4 &&
+                  darwin_emte_unentitled.tagged_fault_address && darwin_emte_unentitled.canonical_tags &&
+                  darwin_emte_unentitled.no_address_tags && !darwin_emte_unentitled.asymmetric_faults &&
+                  !darwin_emte_unentitled.checked_mappings && !darwin_emte_unentitled.store_only_checking &&
+                  darwin_emte_unentitled.dczid_block_bytes == 64u);
+    static_assert(!mt::hardware_mte::can_select_hardware_backend(darwin_emte_unentitled, mt::owner_backend::automatic, true, false, false));
+    static_assert(!mt::hardware_mte::can_select_hardware_backend(darwin_emte_unentitled, mt::owner_backend::arm_mte, true, false, false));
+
+    constexpr auto darwin_emte_entitled{mt::hardware_mte::decode_darwin_emte_capabilities(true, true, true, true, true, true, 64u)};
+    static_assert(darwin_emte_entitled.checked_mappings && darwin_emte_entitled.store_only_checking &&
+                  mt::hardware_mte::can_select_hardware_backend(darwin_emte_entitled, mt::owner_backend::automatic, true, false, true));
+
+    require(!mt::hardware_mte::decode_capabilities(0, 3).checked_mappings);
+    require(tier1_mte2.minimum_architectural_version == 2);
+    require(tier3_mte3.minimum_architectural_version == 3);
+    require(tier4_full.minimum_architectural_version == 4 && tier4_full.tagged_fault_address && tier4_full.store_only_checking);
+    require(darwin_emte_unentitled.darwin_emte_detected && !darwin_emte_unentitled.checked_mappings);
+    std::printf("PASS: %llu copied fault records; 1/2/4/8 workers, 8 concurrent producers; scoped lifecycle and MTE Tiers 0-4/EMTE capability checks\n",
         static_cast<unsigned long long>(total));
 }

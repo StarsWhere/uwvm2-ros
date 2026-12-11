@@ -227,6 +227,7 @@ struct compile_option
     // Immutable compilation policy; false erases tag-only operations at IR
     // construction, retaining normal data effects of the *storez instructions.
     bool execute_memtag{true};
+    bool use_module_memory_policy{};
 
     // Forces Wasm calls through the runtime raw ABI instead of direct typed LLVM declarations.
     bool route_wasm_calls_through_runtime_bridge{};
@@ -581,7 +582,8 @@ namespace details
                                     ::uwvm2::runtime::checkpoint::function_plan* checkpoint_plan = nullptr,
                                     ::uwvm2::utils::container::std_vector<::uwvm2::validation::standard::wasm3::validated_call_dependency>* lazy_call_dependencies = nullptr,
                                     bool* lazy_call_dependencies_overflow = nullptr,
-                                    bool execute_memtag = true) UWVM_THROWS
+                                    bool execute_memtag = true,
+                                    bool use_module_memory_policy = false) UWVM_THROWS
     {
         auto const retain_lazy_dependency{[&](::uwvm2::validation::standard::wasm3::validated_call_dependency dependency)
         {
@@ -1360,6 +1362,7 @@ namespace details
                                                                                      debug_local_initialization,
                                                                                      checkpoint_plan)};
         llvm_jit_emit_state.execute_memtag = execute_memtag;
+        llvm_jit_emit_state.use_module_memory_policy = use_module_memory_policy;
         if(emit_llvm_jit_active && checkpoint_observer_controls.selected())
         { llvm_jit_emit_state.checkpoint_observer_controls = ::std::addressof(checkpoint_observer_controls); }
 
@@ -2568,7 +2571,8 @@ namespace details
                                     options.checkpoint_profile ? ::std::addressof(checkpoint_work) : nullptr,
                                     lazy_call_dependencies,
                                     lazy_call_dependencies_overflow,
-                                    options.execute_memtag);
+                                    options.execute_memtag,
+                                    options.use_module_memory_policy);
         // The physical emitter has completed and destroyed its local state.
         // Returned compilation DATA must never retain an outer registry borrow
         // beyond this exact fused call and joined source-owner lifetime.
@@ -2815,6 +2819,63 @@ namespace details
             auto const local_func_storage{get_runtime_local_func_storage(curr_module, local_function_idx, err)};
             validate_runtime_local_func_with_code_version_strategy(validation_module, local_func_storage, err, validator_feature_parameter);
         }
+    }
+
+    inline ::uwvm2::utils::thread::scheduled_task
+        make_compile_all_from_uwvm_object_fragment_task(::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& curr_module,
+                                                        validation_module_storage_t const& validation_module,
+                                                        compile_option const& options,
+                                                        full_function_symbol_t& storage,
+                                                        parallel_compile_failure_state& failure_state,
+                                                        ::std::atomic_bool& fragment_emit_failed,
+                                                        local_function_task_group group,
+                                                        ::std::size_t group_index) noexcept
+    {
+        if(fragment_emit_failed.load(::std::memory_order_acquire)
+#ifdef UWVM_CPP_EXCEPTIONS
+           || failure_state.failed.load(::std::memory_order_acquire)
+#endif
+        )
+        { co_return; }
+
+        ::uwvm2::validation::error::code_validation_error_impl local_err{};
+#ifdef UWVM_CPP_EXCEPTIONS
+        try
+#endif
+        {
+            llvm_jit_module_storage_t fragment{};
+            if(!try_prepare_runtime_llvm_jit_module_storage(curr_module, fragment,
+               options.emit_unwind_call_stack_frames, options.native_exception_target_machine))
+            {
+                fragment_emit_failed.store(true, ::std::memory_order_release);
+                co_return;
+            }
+            for(auto index{group.begin_index}; index != group.end_index; ++index)
+            {
+                storage.local_funcs.index_unchecked(index) = compile_all_from_uwvm_local_func(
+                    curr_module, validation_module, options, index, local_err, ::std::addressof(fragment));
+            }
+            ::std::unique_ptr<::llvm::MemoryBuffer> object{};
+            if(!finalize_runtime_llvm_jit_module_storage(fragment, options.verify_llvm_jit_ir) ||
+               !fragment.emitted || !options.llvm_jit_object_fragment_callback(*fragment.llvm_module, object,
+                   options.llvm_jit_object_fragment_context) || !object)
+            {
+                fragment_emit_failed.store(true, ::std::memory_order_release);
+                co_return;
+            }
+            storage.llvm_jit_object_fragments.index_unchecked(group_index) = ::std::move(object);
+        }
+#ifdef UWVM_CPP_EXCEPTIONS
+        catch(::fast_io::error const&)
+        {
+            publish_parallel_compile_failure(failure_state, local_err, ::std::current_exception(), true);
+        }
+        catch(...)
+        {
+            publish_parallel_compile_failure(failure_state, local_err, ::std::current_exception(), false);
+        }
+#endif
+        co_return;
     }
 }  // namespace details
 #if defined(UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF) && UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF == 1
@@ -3101,6 +3162,92 @@ inline constexpr full_function_symbol_t compile_all_from_uwvm(::uwvm2::uwvm::run
             fail(llvm_jit_compiler_decline_stage::module_prepare);
             return storage;
         }
+        if constexpr(sizeof(::std::uintptr_t) >= 8uz)
+        {
+            if(extra_compile_threads != 0uz && local_func_count != 0uz)
+            {
+                ::std::size_t total_code_bytes{};
+                for(::std::size_t idx{}; idx != local_func_count; ++idx)
+                {
+                    auto const unit{details::calculate_local_function_task_unit(
+                        curr_module.local_defined_function_vec_storage.index_unchecked(idx),
+                        compile_task_split_policy_t::code_size)};
+                    if(unit > (::std::numeric_limits<::std::size_t>::max() - total_code_bytes))
+                    {
+                        total_code_bytes = ::std::numeric_limits<::std::size_t>::max();
+                        break;
+                    }
+                    total_code_bytes += unit;
+                }
+                auto const worker_count{extra_compile_threads + 1uz};
+                auto const target_fragments{worker_count * 3uz};
+                auto const target_bytes{::std::max<::std::size_t>(64uz << 10u, total_code_bytes / target_fragments)};
+                constexpr ::std::size_t max_funcs_per_fragment{512uz};
+                ::uwvm2::utils::container::vector<details::local_function_task_group> fragment_groups{};
+                fragment_groups.reserve(target_fragments + 8uz);
+                for(::std::size_t begin{}; begin != local_func_count;)
+                {
+                    ::std::size_t end{begin};
+                    ::std::size_t bytes{};
+                    while(end != local_func_count && (end - begin) < max_funcs_per_fragment)
+                    {
+                        auto const unit{details::calculate_local_function_task_unit(
+                            curr_module.local_defined_function_vec_storage.index_unchecked(end),
+                            compile_task_split_policy_t::code_size)};
+                        if(end != begin && bytes >= target_bytes) { break; }
+                        bytes += unit;
+                        ++end;
+                        if(bytes >= target_bytes) { break; }
+                    }
+                    fragment_groups.push_back(details::local_function_task_group{begin, end});
+                    begin = end;
+                }
+
+                auto const group_count{fragment_groups.size()};
+                auto const effective_workers{::uwvm2::utils::thread::clamp_extra_worker_count(group_count, extra_compile_threads)};
+                storage.llvm_jit_object_fragments.clear();
+                storage.llvm_jit_object_fragments.resize(group_count);
+                ::uwvm2::utils::thread::scheduled_task_batch task_batch{group_count};
+                details::parallel_compile_failure_state failure_state{};
+                ::std::atomic_bool fragment_emit_failed{};
+
+                for(::std::size_t group_index{}; group_index != group_count; ++group_index)
+                {
+                    auto task{details::make_compile_all_from_uwvm_object_fragment_task(
+                        curr_module,
+                        validation_module,
+                        options,
+                        storage,
+                        failure_state,
+                        fragment_emit_failed,
+                        fragment_groups.index_unchecked(group_index),
+                        group_index)};
+                    ::std::construct_at(task_batch.handles.buffer + task_batch.handle_count, task.release());
+                    ++task_batch.handle_count;
+                }
+
+                ::uwvm2::utils::thread::native_thread_pool thread_pool{};
+                thread_pool.run(task_batch, effective_workers);
+
+#ifdef UWVM_CPP_EXCEPTIONS
+                if(failure_state.failed.load(::std::memory_order_acquire))
+                {
+                    storage.llvm_jit_object_fragments.clear();
+                    if(failure_state.has_err) { err = failure_state.err; }
+                    if(failure_state.exception) { ::std::rethrow_exception(failure_state.exception); }
+                    ::fast_io::fast_terminate();
+                }
+#endif
+                if(fragment_emit_failed.load(::std::memory_order_acquire))
+                {
+                    fail(llvm_jit_compiler_decline_stage::module_finalize);
+                    return storage;
+                }
+                if(!details::finalize_runtime_llvm_jit_module_storage(storage.llvm_jit_module, options.verify_llvm_jit_ir))
+                { fail(llvm_jit_compiler_decline_stage::module_finalize); }
+                return storage;
+            }
+        }
         constexpr ::std::size_t fragment_functions{1024uz};
         for(::std::size_t begin{}; begin != local_func_count;)
         {
@@ -3111,7 +3258,24 @@ inline constexpr full_function_symbol_t compile_all_from_uwvm(::uwvm2::uwvm::run
                 fail(llvm_jit_compiler_decline_stage::module_prepare);
                 return storage;
             }
-            auto const end{begin + (::std::min)(fragment_functions, local_func_count - begin)};
+            auto const function_limit{begin + (::std::min)(fragment_functions, local_func_count - begin)};
+            auto end{function_limit};
+            if constexpr(sizeof(::std::uintptr_t) <= 4uz)
+            {
+                // Large generated functions expand into far more IR than their declaration
+                // count suggests. Keep an oversized body in a fragment of its own.
+                ::std::size_t remaining_bytes{256uz << 10u};
+                end = begin;
+                while(end != function_limit)
+                {
+                    auto const bytes{details::calculate_local_function_task_unit(
+                        curr_module.local_defined_function_vec_storage.index_unchecked(end), compile_task_split_policy_t::code_size)};
+                    if(end != begin && bytes > remaining_bytes) { break; }
+                    ++end;
+                    if(bytes >= remaining_bytes) { break; }
+                    remaining_bytes -= bytes;
+                }
+            }
             for(auto index{begin}; index != end; ++index)
             {
                 storage.local_funcs.index_unchecked(index) = details::compile_all_from_uwvm_local_func(

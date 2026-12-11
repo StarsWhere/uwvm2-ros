@@ -1,4 +1,5 @@
 #include <uwvm2/imported/ros/scene/authority.h>
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -6,10 +7,12 @@
 #include <iostream>
 #include <thread>
 
+using ::uwvm2::utils::container::std_string;
+using ::uwvm2::utils::container::std_vector;
 namespace s=uwvm2::imported::ros::scene;
 using namespace std::chrono_literals;
 
-s::grant grant(std::string alias="guard")
+s::grant grant(std_string alias="guard")
 {
     s::grant result;result.alias=std::move(alias);result.resource="emergency-stop-notification";
     result.binding="local-runtime";result.kind=s::purpose::guard;
@@ -91,7 +94,7 @@ void finite_zero_and_atomic_reservations()
     assert(bounded.close(who,handle)==s::error::success);
     assert(bounded.open(who,"guard",handle)==s::error::success);
     assert(bounded.admit(who,handle,"guard.trigger",0,lease)==s::error::again); // Reopen does not replenish budget.
-    std::vector<s::authority_snapshot> rows;
+    std_vector<s::authority_snapshot> rows;
     assert(bounded.inspect(rows,1)&&rows.size()==1&&rows[0].admissions==1&&rows[0].refused==3&&rows[0].attenuated);
     auto previous=rows;assert(!bounded.inspect(rows,0)&&rows[0].admissions==previous[0].admissions);
     policy=grant();policy.max_handles=0;s::authority capacity;expose(capacity);
@@ -111,6 +114,31 @@ void semantic_separation()
     policy=grant();policy.resource="https://host/";assert(!s::valid(policy));
     policy=grant();policy.alias="..";assert(!s::valid(policy));
     policy=grant();policy.limits.window=0ns;assert(!s::valid(policy));
+}
+
+void repeated_string_admission_checks_live_grant()
+{
+    int instance{};s::caller who{&instance,1};s::authority authority;
+    for(auto action:{"capability.open","buffer.read","buffer.seal"})
+        assert(authority.expose(action,s::exposure::allow)==s::error::success);
+    auto reader=grant("reader"),writer=grant("writer");
+    reader.kind=writer.kind=s::purpose::buffer;
+    reader.actions={"buffer.read"};writer.actions={"buffer.seal"};
+    reader.limits.uncertain=true;reader.limits.calls=2;reader.limits.window=1h;
+    assert(authority.configure(reader)==s::error::success&&authority.configure(writer)==s::error::success);
+    assert(authority.enroll(who)==s::error::success);
+    s::handle read{},seal{};s::lease lease;
+    assert(authority.open(who,"reader",read)==s::error::success&&authority.open(who,"writer",seal)==s::error::success);
+    char action[]="buffer.read";
+    assert(authority.admit(who,read,action,0,lease)==s::error::success);lease.release();
+    assert(authority.admit(who,read,action,0,lease)==s::error::success);lease.release();
+    assert(authority.admit(who,read,action,0,lease)==s::error::again);
+    std::copy_n("seal",4,action+7);
+    assert(authority.admit(who,read,action,0,lease)==s::error::denied);
+    assert(authority.admit(who,seal,action,0,lease)==s::error::success);lease.release();
+    assert(authority.admit(who,read,action,0,lease)==s::error::denied);
+    assert(authority.revoke("writer",[](auto){})==s::error::success);
+    assert(authority.admit(who,seal,action,0,lease,false)==s::error::denied&&!lease);
 }
 
 void lease_linearizes_revocation()
@@ -141,7 +169,7 @@ void handle_accounting_survives_rollback()
     assert(authority.open(who,"first",a)==s::error::success&&authority.open(who,"first",b)==s::error::success);
     assert(authority.open(who,"second",c)==s::error::success);
     assert(authority.open(who,"first",refused)==s::error::again&&refused==42);
-    std::vector<s::authority_snapshot> rows;
+    std_vector<s::authority_snapshot> rows;
     assert(authority.inspect(rows,2)&&rows[0].open_handles==2&&rows[1].open_handles==1);
     authority.abandon_open(b);authority.abandon_open(b);
     assert(authority.inspect(rows,2)&&rows[0].open_handles==1&&rows[1].open_handles==1);
@@ -163,8 +191,8 @@ void compiled_actions_match_exact_policy()
             s::authority authority;
             assert(authority.expose("capability.open",s::exposure::allow)==s::error::success);
             for(auto const& item:contract::operations)
-                if(exposure!=s::exposure::hidden)assert(authority.expose(std::string(item.name),exposure)==s::error::success);
-            auto policy=grant();policy.actions={std::string(selected.grant)};
+                if(exposure!=s::exposure::hidden)assert(authority.expose(std_string(item.name),exposure)==s::error::success);
+            auto policy=grant();policy.actions={std_string(selected.grant)};
             if(selected.name.starts_with("clock."))policy.kind=s::purpose::ros_clock;
             else if(selected.name.starts_with("timer."))policy.kind=s::purpose::timer;
             else if(selected.name.starts_with("wait."))policy.kind=s::purpose::wait;
@@ -205,8 +233,8 @@ void artifact_indices_match(Descriptors const& descriptors,s::purpose purpose)
     {
         s::authority authority;assert(authority.expose("capability.open",s::exposure::allow)==s::error::success);
         for(auto const& item:descriptors)if(visibility!=s::exposure::hidden)
-            assert(authority.expose(std::string(item.name),visibility)==s::error::success);
-        auto policy=grant();policy.kind=purpose;policy.actions={std::string(selected.name)};
+            assert(authority.expose(std_string(item.name),visibility)==s::error::success);
+        auto policy=grant();policy.kind=purpose;policy.actions={std_string(selected.name)};
         assert(authority.configure(policy)==s::error::success);
         int instance{};s::caller who{&instance,1};s::handle handle{};s::lease lease;
         assert(authority.enroll(who)==s::error::success&&authority.open(who,"guard",handle)==s::error::success);
@@ -214,12 +242,16 @@ void artifact_indices_match(Descriptors const& descriptors,s::purpose purpose)
         {
             auto expected=authority.admit(who,handle,candidate.name,0,lease,false);lease.release();
             assert(authority.admit(who,handle,candidate.id,0,lease,false)==expected);lease.release();
-            assert(expected==((visibility==s::exposure::allow&&candidate.id==selected.id)?s::error::success:s::error::denied));
+            // Publication also needs begin/append/commit. This matrix grants only one action.
+            bool allowed=visibility==s::exposure::allow&&candidate.id==selected.id&&candidate.name!="artifact.publish";
+            assert(expected==(allowed?s::error::success:s::error::denied));
         }
         for(auto invalid:{31,32,63,127,255})
             assert(authority.admit(who,handle,static_cast<operation>(invalid),0,lease)==s::error::unsupported&&!lease);
         assert(authority.revoke("guard",[](auto){})==s::error::success);
-        assert(authority.admit(who,handle,selected.id,0,lease)==s::error::denied&&!lease);
+        auto bytes=selected.name=="artifact.publish"
+            ?uwvm2::imported::ros::output_contract::publication_framing+uwvm2::imported::ros::output_contract::receipt_bytes:0;
+        assert(authority.admit(who,handle,selected.id,bytes,lease)==s::error::denied&&!lease);
     }
 }
 
@@ -227,6 +259,7 @@ int main()
 {
     default_zero_and_exact_actions();independent_environments_and_retirement();
     finite_zero_and_atomic_reservations();semantic_separation();lease_linearizes_revocation();handle_accounting_survives_rollback();
+    repeated_string_admission_checks_live_grant();
     compiled_actions_match_exact_policy();
     artifact_indices_match(uwvm2::imported::ros::artifact_contract::operations,s::purpose::package);
     artifact_indices_match(uwvm2::imported::ros::output_contract::operations,s::purpose::cache);

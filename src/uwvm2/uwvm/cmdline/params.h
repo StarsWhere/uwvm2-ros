@@ -159,6 +159,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_driver_kernel_channel),
 #endif
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_driver_channel),
+            ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_require_deployer_attestation),
+            ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_deployer_attestation),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_call_buffer_journal),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_call_buffer_capture),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_call_budget),
@@ -182,6 +184,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
 
             // wasm
             ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_global),
+            ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_global_add_module),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_group),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_group_add_module),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::wasm_policy_single),

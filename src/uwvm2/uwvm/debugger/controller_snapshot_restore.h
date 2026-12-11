@@ -72,7 +72,8 @@ static void restored_complete(void* context,domain_type const* domain,
         before.mtim==after.mtim && before.ctim==after.ctim;
 }
 [[nodiscard]] controller_reply restore_snapshot(console_command const& command,controller_reply initial,
-    ::std::chrono::milliseconds timeout,management_wait_interrupt interrupt)
+    ::std::chrono::milliseconds timeout,management_wait_interrupt interrupt,
+    ::std::span<::std::byte const> in_memory_archive={})
 {
     namespace lib=::uwvm2::runtime::lib;
     namespace archive=::uwvm2::runtime::diagnostic::snapshot_archive;
@@ -107,7 +108,9 @@ static void restored_complete(void* context,domain_type const* domain,
                 {initial.restore_phase=1u;return initial;}
             }
             ::uwvm2::utils::container::std_vector<::std::byte> input{};archive::decoded decoded{};
-            if(!read_snapshot_file(command.dump_path,input)) {initial.restore_phase=2u;return initial;}
+            if(!in_memory_archive.empty())
+            { input.assign(in_memory_archive.begin(),in_memory_archive.end()); }
+            else if(!read_snapshot_file(command.dump_path,input)) {initial.restore_phase=2u;return initial;}
             auto envelope=archive::decode(input,decoded);
             if(!envelope) {initial.restore_phase=3u;initial.restore_detail=static_cast<unsigned>(envelope.status);return initial;}
             if(::std::any_of(decoded.records.begin(),decoded.records.end(),[](auto const& record)
@@ -124,6 +127,11 @@ static void restored_complete(void* context,domain_type const* domain,
                 if(valid!=cp::error::none){initial.restore_phase=4u;initial.restore_state_error=static_cast<unsigned>(valid);return initial;}
                 requested.replay_graph=requested.saved_graph;
                 requested.saved_graph=::uwvm2::utils::container::make_shared<cp::state const>(::std::move(journal.origin));
+                if(in_memory_archive.empty()){::std::lock_guard lock{mutex_};active_replay_archive_=input;}
+            }
+            else
+            {
+                ::std::lock_guard lock{mutex_};active_replay_archive_.clear();
             }
             requested.recording_label=requested.saved_graph->recording_id;
             auto history=select_snapshot_history(decoded,requested.recording_label);
@@ -134,7 +142,7 @@ static void restored_complete(void* context,domain_type const* domain,
                 namespace wasi=::uwvm2::runtime::diagnostic::snapshot_wasip1;
                 for(auto const& record:decoded.records)
                 {
-                    if(record.kind==archive::component::ros1 || record.kind==archive::component::ros2)
+                    if(record.kind==archive::component::ros1 || record.kind==archive::component::ros2 || record.kind==archive::component::rosv2)
                     {
                         namespace ros=::uwvm2::runtime::diagnostic::snapshot_ros;
                         auto environment=::uwvm2::utils::container::make_shared<ros::environment>();

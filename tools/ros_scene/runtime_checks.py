@@ -74,15 +74,17 @@ def run(label, command, data=None):
 
 
 if args.mode in ('sanitizer', 'all', 'thread'):
-    compiler = shutil.which('clang++')
+    compiler = shutil.which(os.environ.get('CXX', 'clang++'))
     if not compiler:
         raise SystemExit('Clang is required for the selected sanitizer checks')
     selected = ['resources', 'broker_security', 'deployment'] if args.mode == 'thread' else names
     sanitizer = 'thread' if args.mode == 'thread' else 'address,undefined'
     for name in selected:
         binary = out/(name+'-'+args.mode)
+        allocation_fault = ['-DUWVM_TEST_WRAP_MALLOC', '-Wl,--wrap=malloc'] if name == 'retirement_allocation' else []
         run(name+'-compile-'+args.mode, [compiler, '-std=c++23', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
             '-fsanitize='+sanitizer, '-fno-omit-frame-pointer', '-pthread', '-Isrc',
+            '-isystem', 'third-parties/fast_io/include', *allocation_fault,
             str(ROOT/('test/0084.ros-runtime/'+name+'.cc')), '-o', str(binary)])
         run(name+'-'+args.mode, [str(binary)])
 

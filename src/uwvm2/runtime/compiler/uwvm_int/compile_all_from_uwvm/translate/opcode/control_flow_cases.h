@@ -98,7 +98,266 @@ case wasm1_code::block:
         //                                           ^^ code_curr: transactional decoder committed before publishing this frame.
     }
 
+#if defined(UWVM_ENABLE_UWVM_INT_COMBINE_OPS)
+    if constexpr(!FusedI32Sink::receives_fused_i32_operations)
+    {
+        if(curr_opbase == wasm1_code::block &&
+           signature.start.begin == signature.start.end &&
+           signature.result.begin == signature.result.end &&
+           !is_polymorphic && codegen_reachable &&
+           module_has_memtag_memory &&
+           runtime_uwvm_int_opcode_conbination_enabled &&
+           conbine_pending.kind == conbine_pending_kind::none &&
+           !wasm1p1_para.disable_memtag_extension &&
+           !::uwvm2::extension::memtag::pure_asynchronous_requested() &&
+           !::uwvm2::extension::memtag::logging_requested())
+        {
+            using char8_t_const_may_alias_ptr UWVM_GNU_MAY_ALIAS = char8_t const*;
+            auto const try_scan_u32 = [&](::std::byte const*& p, wasm_u32& out) constexpr noexcept -> bool
+            {
+                auto const [nxt, perr]{::fast_io::parse_by_scan(
+                    reinterpret_cast<char8_t_const_may_alias_ptr>(p),
+                    reinterpret_cast<char8_t_const_may_alias_ptr>(code_end),
+                    ::fast_io::mnp::leb128_get(out))};
+                if(perr != ::fast_io::parse_code::ok) { return false; }
+                p = reinterpret_cast<::std::byte const*>(nxt);
+                return true;
+            };
+            auto const try_scan_i64 = [&](::std::byte const*& p, wasm_i64& out) constexpr noexcept -> bool
+            {
+                auto const [nxt, perr]{::fast_io::parse_by_scan(
+                    reinterpret_cast<char8_t_const_may_alias_ptr>(p),
+                    reinterpret_cast<char8_t_const_may_alias_ptr>(code_end),
+                    ::fast_io::mnp::leb128_get(out))};
+                if(perr != ::fast_io::parse_code::ok) { return false; }
+                p = reinterpret_cast<::std::byte const*>(nxt);
+                return true;
+            };
+            auto const match_byte = [&](::std::byte const*& p, ::std::uint8_t want) constexpr noexcept -> bool
+            {
+                if(p == code_end || static_cast<::std::uint8_t>(*p) != want) { return false; }
+                ++p;
+                return true;
+            };
+            auto const try_fold_global_diamond = [&]() constexpr UWVM_THROWS -> bool
+            {
+                namespace mt = ::uwvm2::extension::memtag;
+                ::std::byte const* scan{code_curr};
+                if(!match_byte(scan, 0x02u) || !match_byte(scan, 0x40u)) { return false; }
+                bool is_form1{};
+                bool has_tee_z{};
+                wasm_u32 z_idx{UINT32_MAX};
+                wasm_u32 mem_idx{UINT32_MAX};
+                if(scan == code_end) { return false; }
+                auto const head_b{static_cast<::std::uint8_t>(*scan)};
+                if(head_b == mt::opcode_prefix)
+                {
+                    is_form1 = true;
+                    ++scan;
+                    auto const dec{mt::scan_opcode(scan, code_end)};
+                    if(dec.error != mt::encoding_error::none ||
+                       dec.subopcode != static_cast<::std::uint32_t>(mt::opcode::status))
+                    { return false; }
+                    if(!wasm1p1_para.disable_multi_memory)
+                    {
+                        if(!try_scan_u32(scan, mem_idx)) { return false; }
+                    }
+                    else
+                    {
+                        if(!match_byte(scan, 0x00u)) { return false; }
+                        mem_idx = 0u;
+                    }
+                    if(mem_idx >= all_memory_count ||
+                       !mt::is_tagged_memory(::uwvm2::uwvm::runtime::storage::runtime_memory_type(curr_module, mem_idx)) ||
+                       memory_address_type_at(mem_idx) != ::uwvm2::validation::standard::wasm3::storage_address_type::i64)
+                    { return false; }
+                    if(!match_byte(scan, 0x50u)) { return false; }
+                    if(scan != code_end && static_cast<::std::uint8_t>(*scan) == 0x22u)
+                    {
+                        ++scan;
+                        if(!try_scan_u32(scan, z_idx) || z_idx >= all_local_count ||
+                           local_type_from_index(z_idx) != curr_operand_stack_value_type::i32)
+                        { return false; }
+                        has_tee_z = true;
+                    }
+                }
+                else if(head_b == 0x20u && mte_status_eqz_local != UINT32_MAX &&
+                        control_flow_stack.size() == mte_status_eqz_cf_depth)
+                {
+                    ++scan;
+                    if(!try_scan_u32(scan, z_idx) || z_idx != mte_status_eqz_local ||
+                       z_idx >= all_local_count ||
+                       local_type_from_index(z_idx) != curr_operand_stack_value_type::i32 ||
+                       !initialized_locals.is_initialized(z_idx, local_initially_initialized(z_idx)))
+                    { return false; }
+                    mem_idx = mte_status_eqz_mem;
+                    if(mem_idx >= all_memory_count) { return false; }
+                }
+                else
+                {
+                    return false;
+                }
 
+                wasm_u32 br_d0{};
+                if(!match_byte(scan, 0x45u) || !match_byte(scan, 0x0du) ||
+                   !try_scan_u32(scan, br_d0) || br_d0 != 0u)
+                { return false; }
+
+                wasm_i64 g1{};
+                wasm_u32 dst_idx{};
+                wasm_u32 br_d1{};
+                if(!match_byte(scan, 0x42u) || !try_scan_i64(scan, g1) ||
+                   !match_byte(scan, 0x21u) || !try_scan_u32(scan, dst_idx) ||
+                   dst_idx >= all_local_count || dst_idx == z_idx ||
+                   local_type_from_index(dst_idx) != curr_operand_stack_value_type::i64 ||
+                   !match_byte(scan, 0x0cu) || !try_scan_u32(scan, br_d1) || br_d1 != 1u ||
+                   !match_byte(scan, 0x0bu))
+                { return false; }
+
+                wasm_i64 g2{};
+                wasm_u32 dst2{};
+                if(!match_byte(scan, 0x42u) || !try_scan_i64(scan, g2) || g2 != g1 ||
+                   !match_byte(scan, 0x21u) || !try_scan_u32(scan, dst2) || dst2 != dst_idx)
+                { return false; }
+
+                if(!match_byte(scan, 0x42u)) { return false; }
+                wasm_i64 g3{};
+                if(!try_scan_i64(scan, g3) || g3 != g1) { return false; }
+                bool has_lim{};
+                bool has_page_shr{};
+                wasm_i64 lim_val{};
+                wasm_i64 page_shr_val{};
+                if(scan != code_end && static_cast<::std::uint8_t>(*scan) == 0x42u)
+                {
+                    ++scan;
+                    wasm_i64 c_val{};
+                    if(!try_scan_i64(scan, c_val)) { return false; }
+                    if(scan != code_end && static_cast<::std::uint8_t>(*scan) == 0x5au)
+                    {
+                        ++scan;
+                        wasm_u32 br_d2{};
+                        wasm_i64 g4{};
+                        if(!match_byte(scan, 0x0du) || !try_scan_u32(scan, br_d2) || br_d2 != 0u ||
+                           !match_byte(scan, 0x42u) || !try_scan_i64(scan, g4) || g4 != g1)
+                        { return false; }
+                        lim_val = c_val;
+                        has_lim = true;
+                    }
+                    else
+                    {
+                        wasm_u32 sz_mem{};
+                        wasm_u32 br_d2{};
+                        wasm_i64 g4{};
+                        if(!match_byte(scan, 0x88u) || !match_byte(scan, 0x3fu)) { return false; }
+                        if(!wasm1p1_para.disable_multi_memory)
+                        {
+                            if(!try_scan_u32(scan, sz_mem)) { return false; }
+                        }
+                        else
+                        {
+                            if(!match_byte(scan, 0x00u)) { return false; }
+                            sz_mem = 0u;
+                        }
+                        if(sz_mem != mem_idx || !match_byte(scan, 0x5au) ||
+                           !match_byte(scan, 0x0du) || !try_scan_u32(scan, br_d2) || br_d2 != 0u ||
+                           !match_byte(scan, 0x42u) || !try_scan_i64(scan, g4) || g4 != g1)
+                        { return false; }
+                        page_shr_val = c_val;
+                        has_page_shr = true;
+                    }
+                }
+                wasm_u32 mem2{};
+                if(!match_byte(scan, mt::opcode_prefix)) { return false; }
+                auto const dec_ld{mt::scan_opcode(scan, code_end)};
+                if(dec_ld.error != mt::encoding_error::none ||
+                   dec_ld.subopcode != static_cast<::std::uint32_t>(mt::opcode::load))
+                { return false; }
+                if(!wasm1p1_para.disable_multi_memory)
+                {
+                    if(!try_scan_u32(scan, mem2)) { return false; }
+                }
+                else
+                {
+                    if(!match_byte(scan, 0x00u)) { return false; }
+                    mem2 = 0u;
+                }
+                wasm_u32 dst3{};
+                if(mem2 != mem_idx ||
+                   !match_byte(scan, 0x21u) || !try_scan_u32(scan, dst3) || dst3 != dst_idx ||
+                   !match_byte(scan, 0x0bu))
+                { return false; }
+
+                current_memory_index = mem_idx;
+                current_memory_address64 = true;
+                resolve_memory_storage();
+                auto const& shadow{resolved_memory.memory_p->memtag_shadow};
+                wasm_i64 final_g{g1};
+                wasm_i32 z_const{1};
+                if(shadow.enabled())
+                {
+                    z_const = 0;
+                    auto const raw_u{static_cast<::std::uint64_t>(g1)};
+                    if(has_page_shr)
+                    {
+                        auto const* const mem_p{resolved_memory.memory_p};
+                        if(mem_p == nullptr || mem_p->require_dynamic_determination_memory_size()) { return false; }
+                        auto const shift_u{static_cast<::std::uint64_t>(page_shr_val) & 63u};
+                        auto const p2{static_cast<unsigned>(mem_p->custom_page_size_log2)};
+                        if(shift_u != p2 || shift_u >= 64u) { return false; }
+                        auto const min_bytes{resolved_memory.declared_minimum_bytes <= shadow.prepared_memory_bytes()
+                            ? static_cast<::std::uint64_t>(resolved_memory.declared_minimum_bytes) : ::std::uint64_t{0u}};
+                        if((raw_u >> shift_u) >= (min_bytes >> shift_u)) { return false; }
+                    }
+                    if(has_lim && raw_u >= static_cast<::std::uint64_t>(lim_val))
+                    {
+                        final_g = g1;
+                    }
+                    else
+                    {
+# if defined(UWVM_SUPPORT_MMAP)
+                        bool const sw_tag60{!shadow.hardware_selected() && shadow.tag_start_bit() == 60u};
+                        bool const hw_tag56{shadow.hardware_selected() && shadow.tag_start_bit() == 56u};
+                        if(shadow.shared() || (!sw_tag60 && !hw_tag56) || !shadow.stable_address() ||
+                           shadow.tag_data() == nullptr || shadow.ignored_bits() != 16u ||
+                           resolved_memory.memory_p->memory_begin == nullptr || resolved_memory.memory_p->memory_length_p == nullptr)
+                        { return false; }
+                        auto const min_bytes{resolved_memory.declared_minimum_bytes <= shadow.prepared_memory_bytes()
+                            ? static_cast<::std::uint64_t>(resolved_memory.declared_minimum_bytes) : ::std::uint64_t{0u}};
+                        auto const addr{raw_u & shadow.address_mask()};
+                        if(addr >= min_bytes || !shadow.allocation_directory().is_permanent_active_granule(addr >> 4u))
+                        { return false; }
+                        auto const* const tags{static_cast<::std::uint8_t const*>(shadow.tag_data())};
+                        auto const tag{static_cast<::std::uint64_t>(tags[static_cast<::std::size_t>(addr >> 4u)] & 15u)};
+                        auto const tstart{shadow.tag_start_bit()};
+                        final_g = static_cast<wasm_i64>((raw_u & ~(UINT64_C(15) << tstart)) | (tag << tstart));
+# else
+                        return false;
+# endif
+                    }
+                }
+
+                namespace translate = ::uwvm2::runtime::compiler::uwvm_int::optable::translate;
+                if(is_form1 && has_tee_z)
+                {
+                    initialized_locals.initialize(z_idx, local_initially_initialized(z_idx));
+                    emit_opfunc_to(bytecode, translate::get_uwvmint_i32_const_local_set_fptr_from_tuple<CompileOption>(curr_stacktop, interpreter_tuple));
+                    emit_imm_to(bytecode, local_offset_from_index(z_idx));
+                    emit_imm_to(bytecode, z_const);
+                    mte_status_eqz_local = z_idx;
+                    mte_status_eqz_mem = mem_idx;
+                    mte_status_eqz_cf_depth = control_flow_stack.size();
+                }
+                initialized_locals.initialize(dst_idx, local_initially_initialized(dst_idx));
+                emit_opfunc_to(bytecode, translate::get_uwvmint_i64_const_local_set_fptr_from_tuple<CompileOption>(curr_stacktop, interpreter_tuple));
+                emit_imm_to(bytecode, local_offset_from_index(dst_idx));
+                emit_imm_to(bytecode, final_g);
+                code_curr = scan;
+                return true;
+            };
+            if(try_fold_global_diamond()) { break; }
+        }
+    }
+#endif
 
     enter_control_frame(op_begin, u8"block", block_type::block, signature, SIZE_MAX, new_label(false), SIZE_MAX);
     control_flow_stack.back_unchecked().exception_handlers = ::std::move(exception_handlers);
@@ -1040,7 +1299,7 @@ case wasm1_code::end:
                     if(local_type_from_index(local_index) != curr_operand_stack_value_type::i32) { exact_abi = false; break; }
                 }
             }
-            if(exact_abi && code_len == sizeof(kChacha20RefExpr) &&
+            if(!module_has_memtag_memory && exact_abi && code_len == sizeof(kChacha20RefExpr) &&
                ::fast_io::freestanding::my_memcmp(code_begin, kChacha20RefExpr, sizeof(kChacha20RefExpr)) == 0)
             {
                 ensure_memory_resolved();

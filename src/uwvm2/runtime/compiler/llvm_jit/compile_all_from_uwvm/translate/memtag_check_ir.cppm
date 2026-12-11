@@ -1,6 +1,7 @@
 module;
 #include <cstddef>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 export module uwvm2.runtime.compiler.llvm_jit.compile_all_from_uwvm.translate.memtag_check_ir;
 import uwvm2.extension.memtag.instruction;

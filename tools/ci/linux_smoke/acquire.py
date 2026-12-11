@@ -26,15 +26,24 @@ def save(path, value):
 def download(spec, destination, receipt):
     destination = Path(destination)
     require(not destination.exists(), 'fresh provider destination required')
-    require(spec['url'].startswith('https://'), 'HTTPS provider required')
+    urls = [spec['url'], *spec.get('mirrors', [])]
+    require(all(url.startswith('https://') for url in urls), 'HTTPS provider required')
     maximum = spec.get('bytes', spec.get('maximum_bytes'))
     require(type(maximum) is int and 0 < maximum <= 100 * 1024**2, 'bounded locked provider required')
     started = time.monotonic()
     row = {'url': spec['url'], 'expected_sha256': spec['sha256'], 'bytes': 0,
-           'status': 'FAIL', 'executed_downloaded_code': False, 'tls_verification': True}
+           'connection_failures': [], 'status': 'FAIL', 'executed_downloaded_code': False, 'tls_verification': True}
     try:
-        request = urllib.request.Request(spec['url'], headers={'User-Agent': 'uwvm-linux-smoke/1'})
-        with urllib.request.urlopen(request, timeout=30) as response, destination.open('xb') as output:
+        for index, url in enumerate(urls):
+            request = urllib.request.Request(url, headers={'User-Agent': 'uwvm-linux-smoke/1'})
+            try:
+                response = urllib.request.urlopen(request, timeout=30)
+                break
+            except OSError as error:
+                row['connection_failures'].append({'url': url, 'error': repr(error)})
+                if index + 1 == len(urls):
+                    raise
+        with response, destination.open('xb') as output:
             require(response.status == 200 and response.url.startswith('https://'), 'unexpected provider response')
             row['final_url'] = response.url
             checksum = hashlib.sha256()

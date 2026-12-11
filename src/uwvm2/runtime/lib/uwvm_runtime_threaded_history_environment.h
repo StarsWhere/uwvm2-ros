@@ -31,9 +31,10 @@
                     records.push_back(wasi_streams[actual].record());
                 }
 #endif
-#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2)
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
                 auto capture=cp::capture_hook.load(::std::memory_order_acquire);
-                if(capture)
+                auto capture_scene=cp::capture_scene_hook.load(::std::memory_order_acquire);
+                if(capture || capture_scene)
                 {
                     ::uwvm2::utils::container::std_vector<cp::source_member> members;
                     for(::std::size_t actual{};actual<g_runtime.modules.size();++actual)
@@ -51,7 +52,10 @@
 #if defined(UWVM_IMPORT_ROS2)
                     mask|=2u;
 #endif
-                    if(capture(members,label,mask,environments)!=cp::status::ready)return false;
+                    if(capture && mask && capture(members,label,mask,environments)!=cp::status::ready)return false;
+#if defined(UWVM_IMPORT_ROSV2)
+                    if(capture_scene && capture_scene(members,label,4u,environments)!=cp::status::ready)return false;
+#endif
                     ros_streams.resize(environments.size());
                     for(::std::size_t i{};i<environments.size();++i)
                     {if(!ros_streams[i].bind(environments[i]))return false;records.push_back(ros_streams[i].record());}

@@ -46,6 +46,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint
     inline constexpr ::std::uint64_t builtin_wasip1_binding_kind{0x3150495341575755u};
     inline constexpr ::std::size_t builtin_wasip1_binding_bytes{108u};
     inline constexpr ::std::uint64_t builtin_ros_v1_binding_kind{0x3156534f52575755u};
+    inline constexpr ::std::uint64_t builtin_ros_v2_binding_kind{0x3256534f52575755u};
 
     struct value_type
     {
@@ -124,12 +125,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint
         [[nodiscard]] inline bool valid_builtin_binding(object const& item) noexcept
         {
             auto const ros=item.words[0u]==builtin_ros_v1_binding_kind;
-            if(item.flags != 3u || (!ros && item.words[0u] != builtin_wasip1_binding_kind) ||
-                item.words[1u] == 0u || item.words[1u] > (ros?4u:1u) ||
-                item.words[2u] == 0u || item.words[2u] > (ros?64u:128u) || item.bytes.size() != builtin_wasip1_binding_bytes)
+            auto const rosv2=item.words[0u]==builtin_ros_v2_binding_kind;
+            auto const max_rev=ros?4u:1u;
+            auto const max_idx=rosv2?256u:(ros?64u:128u);
+            if(item.flags != 3u || (!ros && !rosv2 && item.words[0u] != builtin_wasip1_binding_kind) ||
+                item.words[1u] == 0u || item.words[1u] > max_rev ||
+                item.words[2u] == 0u || item.words[2u] > max_idx || item.bytes.size() != builtin_wasip1_binding_bytes)
             { return false; }
-            auto const magic=ros?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
-                ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'};
+            auto const magic=rosv2?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','2','B','0','1'}:
+                (ros?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
+                ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'});
             for(::std::size_t i{}; i != magic.size(); ++i)
             { if(item.bytes[i] != static_cast<::std::byte>(magic[i])) { return false; } }
             auto const get{[&](::std::size_t offset, ::std::uint64_t& value) noexcept
@@ -144,7 +149,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint
             }};
             ::std::uint64_t index{}, revision{}, parameters{}, results{};
             if(!get(12u,index) || !get(20u,revision) || !get(60u,parameters) || !get(68u,results) ||
-                index >= (ros?64u:128u) || index + 1u != item.words[2u] || revision != item.words[1u] || parameters > 16u || results > 16u)
+                index >= max_idx || index + 1u != item.words[2u] || revision != item.words[1u] || parameters > 16u || results > 16u)
             { return false; }
             bool digest{};
             for(::std::size_t i{28u}; i != 60u; ++i) { digest = digest || item.bytes[i] != ::std::byte{}; }

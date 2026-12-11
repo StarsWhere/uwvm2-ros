@@ -41,10 +41,11 @@ static void cases()
         auto& directory{owner->memtag_shadow.allocation_directory()};
         auto const shadow{owner->memtag_shadow.template view<Address>(65536u)};
         // The left window begins in a reservation that started earlier. The
-        // right neighbor has an issued color and a distinct raw backing color.
+        // right window includes an active allocation and an independent raw tag.
         CHECK(directory.add_private({17,20,2,0,false,false}));
         CHECK(directory.add_private({32,32,4,0,true,false}));
-        CHECK(shadow.store(view::insert(32u*16u,6u),16u));
+        CHECK(shadow.store(view::insert(32u*16u,4u),16u));
+        CHECK(shadow.store(view::insert(33u*16u,6u),16u));
         CHECK(shadow.store(view::insert(21u*16u,3u),16u));
     }
     auto& directory{candidate.memtag_shadow.allocation_directory()};
@@ -123,11 +124,16 @@ static void cases()
     CHECK(unused==17u*16u && shadow.check(unused,0u,64u) && !directory.exact(17u,20u));
     CHECK(std::all_of(candidate.memory_begin+unused,candidate.memory_begin+unused+64u,
                       [](std::byte b) { return b==std::byte{0x5a}; }));
-    // Cross-page neighborhoods, missing pages and tree intersections still
-    // use the general path.
-    CHECK(!rt::try_short_private_allocation<op::claim>(candidate,Address{63u*16u},Address{32u},unused));
-    CHECK(!rt::try_short_private_allocation<op::claim>(candidate,Address{80u*16u},Address{16u},unused));
-    CHECK(directory.add_permanent(23u,23u,7u));
+    Address quick_tag{};
+    for(auto const [start,size] : {std::pair{Address{63u*16u}, Address{32u}}, {Address{80u*16u}, Address{16u}}})
+    {
+        buffer_word(0xffffu);
+        CHECK(rt::try_short_private_allocation<op::claim>(candidate,start,size,quick_tag));
+        CHECK(shadow.check(quick_tag,0u,size));
+        CHECK(rt::try_short_private_allocation<op::release>(candidate,quick_tag,size,unused) && unused==start);
+    }
+    // A tree-backed reservation requires the general path to inspect its color.
+    CHECK(directory.add({23u,23u,7u,0u,false,false}));
     CHECK(!rt::try_short_private_allocation<op::claim>(candidate,address,Address{16u},unused));
     CHECK(shadow.check(address,0u,64u) && used==2u);
 }
@@ -147,8 +153,9 @@ static void reservations()
         auto& directory{owner->memtag_shadow.allocation_directory()};
         auto const view{owner->memtag_shadow.template view<Address>(65536u)};
         CHECK(directory.add_private({50,52,2,0,false,false})); // starts before the exclusion window
-        CHECK(directory.add_private({65,65,4,0,true,false})); // next page, distinct issued and backing colors
-        CHECK(view.store(view.with_tag(65u*16u,6u),16u));
+        CHECK(directory.add_private({65,65,4,0,true,false})); // next page
+        CHECK(view.store(view.with_tag(65u*16u,4u),16u));
+        CHECK(view.store(view.with_tag(66u*16u,6u),16u));
     }
     auto const view{candidate.memtag_shadow.template view<Address>(65536u)};
     auto& directory{candidate.memtag_shadow.allocation_directory()};
@@ -191,7 +198,8 @@ static void reservations()
             }
             CHECK(rt::try_short_private_allocation<op::activate>(candidate,tagged,length,result));
             CHECK(rt::execute_private_allocation<op::activate>(reference,expected.value,length));
-            CHECK(result==tagged && item->active && view.check(tagged,0u,length));
+            auto const active{directory.locate(56u,56u+length/16u-1u)};
+            CHECK(result==tagged && active && active.active() && view.check(tagged,0u,length));
             CHECK(view.load(base-16u).allocation_tag==0u && view.load(base+length).allocation_tag==0u);
             CHECK(!rt::try_short_private_allocation<op::activate>(candidate,tagged,length,result));
             CHECK(rt::try_short_private_allocation<op::release>(candidate,tagged,length,result));
@@ -227,7 +235,9 @@ static void spare_with_tree_neighbors()
         CHECK(dir.add_permanent(63u,63u,2u));
         CHECK(dir.add_permanent(70u,70u,4u));
         auto view{owner->memtag_shadow.template view<Address>(65536u)};
+        CHECK(view.store(view.with_tag(63u*16u,2u),16u));
         CHECK(view.store(view.with_tag(68u*16u,9u),16u));
+        CHECK(view.store(view.with_tag(70u*16u,4u),16u));
     }
     auto& dir{candidate.memtag_shadow.allocation_directory()};
     auto view{candidate.memtag_shadow.template view<Address>(65536u)};
@@ -235,8 +245,8 @@ static void spare_with_tree_neighbors()
     Address tagged{};
     buffer_word(0xffffu);
     CHECK(!rt::try_short_private_allocation<op::reserve>(candidate,Address{69u*16u},length,tagged));
-    CHECK(!rt::try_short_private_allocation<op::reserve>(candidate,Address{(32u*64u+5u)*16u},length,tagged));
-    CHECK(!used); // actual overlap and occupied hash slot both leave the spare detached
+    CHECK(!rt::try_short_private_allocation<op::reserve>(candidate,Address{130u*16u},length,tagged));
+    CHECK(!used); // An active tag and a pending reservation both reject an overlap before drawing entropy.
     buffer_word(0u);
     CHECK(!rt::try_short_private_allocation<op::reserve>(candidate,base,length,tagged));
     CHECK(!used && !dir.exact(65,66));
@@ -343,26 +353,28 @@ static void adm16_committed_prefix()
 static void indexed_collisions()
 {
     mt::managed_allocations directory;
-    constexpr std::uint64_t first{24u}, stride{64u*32u};
-    for(unsigned i{}; i < 5u; ++i)
+    constexpr std::uint64_t first{24u}, stride{64u*2048u};
+    constexpr unsigned bucket_capacity{16u};
+    for(unsigned i{}; i <= bucket_capacity; ++i)
     {
         auto const start{first+i*stride};
         CHECK(directory.add_private({start,start,6u,0u,true,false}));
-        CHECK(static_cast<bool>(directory.locate_indexed(start,start).get()) == (i < 4u));
+        CHECK(static_cast<bool>(directory.locate_indexed(start,start)) == (i < bucket_capacity));
         CHECK(directory.exact(start,start));
     }
     auto const removed{first+stride};
     directory.remove(directory.locate(removed,removed));
-    auto const replacement{first+5u*stride};
+    CHECK(!directory.exact(removed,removed));
+    auto const replacement{first+(bucket_capacity+1u)*stride};
     CHECK(directory.add_private({replacement,replacement,7u,0u,true,false}));
-    CHECK(directory.locate_indexed(replacement,replacement).get());
-    unsigned count{};
-    constexpr unsigned expected[]{0u,2u,3u,4u,5u};
+    CHECK(directory.exact(replacement,replacement));
+    unsigned next{};
     directory.visit(first,replacement,[&](mt::allocation_extent const& value) noexcept
     {
-        CHECK(count < 5u && value.first == first+expected[count++]*stride);
+        if(next == 1u) { ++next; }
+        CHECK(next <= bucket_capacity+1u && value.first == first+next++*stride);
     });
-    CHECK(count==5u);
+    CHECK(next==bucket_capacity+2u);
 
     // Neither a distant permanent allocation nor the fallback extent at the
     // far end of the tree intersects the indexed allocation's neighborhood.
@@ -378,9 +390,10 @@ static void indexed_collisions()
     {
         CHECK(directory.visit_indexed_colors<5u>(first+4u,first+4u,[&](auto left,auto right) noexcept
         {
-            CHECK(left[0]==first_color && left[1]==6u && left[2]==0u && left[3]==0u && left[4]==0u);
+            // Active allocation colors are supplied by the caller from shadow memory.
+            CHECK(left[0]==first_color && left[1]==0u && left[2]==0u && left[3]==0u && left[4]==0u);
             CHECK(std::all_of(right.begin(),right.end(),[](auto color) noexcept { return color==0u; }));
-        }));
+        }, [](std::uint8_t) noexcept { CHECK(false); }));
     };
     check_colors(5u);
     directory.remove(directory.locate(first-3u,first-1u));
@@ -404,12 +417,45 @@ static void indexed_collisions()
     CHECK(restored.visit_indexed_window<5u>(first+4u,first+4u,ignore));
 }
 
+static void indexed_growing_heap()
+{
+    mt::managed_allocations directory;
+    constexpr std::uint64_t count{384u}, step{64u}, offset{10u};
+    auto const insert=[&](std::uint64_t page) noexcept
+    {
+        auto const first{page*step+offset};
+        CHECK(directory.add_private({first,first+1u,7u,0u,true,false}));
+        CHECK(directory.locate_indexed(first,first+1u));
+    };
+
+    // Alternating halves inserts after the recent page in one step and
+    // before it in the next. A growing heap must still read back in order.
+    for(std::uint64_t i{}; i < count/2u; ++i)
+    {
+        insert(count/2u+i);
+        insert(i);
+    }
+    auto const first_removed{(count/2u)*step+offset};
+    directory.remove(directory.locate(first_removed,first_removed+1u));
+    CHECK(!directory.exact(first_removed,first_removed+1u));
+    insert(count/2u); // Reuse the empty page between two live neighbors.
+
+    std::uint64_t visited{};
+    directory.visit(offset,count*step,[&](mt::allocation_extent const& item) noexcept
+    {
+        CHECK(item.first == visited*step+offset && item.last == item.first+1u && item.tag == 7u);
+        ++visited;
+    });
+    CHECK(visited==count);
+}
+
 #endif
 
 int main()
 {
 #if defined(__linux__)
     indexed_collisions();
+    indexed_growing_heap();
     adm16_committed_prefix();
     spare_with_tree_neighbors<std::uint32_t>();
     spare_with_tree_neighbors<std::uint64_t>();

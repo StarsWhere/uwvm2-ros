@@ -171,7 +171,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         ::std::optional<::uwvm2::uwvm::wasm::type::module_memory_limit_t> memory_pages{};
         runtime_mode::module_translation_policy translation{};
         ::std::optional<memtag_mode> memtag{};
-        ::std::optional<bool> store_tags{};
         ::std::optional<backend> default_backend{};
     };
 
@@ -180,13 +179,31 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
     inline named_map<group_policy> groups{};
     inline named_map<layer> singles{};
     inline named_map<owned_name> membership{};
-    struct memory_policy
+    inline named_map<bool> global_modules{};
+    using backend_overrides = ::uwvm2::utils::container::unordered_flat_map<::std::size_t, backend>;
+    inline named_map<backend_overrides> owner_backends{};
+    using memtag_overrides = ::uwvm2::utils::container::unordered_flat_map<::std::size_t, memtag_mode>;
+    inline named_map<memtag_overrides> memory_modes{};
+
+    [[nodiscard]] inline bool bind_global_module(name_view module) noexcept
     {
-        ::std::optional<backend> tag_backend{};
-        ::std::optional<bool> store_tags{};
-    };
-    using memory_overrides = ::uwvm2::utils::container::unordered_flat_map<::std::size_t, memory_policy>;
-    inline named_map<memory_overrides> owner_overrides{};
+        if(membership.contains(module) || singles.contains(module)) { return false; }
+        return global_modules.try_emplace(owned_name{module}, true).second;
+    }
+
+    [[nodiscard]] inline bool bind_group_module(name_view group, name_view module) noexcept
+    {
+        if(global_modules.contains(module) || singles.contains(module)) { return false; }
+        if(!membership.try_emplace(owned_name{module}, owned_name{group}).second) { return false; }
+        groups.try_emplace(owned_name{group}).first->second.has_members = true;
+        return true;
+    }
+
+    [[nodiscard]] inline layer* open_single_module(name_view module) noexcept
+    {
+        if(global_modules.contains(module) || membership.contains(module)) { return nullptr; }
+        return ::std::addressof(singles.try_emplace(owned_name{module}).first->second);
+    }
 
     [[nodiscard]] inline constexpr ::std::optional<backend> parse_backend(option_view name) noexcept
     {
@@ -224,8 +241,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         return false;
     }
 
-    [[nodiscard]] inline constexpr bool set_tag_storage(::std::optional<bool>& target, option_view value) noexcept
-    { return set_enum(target, value, {{u8"on", true}, {u8"no", false}}); }
+    [[nodiscard]] inline constexpr bool set_memtag_mode(::std::optional<memtag_mode>& target, option_view value) noexcept
+    {
+        return set_enum(target, value, {{u8"checked", memtag_mode::checked},
+            {u8"unchecked", memtag_mode::unchecked}, {u8"no", memtag_mode::disabled}});
+    }
 
     [[nodiscard]] inline constexpr bool set(layer& target, option_view key, option_view value) noexcept
     {
@@ -308,9 +328,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         }
         if(key == u8"runtime.memtag")
         {
-            if(value == u8"on" || value == u8"no") { return set_tag_storage(target.store_tags, value); }
-            return set_enum(target.memtag, value, {{u8"checked", memtag_mode::checked},
-                {u8"unchecked", memtag_mode::unchecked}});
+            return set_memtag_mode(target.memtag, value);
         }
         if(value != u8"on" && value != u8"off") { return false; }
         auto const enabled{value == u8"on"};
@@ -375,23 +393,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         if(from.translation.llvm_full_policy) { to.translation.llvm_full_policy = from.translation.llvm_full_policy; }
 #endif
         if(from.memory_pages) { to.memory_pages = from.memory_pages; }
-        if(from.memtag)
-        {
-            to.memory_policy.mode = *from.memtag;
-            to.memory_policy.explicit_tag_access = true;
-        }
-        if(from.store_tags) { to.memory_policy.store_tags_by_default = *from.store_tags; }
+        if(from.memtag) { to.memory_policy.mode = *from.memtag; }
         if(from.default_backend) { to.memory_policy.backend = *from.default_backend; }
     }
 
     template<typename Visit> inline constexpr void visit_layers(name_view module, Visit visit) noexcept
     {
+        // Global supplies process-wide defaults; a module belongs to AT MOST ONE of {global, group, single}.
         visit(global);
+        if(auto single{singles.find(module)}; single != singles.end())
+        {
+            visit(single->second);
+            return;
+        }
         if(auto member{membership.find(module)}; member != membership.end())
         {
             if(auto group{groups.find(member->second)}; group != groups.end()) { visit(group->second.settings); }
         }
-        if(auto single{singles.find(module)}; single != singles.end()) { visit(single->second); }
     }
 
     inline constexpr void resolve(name_view module, ::uwvm2::uwvm::wasm::type::wasm_parameter_t& parameters) noexcept
@@ -400,14 +418,24 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         parameters.resolve_module_policy = false;
     }
 
-    [[nodiscard]] inline constexpr memory_policy const* find_owner_override(name_view module, ::std::size_t local_index) noexcept
+    [[nodiscard]] inline constexpr backend resolve_backend(name_view module, ::std::size_t local_index, backend inherited) noexcept
     {
-        if(auto owner{owner_overrides.find(module)}; owner != owner_overrides.end())
+        if(auto owner{owner_backends.find(module)}; owner != owner_backends.end())
         {
             auto requested{owner->second.find(local_index)};
-            if(requested != owner->second.end()) { return ::std::addressof(requested->second); }
+            if(requested != owner->second.end()) { return requested->second; }
         }
-        return nullptr;
+        return inherited;
+    }
+
+    [[nodiscard]] inline constexpr memtag_mode resolve_memory_mode(name_view module, ::std::size_t memory_index, memtag_mode inherited) noexcept
+    {
+        if(auto mod{memory_modes.find(module)}; mod != memory_modes.end())
+        {
+            auto requested{mod->second.find(memory_index)};
+            if(requested != mod->second.end()) { return requested->second; }
+        }
+        return inherited;
     }
 }
 

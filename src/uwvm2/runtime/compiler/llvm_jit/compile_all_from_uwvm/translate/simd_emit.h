@@ -891,6 +891,8 @@ template <llvm_jit_simd_code Op>
     auto load{b.CreateLoad(load_type, b.CreatePointerCast(pointer, get_llvm_pointer_type(load_type)), "simd.memory.load")};
     load->setAlignment(::llvm::Align{1u});
     load->setVolatile(preserve_access);
+    load->setMetadata(::llvm::LLVMContext::MD_tbaa,
+        get_llvm_jit_tbaa_access_tag(b.getContext(), "uwvm.tbaa.linear_data"));
     auto value{e.endian(load)};
     if constexpr(Op == code::v128_load) { return e.pack(value); }
     else if constexpr(Op == code::v128_load8x8_s || Op == code::v128_load16x4_s || Op == code::v128_load32x2_s)
@@ -907,7 +909,8 @@ template <llvm_jit_simd_code Op>
 
 template <llvm_jit_simd_code Op>
 [[nodiscard]] inline ::llvm::StoreInst* emit_store(::llvm::IRBuilder<>& b, ::llvm::Value* pointer,
-                                                   ::llvm::Value* raw, unsigned lane = 0u) noexcept
+                                                   ::llvm::Value* raw, unsigned lane = 0u,
+                                                   bool preserve_access = true) noexcept
 {
     emitter e{b};
     ::llvm::Value* value{};
@@ -918,7 +921,8 @@ template <llvm_jit_simd_code Op>
         if(lane >= 128u / bits) { return nullptr; }
         value = e.endian(b.CreateExtractElement(e.lanes(raw, bits), b.getInt32(lane)));
     }
-    return finalize_llvm_jit_direct_memory_store(b.CreateStore(value, b.CreatePointerCast(pointer, get_llvm_pointer_type(value->getType()))), ::llvm::Align{1u});
+    return finalize_llvm_jit_direct_memory_store(b.CreateStore(value, b.CreatePointerCast(pointer, get_llvm_pointer_type(value->getType()))),
+        ::llvm::Align{1u}, preserve_access);
 }
 } // namespace simd_ir
 

@@ -103,8 +103,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_state
         unsigned present_ros{};
         for(auto const& row:archive.records)
         {
-            if(row.kind!=archive::component::ros1 && row.kind!=archive::component::ros2)continue;
-            auto const bit=row.kind==archive::component::ros1?1u:2u;
+            if(row.kind!=archive::component::ros1 && row.kind!=archive::component::ros2 && row.kind!=archive::component::rosv2)continue;
+            auto const bit=row.kind==archive::component::ros1?1u:(row.kind==archive::component::ros2?2u:4u);
             if(present_ros&bit)return {error::unsupported_component};
             present_ros|=bit;
             if(row.capture==archive::completeness::unavailable &&
@@ -112,8 +112,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_state
         }
     unsigned required_ros{};
     for(auto const& object:graph.objects)
+    {
         if(object.kind==cp::object_kind::host_resource && object.flags==3u && object.words[0u]==cp::builtin_ros_v1_binding_kind)
             required_ros|=object.words[1u]<=2u?1u:2u;
+        else if(object.kind==cp::object_kind::host_resource && object.flags==3u && object.words[0u]==cp::builtin_ros_v2_binding_kind)
+            required_ros|=4u;
+    }
     if(required_ros!=present_ros) return {error::inconsistent_manifest};
     // Original modules are also embedded in the graph. If an archive
     // provides extraction copies, require the complete same ordered set
@@ -137,7 +141,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_state
         if(object.kind==cp::object_kind::module)modules.push_back(::std::addressof(object));
     for(auto const& record:archive.records)
     {
-        if((record.kind!=archive::component::ros1 && record.kind!=archive::component::ros2) ||
+        if((record.kind!=archive::component::ros1 && record.kind!=archive::component::ros2 && record.kind!=archive::component::rosv2) ||
             record.capture==archive::completeness::unavailable)continue;
         ::uwvm2::runtime::diagnostic::snapshot_ros::environment env;
         if(!::uwvm2::runtime::diagnostic::snapshot_ros::decode(archive.disclosure,record,env) ||
@@ -186,12 +190,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_state
         {
             if(record.kind == archive::component::events || record.kind==archive::component::retained_native)
                 { return {error::unsupported_component,cp::error::non_replayable_import}; }
-            if(record.kind == archive::component::ros1 || record.kind == archive::component::ros2)
+            if(record.kind == archive::component::ros1 || record.kind == archive::component::ros2 || record.kind == archive::component::rosv2)
             {
                 // Current selection explicitly retains the authorized native
                 // environment. Local recorded DATA is validated and disclosed,
                 // but cannot reconstruct external peers or confer authority.
-                auto const bit=record.kind==archive::component::ros1?1u:2u;
+                auto const bit=record.kind==archive::component::ros1?1u:(record.kind==archive::component::ros2?2u:4u);
                 if(current_ros&bit)return {error::unsupported_component};
                 if(record.capture==archive::completeness::unavailable)
                 {

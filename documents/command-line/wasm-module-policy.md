@@ -2,17 +2,19 @@
 
 [中文](wasm-module-policy.zh.md)
 
-Use these host options before `--run`. The loader resolves each key from its built-in default, then the global, group and single-module settings. Resolution happens before parsing the main module or any preload, in either CLI order. A module keeps its resolved parameters for validation, initialization and recompilation.
+Use these host options before `--run`. The loader applies global defaults, followed by the module's group or single-module settings. Resolution happens before parsing the main module or any preload. A module keeps its resolved parameters for validation, initialization and recompilation.
 
 | Command | Arguments |
 | --- | --- |
 | `--wasm-policy-global` | `KEY VALUE` |
+| `--wasm-policy-global-add-module` | `MODULE` |
 | `--wasm-policy-group` | `GROUP KEY VALUE` |
 | `--wasm-policy-group-add-module` | `GROUP MODULE` |
 | `--wasm-policy-single` | `MODULE KEY VALUE` |
 | `--wasm-policy-memory-backend` | `MODULE LOCAL-DEFINITION-INDEX BACKEND` |
+| `--wasm-policy-memory` | `MODULE MEMORY-INDEX runtime.memtag MODE` |
 
-Use the final registered module name. An explicit main/preload rename takes precedence over the Wasm name section. The supplied file name provides the fallback. Each group needs a setting and at least one loaded member. Each module can belong to one group and have single-module settings. Unknown modules, unused groups, repeated memberships and duplicate keys in a scope produce errors.
+Use the final registered module name. An explicit main/preload rename takes precedence over the Wasm name section. The supplied file name provides the fallback. Each group needs a setting and at least one loaded member. A module can be bound explicitly to the global scope, one group or the single-module scope. Unknown modules, unused groups, repeated memberships and duplicate keys in a scope produce errors.
 
 ## Parser keys
 
@@ -59,7 +61,7 @@ effective limits and each defined memory's resolved tag backend. [Production upd
 | `init.element-expressions` | Total expression-form entries in all element segments of one module. The process default is 1,048,576. Index-form entries borrow parser storage. |
 | `init.allocation-bytes` | Initial backing bytes per locally defined memory or table, at most the process `initializer allocation-bytes` ceiling. Applies to the defining module and to restored extents. |
 | `runtime.memory-pages` | `MIN` or `MIN:MAX` in the defined memory’s Wasm pages. Each count is a nonnegative decimal `size_t`, with `MAX >= MIN`. |
-| `runtime.memtag` | `checked` and `unchecked` select module access checks. `on` and `no` select default tag storage for the module's local WasmMTE definitions. Implicit checks and tag storage are enabled by default. |
+| `runtime.memtag` | `checked` enables tag comparisons. `unchecked` keeps tag storage and explicit tag operations. `no` disables tag storage and comparisons. The default is `checked`. |
 | `runtime.memtag-backend` | `auto` (default), `software`, `arm-mte`, `x86-mtt`. Supplies the backend for tagged memories defined by this module. |
 | `runtime.interpreter.loop-unwind`, `runtime.interpreter.delay-local`, `runtime.interpreter.instruction-reorder` | `on` or `off` for the corresponding compiled interpreter optimization. |
 | `runtime.interpreter.loop-unwind-max-size` | Nonnegative decimal maximum loop body size in Wasm bytes. |
@@ -75,17 +77,15 @@ uwvm2-ros \
   --wasm-policy-group sensors parser.custom-page-sizes on \
   --wasm-policy-group sensors init.local-defined-memories 2 \
   --wasm-policy-group-add-module sensors camera \
-  --wasm-policy-single camera runtime.memtag unchecked \
+  --wasm-policy-memory camera 0 runtime.memtag unchecked \
   --wasm-policy-memory-backend camera 0 software \
   --wasm-preload-library camera.wasm camera \
   --run app.wasm
 ```
 
-Here `camera` must define an MTE memory at local definition index zero. The index excludes imports. The per-memory choice overrides the owner's module default. All aliases share the owner's backend, tag field and allocation state. The calling module still masks addresses, checks bounds and executes explicit tag and zeroing operations when ordinary comparisons are off. Another module can check tags on the same memory.
+The backend selector uses a local definition index. The mode selector uses the module's full memory index space, with imports first. In this example, both zero indices refer to the same memory when `camera` has no memory imports. All aliases share the owner's backend, tag field and allocation state. The calling module still masks addresses, checks bounds and executes explicit tag and zeroing operations when ordinary comparisons are off. Another module can check tags on the same memory.
 
-`--wasm-policy-memory camera 0 runtime.memtag no` turns off storage on that definition. Use `on` to override an inherited `no`. Global, group and single-module storage settings apply to the definitions owned by the selected modules. They follow the same precedence as access settings. The per-memory override has the highest precedence for storage. Every import and re-export follows the defining owner's storage policy.
-
-A scope can specify one storage setting and one access setting. The initializer checks each memory after resolving imports and rejects a disabled owner reached by an explicit `checked` or `unchecked` request. An implicit check applies wherever the resolved owner stores tags. Explicit access policies on other memories can coexist in the same VM.
+The per-memory mode takes precedence over the module's resolved mode. The initializer resolves imports and re-exports to their defining memory. Every reference to an owner with disabled tag storage must select `no`. References that select `checked` and `unchecked` can share a software tag owner.
 
 WasmMTE needs at least four ADM bits. New software owners use the highest four guest pointer bits. A full snapshot records the field. A restored owner keeps any saved four-bit field inside its ADM bits, including when the receiving VM selects Arm hardware. For memory64 with 16 ADM bits, the saved start can be 48 through 60.
 
@@ -99,7 +99,6 @@ A page pair replaces the declared runtime limits just like `--wasm-set-memory-li
 uwvm2-ros \
   --wasm-policy-global runtime.memory-pages 1:4 \
   --wasm-policy-group sensors runtime.memory-pages 2:8 \
-  --wasm-policy-group-add-module sensors camera \
   --wasm-policy-group-add-module sensors lidar \
   --wasm-policy-single camera runtime.memory-pages 3:6 \
   --wasm-set-memory-limit camera 1 4 5 \

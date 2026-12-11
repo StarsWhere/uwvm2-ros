@@ -25,7 +25,7 @@ namespace test
     }
     struct peer
     {
-        std::string directory,path;
+        uwvm2::utils::container::std_string directory,path;
         int listener{-1},fd{-1};
         std::thread thread;
         std::mutex mutex;
@@ -119,7 +119,7 @@ namespace test
     }
     void encode(bool expired)
     {
-        peer server;ipc::client client;server.connect(client);std::vector<std::uint8_t> data(4096,0x5a);
+        peer server;ipc::client client;server.connect(client);decltype(ipc::frame::payload) data(4096,0x5a);
         allocation_hits=0;delay_ms=130;delayed_size=8+6+5+data.size();
         auto reply{client.call("encode","alias",std::move(data),expired?30u:1000u)};delayed_size=0;
         auto calls{server.snapshot()};
@@ -130,12 +130,13 @@ namespace test
         require(!client.call("next","alias",{},1000).error,"encode expiry must preserve live session");client.close();server.check();
     }
 }
-void* operator new(std::size_t size) { test::pause_allocation(size);if(auto p=std::malloc(size?size:1)) { return p; }throw std::bad_alloc{}; }
-void* operator new[](std::size_t size) { return ::operator new(size); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p,std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p,std::size_t) noexcept { std::free(p); }
+// Observe the allocation used by the production byte vector on this Linux target.
+extern "C" void* __real_malloc(std::size_t) noexcept;
+extern "C" void* __wrap_malloc(std::size_t size) noexcept
+{
+    test::pause_allocation(size);
+    return __real_malloc(size);
+}
 int main(int argc,char** argv)
 {
     try

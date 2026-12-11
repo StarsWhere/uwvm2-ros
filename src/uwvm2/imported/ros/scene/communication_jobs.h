@@ -26,6 +26,7 @@ namespace uwvm2::imported::ros::scene::communication_jobs
     {
         c::owner authority;c::operation_family family{};
         std::uint64_t resource{},binding{},provider_generation{},slots{},request_bytes{},reply_bytes{},max_deadline_ns{},reserved_bytes{};
+        std::shared_ptr<async::wake_event> wake{};
     };
     struct receipt
     {
@@ -129,7 +130,7 @@ namespace uwvm2::imported::ros::scene::communication_jobs
         };
         plan selected;::uwvm2::utils::container::std_vector<job> jobs;
         admit admission{};void* admission_context{};std::uint64_t order{},high_request{},high_sequence{};
-        bool configured{};std::atomic<bool> stopped{};
+        bool configured{};std::atomic<bool> stopped{},pump_requested{};
         mutable std::mutex mutex;std::mutex pumping,submitting;pid_t process{::getpid()};
         bool same_process()const noexcept{return process==::getpid();}
         static bool same(c::operation_token const& a,c::operation_token const& b)noexcept
@@ -145,10 +146,10 @@ namespace uwvm2::imported::ros::scene::communication_jobs
         {value.result.phase=state::complete;value.result.status=status;value.result.observed=observed;value.result.bytes=size;value.result.cleanup_debt=debt;value.completion_pending=true;}
         error retain_reply(job& value,async::transport& transport)noexcept
         {
-            async::result reply;auto status=transport.copy(value.wire,value.reply,reply);if(status!=error::ok)return status;
+            async::result reply;
+            auto status=transport.collect(value.wire,value.reply,reply);
+            if(status!=error::ok)return status;
             finish(value,reply.status,reply.observed,reply.bytes,reply.observed==effect::unknown);
-            // A failed/fenced incarnation is deliberately not reused.
-            if(transport.inspect().state==async::phase::ready){auto acknowledged=transport.acknowledge(value.wire);if(acknowledged!=error::ok)return acknowledged;}
             return error::ok;
         }
     public:
@@ -157,7 +158,16 @@ namespace uwvm2::imported::ros::scene::communication_jobs
          * background thread or hidden capacity is created. The owner periodically
          * pumps without authority leases and drains trusted completions separately.
          */
-        ~queue(){if(!same_process()){std::construct_at(std::addressof(jobs));return;}retire();}
+        ~queue()
+        {
+            if(!same_process())
+            {
+                std::construct_at(std::addressof(jobs));
+                std::construct_at(std::addressof(selected.wake));
+                return;
+            }
+            retire();
+        }
         error configure(plan value,admit callback,void* context)noexcept
         {
             if(!same_process())return error::denied;
@@ -224,7 +234,7 @@ namespace uwvm2::imported::ros::scene::communication_jobs
         error commit_impl(bool managed,c::operation_token const& token,group_lease& held,receipt& output)noexcept
         {
             if(!same_process())return error::denied;
-            std::lock_guard lock{mutex};auto value=find(token.request);
+            std::unique_lock lock{mutex};auto value=find(token.request);
             if(!value||value->managed_submission!=managed||!same(value->token,token))return error::denied;
             std::uint64_t bytes{};if(!submission_cost(value->request_size,selected.reply_bytes,bytes))return error::invalid;
             claim_set claims;auto expected=admission_claims(token,claims,bytes);caller who{token.caller_instance,token.caller_generation};
@@ -235,7 +245,11 @@ namespace uwvm2::imported::ros::scene::communication_jobs
             if(token.request<=high_request||(token.sequence&&token.sequence<=high_sequence))return error::stale;
             if(!held.consume(who,expected))return error::denied;
             high_request=token.request;if(token.sequence)high_sequence=token.sequence;
-            value->result.phase=state::queued;value->result.observed=effect::locally_accepted;output=value->result;return error::ok;
+            value->result.phase=state::queued;value->result.observed=effect::locally_accepted;output=value->result;
+            pump_requested.store(true,std::memory_order_release);
+            lock.unlock();
+            if(selected.wake)selected.wake->notify();
+            return error::ok;
         }
         error abandon_impl(bool managed,c::operation_token const& token)noexcept
         {
@@ -290,12 +304,19 @@ namespace uwvm2::imported::ros::scene::communication_jobs
         error pump(async::transport& transport)noexcept
         {
             if(!same_process())return error::denied;
+            if(!pump_requested.load(std::memory_order_acquire))return error::again;
             std::unique_lock serial{pumping,std::try_to_lock};if(!serial.owns_lock())return error::again;
             c::operation_token token;std::uint64_t request{};
             {
                 std::lock_guard lock{mutex};job* value{};
                 for(auto& row:jobs)if(row.result.phase>=state::queued&&row.result.phase<=state::waiting&&(!value||row.order<value->order))value=&row;
-                if(!value)return error::again;
+                if(!value)
+                {
+                    // Clearing this hint and publishing a queued job use the
+                    // same mutex. A later commit signals the supervisor again.
+                    pump_requested.store(false,std::memory_order_relaxed);
+                    return error::again;
+                }
                 if(value->result.phase==state::queued)
                 {
                     if(stopped.load()||c::now()>=value->deadline){finish(*value,stopped.load()?error::cancelled:error::timeout,effect::none,0,false);return error::ok;}
@@ -409,12 +430,13 @@ namespace uwvm2::imported::ros::scene::communication_jobs
             if(!value||identity.caller_instance!=value->token.caller_instance||identity.caller_generation!=value->token.caller_generation||
                 identity.authority!=selected.authority||identity.resource!=selected.resource)return error::denied;
             if(!terminal(*value)||value->result.cleanup_debt||value->result.observed==effect::unknown||value->completion_pending)return error::busy;
-            // A readiness result is a single, unkeyed observation with an internal
-            // request ID. Once its exact origin consumes the terminal result, a
-            // different independently admitted observer can use the shared client.
-            // high_request continues to reject replay of every retired request.
-            if(value->operation==rpc::operation::service_available&&!value->token.session&&!value->token.sequence&&
-               value->result.observed==effect::none)
+            // QoS and readiness share the service's single observation slot. Their
+            // primary capabilities can differ. Once the exact origin consumes its
+            // result, clear the slot for the next authorized query. high_request
+            // still fences replay of the retired internal request ID.
+            bool const service_observation{value->operation==rpc::operation::service_available||
+                                           value->operation==rpc::operation::service_qos};
+            if(service_observation&&!value->token.session&&!value->token.sequence&&value->result.observed==effect::none)
             {
                 if(!same(value->token,identity))return error::denied;
                 erase_bytes({value->request.data(),value->request_size});

@@ -567,8 +567,8 @@
                     {
                         if(::uwvm2::extension::memtag::is_tagged_memory(st::runtime_memory_type(*parent,i)))
                         {
-                            number(parent->memory_policy.check_tags());
-                            break;
+                            number(static_cast<unsigned>(parent->memory_requested_mode(i)));
+                            number(parent->memory_checks_tags(i));
                         }
                     }
                     number(parent->local_defined_global_vec_storage.size());
@@ -1235,7 +1235,7 @@
                     auto main_authority=i1t::runtime_policy().reserve({name.data(),name.size()},false);
                     if(!main_authority.held)
                     {
-                        ::fast_io::perrln("uwvm: [error] wasithread I1T main plus child thread capacity rejects the initial main.");
+                        ::fast_io::perrln("uwvm: [error] wasithread main plus child thread capacity rejects the initial main.");
                         throw ::std::bad_alloc{};
                     }
                     thread_authority=::std::move(main_authority.held);
@@ -1278,7 +1278,7 @@
                     admitted->initial_worker_only_=state->selected==backend::llvm &&
                         admitted->debug_observation()==::uwvm2::runtime::wasm_threads::threaded_debug_observation::none &&
                         !admitted->instruction_control() && !control_owner().journal && !control_owner().signal_policy.read_fd &&
-                        !mt::asynchronous_requested() && !mt::logging_requested() && !mt::hardware_checked_access_requested() &&
+                        !mt::deferred_asynchronous_requested() && !mt::logging_requested() && !mt::hardware_checked_access_requested() &&
                         owner->has_serial_threaded_memories(id,validation);
 #endif
                     admitted->canonical_owner_ = admitted; state->admitted = ::std::move(admitted);

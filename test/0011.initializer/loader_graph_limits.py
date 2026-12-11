@@ -158,7 +158,7 @@ def main():
                  "--wasm-policy-group-add-module", "owners", "app.provider"]
         check("imported alias borrows the admitted owner", [*global_zero, *group, *preload, *main_run], 0)
         check("single owner is one byte over",
-              [*global_zero, *group, "--wasm-policy-single", "app.provider", "init.allocation-bytes", "65535",
+              [*global_zero, "--wasm-policy-single", "app.provider", "init.allocation-bytes", "65535",
                *preload, *main_run], 127, "init.allocation-bytes")
         check("process ceiling still applies",
               [*group, "--wasm-set-resource-limit", "initializer", "allocation-bytes", "65535",

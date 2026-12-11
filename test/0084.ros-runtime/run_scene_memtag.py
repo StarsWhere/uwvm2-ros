@@ -32,13 +32,35 @@ def uleb(value):
             return bytes(result)
 
 
-def read_uleb(data, offset):
+def read_uleb(data, offset, bits=32):
     value = 0
-    for shift in range(0, 35, 7):
+    for shift in range(0, bits, 7):
         byte = data[offset]; offset += 1; value |= (byte & 127) << shift
         if not byte & 128:
             return value, offset
     raise ValueError('malformed uleb')
+
+
+def mark_tagged_memory(payload, index):
+    count, position = read_uleb(payload, 0)
+    assert 0 <= index < count
+    updated = bytearray(payload[:position])
+    for current in range(count):
+        start = position
+        flags, limits_start = read_uleb(payload, start)
+        assert not flags & ~7
+        width = 64 if flags & 4 else 32
+        _, position = read_uleb(payload, limits_start, width)
+        if flags & 1:
+            _, position = read_uleb(payload, position, width)
+        if current == index:
+            # The fixture's selected memory explicitly carries WasmADM and WasmMTE.
+            updated += uleb(flags | 0x30) + bytes([16 if width == 64 else 4])
+            updated += payload[limits_start:position]
+        else:
+            updated += payload[start:position]
+    assert position == len(payload)
+    return bytes(updated)
 
 
 def add_private_instructions(image, checks, memory):
@@ -49,11 +71,14 @@ def add_private_instructions(image, checks, memory):
     search/replacement can corrupt an unrelated instruction or byte constant.
     """
     assert image[:8] == b'\0asm\1\0\0\0'
-    result = bytearray(image[:8]); cursor = 8; patched = False
+    result = bytearray(image[:8]); cursor = 8; patched = marked = False
     while cursor < len(image):
         kind = image[cursor]; length, begin = read_uleb(image, cursor+1)
         payload = image[begin:begin+length]; cursor = begin+length
-        if kind == 10:
+        if kind == 5:
+            payload = mark_tagged_memory(payload, memory)
+            marked = True
+        elif kind == 10:
             count, position = read_uleb(payload, 0); bodies = []
             for _ in range(count):
                 size, start = read_uleb(payload, position)
@@ -66,14 +91,14 @@ def add_private_instructions(image, checks, memory):
             payload = uleb(count)+b''.join(uleb(len(body))+body for body in bodies)
             patched = True
         result += bytes([kind])+uleb(len(payload))+payload
-    assert patched and cursor == len(image)
+    assert marked and patched and cursor == len(image)
     return bytes(result)
 
 
 class TaggedGuest(Guest):
     tag = 3
     def pointer(self, address, tag=None):
-        return address | ((self.tag if tag is None else tag) << (28 if self.width == 32 else 56))
+        return address | ((self.tag if tag is None else tag) << (self.width - 4))
 
     def word(self, address):
         return f'i{self.width}.const {self.pointer(address)} i64.load $work'

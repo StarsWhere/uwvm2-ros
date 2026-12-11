@@ -76,4 +76,22 @@ static void maximal_extents()
     c::request decoded;assert(out.size()<=c::request_bound(c::operation::publish,c::maximum_batch)&&c::decode(c::operation::publish,out.written(),decoded)&&decoded.count==c::maximum_batch);
     assert(c::request_bound(c::operation::publish,SIZE_MAX)==c::request_bound(c::operation::publish,c::maximum_batch));
 }
-int main(){complete_and_truncation();exact_time();finite_and_closed_names();maximal_extents();std::cout<<"passed 4 transform contract security groups\n";}
+static void operation_storage()
+{
+    c::request_fields query;
+    assert(c::decode_into(c::operation::lookup,request(c::operation::lookup),query,{}));
+    assert(query.lookup.target.view()=="map"&&query.lookup.source.view()=="sensor");
+    auto publication=request(c::operation::publish);
+    c::request_fields empty;
+    assert(!c::decode_into(c::operation::publish,publication,empty,{}));
+    std::array<c::transform,1> batch;
+    c::request_fields fields;
+    assert(c::decode_into(c::operation::publish,publication,fields,batch)&&fields.count==1);
+    assert(batch[0].parent.view()=="map"&&batch[0].time.nanoseconds==-10);
+    c::request owned;
+    assert(c::decode(c::operation::publish,publication,owned));
+    publication.push_back(0);
+    assert(!c::decode(c::operation::publish,publication,owned));
+    assert(owned.count==1&&owned.transforms[0].child.view()=="sensor"&&owned.transforms[0].time.nanoseconds==-10);
+}
+int main(){complete_and_truncation();exact_time();finite_and_closed_names();maximal_extents();operation_storage();std::cout<<"passed 5 transform contract security groups\n";}

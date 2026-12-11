@@ -24,7 +24,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_editing
     inline constexpr ::std::size_t maximum_bytes{8448u}, maximum_history{32u}, maximum_kills{8u};
     inline constexpr unsigned maximum_argument{1024u};
     enum class action { changed, unchanged, idle, redraw, candidates, complete, end, interrupted, oversized, invalid,
-        completion, tui_toggle, tui_single, tui_split, page_up, page_down, mouse };
+        completion, tui_toggle, tui_single, tui_split, page_up, page_down, mouse,
+        focus_next, focus_prev, fkey_continue, fkey_next, fkey_step, fkey_finish, fkey_toggle_bp, scroll_up, scroll_down };
     struct mouse_event { unsigned button{}, column{}, row{}; bool released{}; };
     // Accessed only by the console management thread (including Windows input).
     inline bool mouse_reporting{};
@@ -46,6 +47,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_editing
         {"io clear", false}, {"io show", false}, {"io save", true}, {"io input", true}, {"io follow on", false}, {"io follow off", false},
         {"layout add", true}, {"layout remove", true}, {"layout config save", true}, {"layout config load", true}, {"layout move", true}, {"layout tree", true},
         {"jump src", true}, {"jump wasm", true}, {"jump asm", true},
+        {"mode auto", false}, {"mode src", false}, {"mode wasm", false}, {"mode asm", false}, {"enter asm", false},
         {"inspect src", true}, {"inspect wasm local", true}, {"inspect wasm stack", true}, {"inspect asm", true},
         {"memory select", true},
         {"memory format all", false},
@@ -652,6 +654,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_editing
         void set_repeat(::fast_io::string_view text,bool eligible) noexcept
         { if(eligible) { copy(repeat_,text); }else { repeat_={}; } }
         void forget_repeat() noexcept { repeat_ = {}; }
+        [[nodiscard]] buffer const& repeat_line() const noexcept { return repeat_; }
+        void restore_repeat(buffer const& saved) noexcept { repeat_ = saved; }
         [[nodiscard]] action feed(int byte) noexcept
         {
             if(byte==-5) { return action::idle; }
@@ -781,6 +785,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_editing
                     if(key == 'a' || key == 'A' || key == 1u) { return action::tui_toggle; }
                     if(key == '1') { return action::tui_single; }
                     if(key == '2') { return action::tui_split; }
+                    if(key == 'o' || key == 'O') { return action::focus_next; }
                     overflow_ = true; return action::unchanged; // reject the WHOLE unsupported sequence.
                 }
                 if((escape_ == 1u && (key >= '0' && key <= '9')) || escape_ == 7u)
@@ -838,6 +843,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_editing
                     { escape_ = 0u; pasting_ = true; paste_end_size_ = 0u; insertion_group_ = false; return action::unchanged; }
                     if(key == '~' && (parameters == "5" || parameters == "6"))
                     { escape_ = 0u; return parameters == "5" ? action::page_up : action::page_down; }
+                    if(key == '~' && parameters == "15") { escape_ = 0u; return action::fkey_continue; }
+                    if(key == '~' && parameters == "20") { escape_ = 0u; return action::fkey_toggle_bp; }
+                    if(key == '~' && parameters == "21") { escape_ = 0u; return action::fkey_next; }
+                    if(key == '~' && parameters == "23") { escape_ = 0u; return action::fkey_step; }
+                    if((key == '~' && (parameters == "23;2" || parameters == "24")) || (key == 'S' && parameters == "1;2"))
+                    { escape_ = 0u; return action::fkey_finish; }
+                    if(key == 'Z' && parameters.empty()) { escape_ = 0u; return action::focus_prev; }
+                    if(parameters == "1;5" && key == 'A') { escape_ = 0u; return action::scroll_up; }
+                    if(parameters == "1;5" && key == 'B') { escape_ = 0u; return action::scroll_down; }
                     if(key == '~' && (parameters == "1" || parameters == "7")) { key = key_home; }
                     else if(key == '~' && (parameters == "4" || parameters == "8")) { key = key_end; }
                     else if(key == '~' && parameters == "3") { key = key_delete; }

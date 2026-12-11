@@ -1,4 +1,5 @@
 #include <uwvm2/imported/ros/runtime/resources.h>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <future>
@@ -7,6 +8,7 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+using ::uwvm2::utils::container::std_vector;
 namespace r=uwvm2::imported::ros::resources;
 using namespace std::chrono_literals;
 void initial_contract()
@@ -21,7 +23,7 @@ void initial_contract()
     assert(a.wait_set_create("wait",1,set)==r::error::success);
     assert(a.wait_set_add("wait",set,"signal",guard,r::readable|r::closed,42,0)==r::error::again);
     assert(a.wait_set_add("wait",set,"signal",guard,r::readable|r::closed,42,4)==r::error::success);
-    std::vector<r::ready_record> out;std::size_t required{};
+    std_vector<r::ready_record> out;std::size_t required{};
     assert(a.wait("wait",set,std::chrono::steady_clock::now(),4,out,required)==r::error::timeout);
     auto wake=std::async(std::launch::async,[&]{return a.wait("wait",set,std::chrono::steady_clock::now()+2s,4,out,required);});
     // Notification before or during wait registration must work identically.
@@ -115,7 +117,7 @@ void observation_and_capacity()
     assert(registry.wait_set_add("wait",first,"clock",clock,r::expired,0,5)==r::error::invalid);
     for(auto set:{first,second})assert(registry.wait_set_add("wait",set,"clock",clock,r::changed|r::closed,set,5)==r::error::success);
     assert(registry.clock_update("clock",clock,1,true)==r::error::success);
-    std::vector<r::ready_record> result;std::size_t required{};
+    std_vector<r::ready_record> result;std::size_t required{};
     assert(registry.wait("wait",first,std::chrono::steady_clock::now(),1,result,required)==r::error::success);
     auto sequence=result[0].sequence;
     assert(registry.wait_set_acknowledge("wait",first,clock,sequence)==r::error::success);
@@ -140,7 +142,7 @@ void observation_and_capacity()
     assert(result[0].source==clock&&result[0].events==r::closed);
     assert(registry.wait_set_remove("wait",second,clock)==r::error::success);
     assert(registry.wait_set_remove("wait",second,clock)==r::error::bad_handle);
-    std::vector<r::snapshot> snapshot{{999,r::kind::guard,false,false,0,0,"unchanged"}};
+    std_vector<r::snapshot> snapshot{{999,r::kind::guard,false,false,0,0,"unchanged"}};
     assert(!registry.inspect(snapshot,0)&&snapshot.size()==1&&snapshot[0].id==999);
     assert(registry.inspect(snapshot,10)&&snapshot.size()==5);
 }
@@ -177,7 +179,7 @@ void callback_reentrancy_and_retirement()
     assert(registry.guard_create("signal",1,guard)==r::error::success);
     assert(registry.wait_set_create("wait",1,set)==r::error::success);
     assert(registry.wait_set_add("wait",set,"signal",guard,r::readable,1,1)==r::error::success);
-    std::vector<r::ready_record> result;std::size_t required{};
+    std_vector<r::ready_record> result;std::size_t required{};
     auto once=false;
     assert(registry.wait("wait",set,std::chrono::steady_clock::now()+2s,1,result,required,[&]
     {
@@ -199,7 +201,7 @@ void concurrent_wait_and_consume()
     std::latch entered{2};
     auto waiter=[&]
     {
-        bool announced{};std::vector<r::ready_record> out;std::size_t required{};
+        bool announced{};std_vector<r::ready_record> out;std::size_t required{};
         auto result=registry.wait("wait",set,std::chrono::steady_clock::now()+5s,1,out,required,[&]
         {if(!announced){announced=true;entered.count_down();}return false;});
         assert(result==r::error::success&&out.size()==1&&out[0].events==r::readable);
@@ -212,7 +214,7 @@ void concurrent_wait_and_consume()
     std::uint64_t delivered{};auto deadline=std::chrono::steady_clock::now()+10s;
     while(delivered<triggers)
     {
-        std::vector<r::ready_record> out;std::size_t required{};
+        std_vector<r::ready_record> out;std::size_t required{};
         assert(registry.wait("wait",set,deadline,1,out,required)==r::error::success);
         assert(registry.guard_take("signal",guard,count)==r::error::success);delivered+=count;
     }
@@ -220,16 +222,167 @@ void concurrent_wait_and_consume()
     std::promise<void> registered;auto notification=registered.get_future();
     auto closing=std::async(std::launch::async,[&]
     {
-        bool announced{};std::vector<r::ready_record> out;std::size_t required{};
+        bool announced{};std_vector<r::ready_record> out;std::size_t required{};
         return registry.wait("wait",set,std::chrono::steady_clock::now()+5s,1,out,required,[&]
         {if(!announced){announced=true;registered.set_value();}return false;});
     });
     notification.get();assert(registry.close("wait",set)==r::error::success);assert(closing.get()==r::error::cancelled);
 }
 
+void empty_poll_observes_subsequent_readiness()
+{
+    r::registry registry;
+    r::handle set{},guard{},ros_clock{},virtual_timer{},steady_clock{},steady_timer{};
+    assert(registry.wait_set_create("wait",1,set)==r::error::success);
+    std_vector<r::ready_record> records;
+    std::size_t count{};
+    auto poll=[&]{return registry.wait("wait",set,std::chrono::steady_clock::time_point::min(),1,records,count);};
+    assert(poll()==r::error::timeout);
+    assert(registry.guard_create("guard",1,guard)==r::error::success);
+    assert(registry.wait_set_add("wait",set,"guard",guard,r::readable|r::closed,17,1)==r::error::success);
+    assert(poll()==r::error::timeout && poll()==r::error::timeout);
+    assert(registry.guard_trigger("guard",guard)==r::error::success);
+    assert(poll()==r::error::success && count==1 && records[0].events==r::readable);
+    std::uint64_t triggers{};
+    assert(registry.guard_take("guard",guard,triggers)==r::error::success && triggers==1);
+    assert(poll()==r::error::timeout);
+    registry.revoke("guard");
+    assert(poll()==r::error::success && records[0].events==r::closed);
+    assert(registry.wait_set_remove("wait",set,guard)==r::error::success);
+
+    assert(registry.clock_create("sim",1,r::clock_kind::ros,ros_clock)==r::error::success);
+    assert(registry.clock_update("sim",ros_clock,5,true)==r::error::success);
+    assert(registry.timer_create("timer",2,"sim",ros_clock,virtual_timer)==r::error::success);
+    assert(registry.wait_set_add("wait",set,"timer",virtual_timer,r::expired,18,1)==r::error::success);
+    assert(registry.timer_reset("timer",virtual_timer,10,0)==r::error::success);
+    assert(poll()==r::error::timeout);
+    assert(registry.clock_update("sim",ros_clock,10,true)==r::error::success);
+    assert(poll()==r::error::success && records[0].source==virtual_timer && records[0].events==r::expired);
+    assert(registry.wait_set_remove("wait",set,virtual_timer)==r::error::success);
+
+    assert(registry.clock_create("steady",1,r::clock_kind::steady,steady_clock)==r::error::success);
+    assert(registry.timer_create("timer",2,"steady",steady_clock,steady_timer)==r::error::success);
+    assert(registry.wait_set_add("wait",set,"timer",steady_timer,r::expired,19,1)==r::error::success);
+    auto due=r::steady_now()+250'000'000;
+    assert(registry.timer_reset("timer",steady_timer,due,0)==r::error::success);
+    assert(poll()==r::error::timeout);
+    // No registry mutation occurs between the empty poll and natural expiry.
+    while(auto remaining=due-r::steady_now())
+    {
+        if(remaining<=0) break;
+        std::this_thread::sleep_for(std::chrono::nanoseconds{remaining});
+    }
+    assert(poll()==r::error::success && records[0].source==steady_timer && records[0].events==r::expired);
+}
+
+void recent_guard_changes_preserve_readiness()
+{
+    r::registry registry;
+    constexpr std::size_t member_count=96;
+    std::array<r::handle,17> unrelated{};
+    r::handle set{}, watched{}, close_only{};
+    assert(registry.wait_set_create("wait",1,set)==r::error::success);
+    for(std::size_t index{};index<member_count;++index)
+    {
+        r::handle source{};
+        assert(registry.guard_create("watched",member_count,source)==r::error::success);
+        if(index<unrelated.size())
+            assert(registry.guard_create("other",unrelated.size(),unrelated[index])==r::error::success);
+        if(index==0) watched=source;
+        if(index==1) close_only=source;
+        auto mask=index==1?r::closed:r::readable;
+        assert(registry.wait_set_add("wait",set,"watched",source,mask,index,member_count)==r::error::success);
+    }
+
+    std_vector<r::ready_record> records;
+    std::size_t count{};
+    auto poll=[&](std::size_t capacity=1)
+    {
+        return registry.wait("wait",set,std::chrono::steady_clock::time_point::min(),capacity,records,count);
+    };
+    std::uint64_t consumed{};
+    auto pulse_other=[&](r::handle source)
+    {
+        assert(registry.guard_trigger("other",source)==r::error::success);
+        assert(registry.guard_take("other",source,consumed)==r::error::success && consumed==1);
+    };
+
+    assert(poll()==r::error::timeout);
+    assert(registry.guard_trigger("watched",close_only)==r::error::success);
+    for(std::size_t index{};index<4;++index) pulse_other(unrelated[index]);
+    assert(poll()==r::error::timeout);
+    for(auto changes:{std::size_t{16},std::size_t{17},unrelated.size()+1})
+    {
+        // Cover the oldest retained transition and a transition evicted by newer guards.
+        assert(registry.guard_trigger("watched",watched)==r::error::success);
+        for(std::size_t index{};index+1<changes;++index) pulse_other(unrelated[index]);
+        assert(poll(0)==r::error::too_large && count==1);
+        assert(registry.guard_trigger("watched",watched)==r::error::success);
+        assert(poll()==r::error::success && records[0].source==watched && records[0].events==r::readable);
+        assert(registry.guard_take("watched",watched,consumed)==r::error::success && consumed==2);
+        assert(poll()==r::error::timeout);
+    }
+    pulse_other(unrelated[0]);
+    assert(registry.close("watched",close_only)==r::error::success);
+    assert(poll()==r::error::success && records[0].source==close_only && records[0].events==r::closed);
+}
+
+void sparse_snapshot_tracks_live_members()
+{
+    r::registry registry;
+    r::handle set{};
+    assert(registry.wait_set_create("wait",1,set)==r::error::success);
+    std::array<r::handle,32> guards{};
+    for(std::size_t index{};index<guards.size();++index)
+    {
+        auto& guard=guards[index];
+        assert(registry.guard_create("signal",guards.size(),guard)==r::error::success);
+        assert(registry.wait_set_add("wait",set,"signal",guard,r::readable|r::closed,index,guards.size())==r::error::success);
+    }
+    auto trigger=[&](std::size_t index){assert(registry.guard_trigger("signal",guards[index])==r::error::success);};
+    auto take=[&](std::size_t index, std::uint64_t expected=1)
+    {
+        std::uint64_t count{};
+        assert(registry.guard_take("signal",guards[index],count)==r::error::success&&count==expected);
+    };
+    std::array<r::ready_record,5> records{};
+    std::size_t count{};
+    auto poll=[&](std::size_t capacity=5)
+    {
+        return registry.poll("wait",set,capacity,count,
+            [&](std::size_t index,r::ready_record const& record,std::size_t){records[index]=record;});
+    };
+    assert(poll()==r::error::timeout);
+    trigger(6);trigger(2);trigger(6);
+    assert(poll(1)==r::error::too_large&&count==2);
+    assert(poll()==r::error::success&&records[0].source==guards[2]&&records[1].sequence==2);
+    take(2);
+    assert(poll()==r::error::success&&count==1&&records[0].source==guards[6]);
+    take(6,2);trigger(6);trigger(6);trigger(0);
+    assert(poll()==r::error::success&&count==2&&records[0].source==guards[0]&&records[1].sequence==4);
+    trigger(4);trigger(3);trigger(1);
+    assert(poll()==r::error::success&&count==5);
+    for(std::size_t index{1};index<count;++index) assert(records[index-1].source<records[index].source);
+    take(0);take(1);take(3);take(4);
+    assert(poll()==r::error::success&&count==1&&records[0].source==guards[6]);
+    assert(registry.wait_set_remove("wait",set,guards[6])==r::error::success);
+    assert(poll()==r::error::timeout);
+    assert(registry.wait_set_add("wait",set,"signal",guards[6],r::readable|r::closed,80,guards.size())==r::error::success);
+    assert(poll()==r::error::success&&count==1&&records[0].token==80);
+    assert(registry.close("signal",guards[6])==r::error::success);
+    assert(poll()==r::error::success&&count==1&&records[0].events==r::closed);
+    trigger(5);
+    assert(poll()==r::error::success&&count==2&&records[0].source==guards[5]&&records[1].events==r::closed);
+    assert(registry.wait_set_remove("wait",set,guards[6])==r::error::success);
+    assert(poll()==r::error::success&&count==1&&records[0].source==guards[5]);
+}
+
 int main()
 {
     initial_contract();transactional_delivery();observation_and_capacity();
     unstarted_and_signed_time();callback_reentrancy_and_retirement();concurrent_wait_and_consume();
+    empty_poll_observes_subsequent_readiness();
+    recent_guard_changes_preserve_readiness();
+    sparse_snapshot_tracks_live_members();
     std::cout<<"PASS: ownership, transactional copies, bounded waits, independent acknowledgement, parent retirement, signed time, reentrant cancellation, concurrent notification and consumption\n";
 }

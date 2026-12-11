@@ -989,23 +989,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         auto const& memory{*memory_p};
         details::enter_memory_operation_memory_lock(memory);
         details::check_memory_bounds_unlocked(memory, 0uz, static_cast<::std::uint_least64_t>(off_i), eff_i, 4uz);
-        details::check_memory_bounds_unlocked(memory, 0uz, static_cast<::std::uint_least64_t>(off_sum), eff_sum, 4uz);
 
         auto const i_ptr{details::ptr_add_u64(memory.memory_begin, eff_i.offset)};
-        auto const sum_ptr{details::ptr_add_u64(memory.memory_begin, eff_sum.offset)};
-
         wasm_u32 i_u{::std::bit_cast<wasm_u32>(details::load_i32_le(i_ptr))};
-        wasm_u32 sum_u{::std::bit_cast<wasm_u32>(details::load_i32_le(sum_ptr))};
-        wasm_u32 const step_u{::std::bit_cast<wasm_u32>(step)};
 
-        while(::std::bit_cast<wasm_i32>(i_u) < end)
+        if(::std::bit_cast<wasm_i32>(i_u) < end)
         {
-            sum_u += i_u;
-            i_u += step_u;
-        }
+            details::check_memory_bounds_unlocked(memory, 0uz, static_cast<::std::uint_least64_t>(off_sum), eff_sum, 4uz);
 
-        details::store_i32_le(i_ptr, ::std::bit_cast<wasm_i32>(i_u));
-        details::store_i32_le(sum_ptr, ::std::bit_cast<wasm_i32>(sum_u));
+            auto const sum_ptr{details::ptr_add_u64(memory.memory_begin, eff_sum.offset)};
+            wasm_u32 sum_u{::std::bit_cast<wasm_u32>(details::load_i32_le(sum_ptr))};
+            wasm_u32 const step_u{::std::bit_cast<wasm_u32>(step)};
+
+            while(::std::bit_cast<wasm_i32>(i_u) < end)
+            {
+                sum_u += i_u;
+                i_u += step_u;
+            }
+
+            details::store_i32_le(i_ptr, ::std::bit_cast<wasm_i32>(i_u));
+            details::store_i32_le(sum_ptr, ::std::bit_cast<wasm_i32>(sum_u));
+        }
         details::exit_memory_operation_memory_lock(memory);
 
         uwvm_interpreter_opfunc_t<Type...> next_interpreter;  // no init
@@ -1054,23 +1058,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         auto const& memory{*memory_p};
         [[maybe_unused]] auto const lock_guard{details::lock_memory(memory)};
         details::check_memory_bounds_unlocked(memory, 0uz, static_cast<::std::uint_least64_t>(off_i), eff_i, 4uz);
-        details::check_memory_bounds_unlocked(memory, 0uz, static_cast<::std::uint_least64_t>(off_sum), eff_sum, 4uz);
 
         auto const i_ptr{details::ptr_add_u64(memory.memory_begin, eff_i.offset)};
-        auto const sum_ptr{details::ptr_add_u64(memory.memory_begin, eff_sum.offset)};
-
         wasm_u32 i_u{::std::bit_cast<wasm_u32>(details::load_i32_le(i_ptr))};
-        wasm_u32 sum_u{::std::bit_cast<wasm_u32>(details::load_i32_le(sum_ptr))};
-        wasm_u32 const step_u{::std::bit_cast<wasm_u32>(step)};
 
-        while(::std::bit_cast<wasm_i32>(i_u) < end)
+        if(::std::bit_cast<wasm_i32>(i_u) < end)
         {
-            sum_u += i_u;
-            i_u += step_u;
-        }
+            details::check_memory_bounds_unlocked(memory, 0uz, static_cast<::std::uint_least64_t>(off_sum), eff_sum, 4uz);
 
-        details::store_i32_le(i_ptr, ::std::bit_cast<wasm_i32>(i_u));
-        details::store_i32_le(sum_ptr, ::std::bit_cast<wasm_i32>(sum_u));
+            auto const sum_ptr{details::ptr_add_u64(memory.memory_begin, eff_sum.offset)};
+            wasm_u32 sum_u{::std::bit_cast<wasm_u32>(details::load_i32_le(sum_ptr))};
+            wasm_u32 const step_u{::std::bit_cast<wasm_u32>(step)};
+
+            while(::std::bit_cast<wasm_i32>(i_u) < end)
+            {
+                sum_u += i_u;
+                i_u += step_u;
+            }
+
+            details::store_i32_le(i_ptr, ::std::bit_cast<wasm_i32>(i_u));
+            details::store_i32_le(sum_ptr, ::std::bit_cast<wasm_i32>(sum_u));
+        }
     }
 
     /// @brief Runs the full `test9`-style f32 sum loop:

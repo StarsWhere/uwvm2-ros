@@ -3567,7 +3567,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         [[nodiscard]] inline bool configure_owner_addressing(
             ::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t& record,
             ::uwvm2::utils::container::u8string_view module_name,
-            ::uwvm2::extension::memtag::module_memory_policy caller_policy,
+            bool caller_checks = true,
             ::std::optional<unsigned> saved_tag_start = {}) noexcept;
 
         template<bool Fallible = false, typename Memory>
@@ -6451,12 +6451,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 details::check_reserve_limit_in_context(world, u8"imported_memories", imported_memories.size(),
                     (::std::min)(world.limits().max_imported_memories, module_limits.imported_memories));
                 reserve_initializer_records(world, out.imported_memory_vec_storage, imported_memories.size());
+                ::std::size_t imported_mem_idx{};
                 for(auto const import_ptr: imported_memories)
                 {
                     ::uwvm2::uwvm::runtime::storage::imported_memory_storage_t rec{};
                     rec.import_type_ptr = apply_configured_import_reset_to_import_type_in_context(world, import_ptr, out, import_reset_rules);
                     rec.effective_limits = parser_memory_limits_to_runtime_limits(rec.import_type_ptr->imports.storage.memory.limits);
+                    namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
+                    namespace mt = ::uwvm2::extension::memtag;
+                    rec.requested_mode = (source_owners && imported_mem_idx < source_owners->imported_memory_vec_storage.size()) ?
+                        source_owners->imported_memory_vec_storage.index_unchecked(imported_mem_idx).requested_mode :
+                        policy::resolve_memory_mode(world.current_module(), imported_mem_idx, out.memory_policy.mode);
+                    bool const tagged_imp{mt::is_tagged_memory(rec.import_type_ptr->imports.storage.memory)};
+                    rec.skip_tag_checks = !tagged_imp || rec.requested_mode != mt::runtime_tag_mode::checked;
                     out.imported_memory_vec_storage.push_back_unchecked(::std::move(rec));
+                    ++imported_mem_idx;
                 }
 
                 auto const& imported_globals{importsec.importdesc.index_unchecked(importdesc_global_index)};
@@ -6931,17 +6940,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     rec.memory_type_ptr = ::std::addressof(memory_type);
                     rec.memory.custom_page_size_log2 = ::uwvm2::extension::adm::page_shift(memory_type);
                     rec.effective_limits = effective_limits;
-                    rec.maintain_tags = source_record ? source_record->maintain_tags : out.memory_policy.store_tags_by_default;
-                    rec.backend = source_record ? source_record->backend : out.memory_policy.backend;
-                    if(!source_record)
                     {
                         namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
-                        if(auto const* settings{policy::find_owner_override(world.current_module(), memory_idx)})
-                        {
-                            if(!::uwvm2::extension::memtag::is_tagged_memory(memory_type)) { initializer_metadata_failure<Purpose>(); }
-                            rec.maintain_tags = settings->store_tags.value_or(rec.maintain_tags);
-                            rec.backend = settings->tag_backend.value_or(rec.backend);
-                        }
+                        namespace mt = ::uwvm2::extension::memtag;
+                        auto const module_mem_idx{out.imported_memory_vec_storage.size() + memory_idx};
+                        rec.requested_mode = source_record ? source_record->requested_mode :
+                            policy::resolve_memory_mode(world.current_module(), module_mem_idx, out.memory_policy.mode);
+                        bool const is_mte{mt::is_tagged_memory(memory_type)};
+                        rec.maintain_tags = source_record ? source_record->maintain_tags :
+                            (is_mte && rec.requested_mode != mt::runtime_tag_mode::disabled);
+                        rec.skip_tag_checks = source_record ? source_record->skip_tag_checks :
+                            (!rec.maintain_tags || rec.requested_mode != mt::runtime_tag_mode::checked);
+                        rec.backend = source_record ? source_record->backend :
+                            policy::resolve_backend(world.current_module(), memory_idx, out.memory_policy.backend);
                     }
 
                     auto const runtime_page_size_bytes{linear_memory_page_size_bytes_from_log2(rec.memory.custom_page_size_log2)};
@@ -6967,7 +6978,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         {
                             initialize_native_memory(rec.memory, rec.effective_limits, out.imported_memory_vec_storage.size() + memory_idx,
                                                      wasm_memory_is_shared(memory_type), wasm_memory_is_address64(memory_type));
-                            if(!configure_owner_addressing(rec, world.current_module(), out.memory_policy)) { exit_invalid_runtime_configuration(); }
+                            if(!configure_owner_addressing(rec, world.current_module(), rec.checks_memory_tags())) { exit_invalid_runtime_configuration(); }
                             report_mmap_owner(rec.memory, memory_type.limits, world.current_module(), memory_idx);
                         }
                     }

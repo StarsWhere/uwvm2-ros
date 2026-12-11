@@ -5,10 +5,12 @@
 (() => {
   const api = acquireVsCodeApi();
   const code = document.getElementById("code"), rail = document.getElementById("rail-rows"), body = document.getElementById("code-rows"),
-    space = document.getElementById("space"), tip = document.getElementById("hover");
+    space = document.getElementById("space"), tip = document.getElementById("hover"),
+    searchInput = document.getElementById("search"), searchCount = document.getElementById("search-count");
   let rows = [], state = {valid: false}, revision = 0, rowHeight = 20, charWidth = 8, base = 0, segment = 1;
   let points = new Map(), drawn = new Map(), selection = 0, anchor = 0, lastFollow, hoverSerial = 0, hoverTimer, pointer;
   let mnemonicWidth = 12, operandWidth = 8, maxColumns = 1, followExtent = 0, manualSaved = api.getState(), editorStyle = {};
+  let matches = [], matchSet = new Set(), matchCursor = -1;
   const post = message => api.postMessage({...message, revision});
   const element = (name, className, text) => { const node = document.createElement(name); if (className) node.className = className; if (text !== undefined) node.textContent = text; return node; };
   const canWrite = () => state.valid && state.permission === "full";
@@ -67,6 +69,7 @@
     const isNext = !isCurrent && !!state.next && state.next.line === row.line, marked = isCurrent || isNext;
     for (const node of [pair.text, pair.gutter]) {
       node.classList.toggle("current", isCurrent); node.classList.toggle("next", isNext);
+      node.classList.toggle("match", matchSet.has(index));
       node.classList.toggle("selected", index >= Math.min(anchor, selection) && index <= Math.max(anchor, selection));
     }
     pair.pc.hidden = !marked;
@@ -232,7 +235,35 @@
     if (low === rows.length || BigInt(rows[low].offset) !== target) { notice("That offset is not an instruction boundary in this function.", true); return; }
     notice(""); post({action:"navigate-line",line:low+2}); code.focus({preventScroll: true});
   });
+  function updateSearch(query, jumpFirst = false) {
+    matches = []; matchSet.clear(); matchCursor = -1;
+    const needle = String(query || "").trim().toLowerCase();
+    if (needle) {
+      rows.forEach((row, idx) => {
+        const hay = (row.address + " " + row.name + " " + (row.operands || "") + " " + (row.comment || "")).toLowerCase();
+        if (hay.includes(needle)) { matches.push(idx); matchSet.add(idx); }
+      });
+    }
+    if (searchCount) searchCount.textContent = needle ? (matches.length ? "1/" + matches.length : "0") : "";
+    if (jumpFirst && matches.length) { matchCursor = 0; go(matches[0], true); }
+    else draw();
+  }
+  if (searchInput) {
+    searchInput.addEventListener("input", () => updateSearch(searchInput.value, true));
+    searchInput.addEventListener("keydown", event => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!matches.length) return;
+        matchCursor = (matchCursor + (event.shiftKey ? -1 : 1) + matches.length) % matches.length;
+        if (searchCount) searchCount.textContent = (matchCursor + 1) + "/" + matches.length;
+        go(matches[matchCursor], true);
+      } else if (event.key === "Escape") {
+        searchInput.value = ""; updateSearch(""); code.focus({preventScroll: true});
+      }
+    });
+  }
   document.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && searchInput) { event.preventDefault(); searchInput.focus(); searchInput.select(); return; }
     if (event.target instanceof HTMLInputElement) return;
     if(event.altKey&&!event.ctrlKey&&!event.metaKey&&["ArrowLeft","ArrowRight"].includes(event.key)){
       event.preventDefault();event.stopPropagation();post({action:event.key==="ArrowLeft"?"navigate-back":"navigate-forward"});return;

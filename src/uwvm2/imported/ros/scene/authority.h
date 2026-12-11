@@ -14,6 +14,7 @@
 #pragma once
 #include "identifier.h"
 #include <uwvm2/utils/container/standard.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -277,20 +278,44 @@ namespace uwvm2::imported::ros::scene
     {
         friend class authority;
         std::unique_lock<std::recursive_mutex> lock;
-        std::array<grant const*,maximum_admission_claims> values{};
-        std::array<admission_claim,maximum_admission_claims> accepted{};
+        // Only the first count entries belong to a published lease. Each field
+        // in that prefix is written together after checking its exact claim.
+        struct accepted_claim
+        {
+            grant const* policy;
+            ::uwvm2::utils::container::std_string const* action;
+            handle capability;
+            std::uint64_t bytes;
+            bool grant_only,validation_only,cleanup_only;
+        };
+        std::array<accepted_claim,maximum_admission_claims> accepted;
         authority const* issuer{};
         caller admitted_caller{};
         std::thread::id native_thread{};
         std::size_t count{};
         bool charge_available{};
     public:
-        group_lease()=default;group_lease(group_lease const&)=delete;group_lease& operator=(group_lease const&)=delete;
-        group_lease(group_lease&&)=default;group_lease& operator=(group_lease&&)=default;
+        group_lease() noexcept {} // Leave the inactive tail untouched, including on value initialization.
+        group_lease(group_lease const&)=delete;group_lease& operator=(group_lease const&)=delete;
+        group_lease(group_lease&& other) noexcept { *this=std::move(other); }
+        group_lease& operator=(group_lease&& other) noexcept
+        {
+            if(this!=&other)
+            {
+                lock=std::move(other.lock);
+                issuer=std::exchange(other.issuer,nullptr);
+                admitted_caller=other.admitted_caller;
+                native_thread=other.native_thread;
+                count=std::exchange(other.count,0);
+                charge_available=std::exchange(other.charge_available,false);
+                std::copy_n(other.accepted.begin(),count,accepted.begin());
+            }
+            return *this;
+        }
         explicit operator bool() const noexcept;
         std::size_t size() const noexcept{return native_thread==std::this_thread::get_id()&&lock.owns_lock()?count:0;}
         grant const* specification(std::size_t index) const noexcept
-        {return index<size()?values[index]:nullptr;}
+        {return index<size()?accepted[index].policy:nullptr;}
         /** @brief Verify the exact ordered admission, including caller, costs and claim roles.
          * @details Action views refer to immutable grant-owned strings, never the
          * caller's temporary request storage. Current membership and every live
@@ -321,11 +346,13 @@ namespace uwvm2::imported::ros::scene
     class authority
     {
         friend class group_lease;
+        friend class broker;
         struct account
         {
             grant policy;bool revoked{};std::uint64_t calls{},bytes{},admissions{},refused{},open_handles{};
             std::chrono::steady_clock::time_point began{};
             std::uint64_t indexed_actions{};
+            ::uwvm2::utils::container::std_string const* last_allowed_action{};
             // Pre-reserved, one-shot guest reduction receipt; never a rate budget.
             caller revoker{};
             revocation_contract::receipt revocation{};
@@ -333,9 +360,12 @@ namespace uwvm2::imported::ros::scene
         mutable std::recursive_mutex mutex;
         ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,account,std::less<>> grants;
         ::uwvm2::utils::container::std_map<::uwvm2::utils::container::std_string,exposure,std::less<>> interfaces;
+        std::array<::uwvm2::utils::container::std_string const*,16> exposed_actions{};
         ::uwvm2::utils::container::std_set<caller> members;
         ::uwvm2::utils::container::std_set<caller> retired_members;
         ::uwvm2::utils::container::std_map<handle,account*> handles;
+        struct cached_handle {handle id{};account* value{};};
+        mutable std::array<cached_handle,4> recent_handles{};
         inline static std::atomic<handle> next{1};
         static constexpr auto artifact_offset=runtime_contract::operations.size();
         static constexpr auto output_offset=artifact_offset+artifact_contract::operations.size();
@@ -355,21 +385,57 @@ namespace uwvm2::imported::ros::scene
         ::pid_t revocation_process{::getpid()};
 #endif
         bool member(caller who) const noexcept{return !retired&&who.instance&&who.generation&&members.contains(who);}
+        // A cache hit supplies only the account lookup under the authority
+        // mutex. Membership, exposure, revocation, action and quota are live.
+        account* find_handle(handle id) const noexcept
+        {
+            auto& slot=recent_handles[id%recent_handles.size()];
+            if(slot.id==id)return slot.value;
+            auto found=handles.find(id);
+            if(found==handles.end())return nullptr;
+            slot={id,found->second};
+            return slot.value;
+        }
+        // The broker holds this lease on the invoking thread. A reentrant
+        // callback can still close its handle or retire the caller or grant.
+        error recheck_runtime(lease const& held,caller who,handle id,runtime_contract::operation action) const noexcept
+        {
+            if(!held.lock.owns_lock()||held.lock.mutex()!=&mutex||!member(who))return error::denied;
+            auto index=static_cast<std::size_t>(action);
+            if(index>=runtime_contract::operations.size())return error::unsupported;
+            auto bit=std::uint64_t{1}<<index;
+            if(!(indexed_exposure&bit))return error::denied;
+            auto* found=find_handle(id);
+            if(!found)return error::bad_handle;
+            return !found->revoked&&held.value==&found->policy&&(found->indexed_actions&bit)?error::success:error::denied;
+        }
         bool group_current(group_lease const& held) const noexcept
         {
             if(!member(held.admitted_caller))return false;
             for(std::size_t i{};i<held.count;++i)
             {
-                auto found=handles.find(held.accepted[i].capability);
-                if(found==handles.end()||found->second->revoked||&found->second->policy!=held.values[i])return false;
+                auto* found=find_handle(held.accepted[i].capability);
+                if(!found||found->revoked||&found->policy!=held.accepted[i].policy)return false;
             }
             return true;
         }
         exposure visible_locked(std::string_view action) const noexcept
         {auto i=interfaces.find(action);return i==interfaces.end()?exposure::hidden:i->second;}
+        // Only called with the mutex held after enrollment has frozen policy.
+        // Cache canonical map keys, never a view into a caller's action buffer.
+        ::uwvm2::utils::container::std_string const* allowed_action(std::string_view action) noexcept
+        {
+            auto& cached=exposed_actions[action.size()%exposed_actions.size()];
+            if(cached&&*cached==action)return cached;
+            auto rule=interfaces.find(action);
+            if(rule==interfaces.end()||rule->second!=exposure::allow)return nullptr;
+            return cached=std::addressof(rule->first);
+        }
         bool erase_handle(handle id)
         {
             auto i=handles.find(id);if(i==handles.end())return false;
+            auto& slot=recent_handles[id%recent_handles.size()];
+            if(slot.id==id)slot={};
             --i->second->open_handles;handles.erase(i);return true;
         }
         static void increment(std::uint64_t& value) noexcept{if(value!=UINT64_MAX)++value;}
@@ -385,13 +451,18 @@ namespace uwvm2::imported::ros::scene
         {
             output.release();std::unique_lock lock{mutex};
             if(!member(who))return error::denied;
+            [[maybe_unused]] ::uwvm2::utils::container::std_string const* selected{};
             if constexpr(Indexed){if(!action_bit||(indexed_exposure&action_bit)!=action_bit)return error::denied;}
-            else if(visible_locked(action)!=exposure::allow)return error::denied;
-            auto it=handles.find(id);if(it==handles.end())return error::bad_handle;
-            auto& state=*it->second;
+            else if(!(selected=allowed_action(action)))return error::denied;
+            auto* found=find_handle(id);if(!found)return error::bad_handle;
+            auto& state=*found;
             if(state.revoked)return error::denied;
             if constexpr(Indexed){if((state.indexed_actions&action_bit)!=action_bit)return error::denied;}
-            else if(!state.policy.actions.contains(action))return error::denied;
+            else if(state.last_allowed_action!=selected)
+            {
+                if(!state.policy.actions.contains(action))return error::denied;
+                state.last_allowed_action=selected;
+            }
             if(charge||check_budget)
             {
                 auto const& bounds=state.policy.limits;
@@ -436,9 +507,9 @@ namespace uwvm2::imported::ros::scene
             if(claims.empty()||claims.size()>maximum_admission_claims)return error::invalid;
             std::unique_lock lock{mutex};if(!member(who))return error::denied;
             struct pending_account
-            {account* state{};std::uint64_t work{},bytes{},calls{},transferred{};bool elapsed{};};
-            std::array<pending_account,maximum_admission_claims> pending{};
-            std::array<grant const*,maximum_admission_claims> policies{};std::size_t accounts{};
+            {account* state;std::uint64_t work,bytes,calls,transferred;bool elapsed;};
+            std::array<pending_account,maximum_admission_claims> pending;
+            std::size_t accounts{};
             bool timed{},cleanup{};
             for(std::size_t index{};index<claims.size();++index)
             {
@@ -446,17 +517,26 @@ namespace uwvm2::imported::ros::scene
                 if(claim.action=="artifact.publish")return error::unsupported;
                 if(claim.validation_only&&claim.bytes)return error::invalid;
                 if(claim.cleanup_only&&(claim.bytes||claim.grant_only||claim.validation_only||!cleanup_action(claim.action)))return error::invalid;
-                if(claim.grant_only?!grant_only_action(claim.action):visible_locked(claim.action)!=exposure::allow)return error::denied;
-                auto found=handles.find(claim.capability);if(found==handles.end())return error::bad_handle;
-                auto* state=found->second;
-                auto action=state->policy.actions.find(claim.action);
-                if(state->revoked||action==state->policy.actions.end())return error::denied;
-                policies[index]=&state->policy;
-                output.accepted[index]=claim;output.accepted[index].action=*action;
+                ::uwvm2::utils::container::std_string const* action{};
+                if(claim.grant_only)
+                {
+                    if(!grant_only_action(claim.action))return error::denied;
+                }
+                else if(!(action=allowed_action(claim.action)))return error::denied;
+                auto* state=find_handle(claim.capability);if(!state)return error::bad_handle;
+                if(state->revoked)return error::denied;
+                if(!action||action!=state->last_allowed_action)
+                {
+                    auto found=state->policy.actions.find(claim.action);
+                    if(found==state->policy.actions.end())return error::denied;
+                    if(action)state->last_allowed_action=action;
+                    else action=std::addressof(*found);
+                }
+                output.accepted[index]={&state->policy,action,claim.capability,claim.bytes,claim.grant_only,claim.validation_only,claim.cleanup_only};
                 if(claim.cleanup_only){cleanup=true;continue;}
                 if(claim.validation_only)continue;
                 std::size_t slot{};while(slot<accounts&&pending[slot].state!=state)++slot;
-                if(slot==accounts){pending[slot].state=state;++accounts;}
+                if(slot==accounts){pending[slot]={state,0,0,0,0,false};++accounts;}
                 auto& cost=pending[slot];
                 if(claim.bytes>UINT64_MAX-cost.bytes)return error::too_large;
                 cost.bytes+=claim.bytes;++cost.work;
@@ -484,7 +564,7 @@ namespace uwvm2::imported::ros::scene
                     state.admissions=cost.work>UINT64_MAX-state.admissions?UINT64_MAX:state.admissions+cost.work;
                 }
             }
-            output.values=policies;output.count=claims.size();output.issuer=this;output.admitted_caller=who;
+            output.count=claims.size();output.issuer=this;output.admitted_caller=who;
             output.native_thread=std::this_thread::get_id();output.charge_available=charge;
             output.lock=std::move(lock);return error::success;
         }
@@ -583,7 +663,9 @@ namespace uwvm2::imported::ros::scene
         /** @brief Enroll one trusted runtime generation without inheriting old policies. */
         error enroll(caller who)
         {
-            std::lock_guard lock{mutex};if(retired||!who.instance||!who.generation||retired_members.contains(who))return error::denied;
+            std::lock_guard lock{mutex};if(retired||!who.instance||!who.generation)return error::denied;
+            if(members.contains(who))return error::success;
+            if(retired_members.contains(who))return error::denied;
             members.insert(who);frozen=true;return error::success;
         }
         exposure visible(std::string_view action)
@@ -687,9 +769,9 @@ namespace uwvm2::imported::ros::scene
         error dependency(caller who,handle id,std::string_view action,lease& output)
         {
             output.release();std::unique_lock lock{mutex};if(!member(who))return error::denied;
-            auto it=handles.find(id);if(it==handles.end())return error::bad_handle;
-            if(it->second->revoked||!it->second->policy.actions.contains(action))return error::denied;
-            output.value=&it->second->policy;output.lock=std::move(lock);return error::success;
+            auto* found=find_handle(id);if(!found)return error::bad_handle;
+            if(found->revoked||!found->policy.actions.contains(action))return error::denied;
+            output.value=&found->policy;output.lock=std::move(lock);return error::success;
         }
         /** @brief Close a capability handle only; persistent resource lifetime is explicit. */
         error close(caller who,handle id)
@@ -801,9 +883,77 @@ namespace uwvm2::imported::ros::scene
                 catch(std::bad_alloc const&){retired=true;}
             }
         }
+        struct checkpoint_handle_record { handle id{}; ::uwvm2::utils::container::std_string alias{}; };
+        struct checkpoint_grant_record
+        {
+            ::uwvm2::utils::container::std_string alias{}, resource{}, binding{};
+            purpose kind{};
+            bool revoked{}, limited_calls{}, limited_bytes{}, uncertain{};
+            std::uint64_t calls_limit{}, bytes_limit{}, window_ns{}, calls_used{}, bytes_used{}, admissions{}, refused{}, open_handles{};
+        };
+        bool copy_checkpoint_state(::uwvm2::utils::container::std_vector<checkpoint_grant_record>& out_grants,
+                                   ::uwvm2::utils::container::std_vector<checkpoint_handle_record>& out_handles) const
+        {
+            std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock()||retired)return false;
+            out_grants.clear();out_handles.clear();
+            out_grants.reserve(grants.size());out_handles.reserve(handles.size());
+            for(auto const& [alias,a]:grants)
+            {
+                if(alias.empty()||a.open_handles>UINT32_MAX)return false;
+                out_grants.push_back({alias,a.policy.resource,a.policy.binding,a.policy.kind,a.revoked,
+                    a.policy.limits.calls.has_value(),a.policy.limits.bytes.has_value(),a.policy.limits.uncertain,
+                    a.policy.limits.calls.value_or(0),a.policy.limits.bytes.value_or(0),
+                    static_cast<std::uint64_t>(a.policy.limits.window.count()),
+                    a.calls,a.bytes,a.admissions,a.refused,a.open_handles});
+            }
+            for(auto const& [id,acct]:handles)
+            {
+                if(!id||id>UINT32_MAX||!acct)return false;
+                out_handles.push_back({id,acct->policy.alias});
+            }
+            return true;
+        }
+        bool rebind_principals(std::span<std::pair<caller,caller> const> mapping,
+                               std::span<handle const>* retain_handles=nullptr)
+        {
+            std::lock_guard lock{mutex};
+            if(retired)return false;
+            ::uwvm2::utils::container::std_set<caller> next_members,next_retired;
+            for(auto const& m:members)
+            {
+                caller mapped=m;
+                for(auto const& [from,to]:mapping)if(from.instance==m.instance&&from.generation==m.generation){mapped=to;break;}
+                next_members.insert(mapped);
+            }
+            for(auto const& m:retired_members)
+            {
+                caller mapped=m;
+                for(auto const& [from,to]:mapping)if(from.instance==m.instance&&from.generation==m.generation){mapped=to;break;}
+                next_retired.insert(mapped);
+            }
+            for(auto& [alias,acct]:grants)
+            {
+                (void)alias;
+                if(acct.revoker.instance)
+                    for(auto const& [from,to]:mapping)
+                        if(from.instance==acct.revoker.instance&&from.generation==acct.revoker.generation)
+                        {acct.revoker=to;break;}
+            }
+            if(retain_handles)
+            {
+                ::uwvm2::utils::container::std_set<handle> keep(retain_handles->begin(),retain_handles->end());
+                for(auto it=handles.begin();it!=handles.end();)
+                {
+                    if(!keep.contains(it->first)){--it->second->open_handles;it=handles.erase(it);}
+                    else ++it;
+                }
+            }
+            members.swap(next_members);retired_members.swap(next_retired);
+            return true;
+        }
         template<typename Retire> void retire(Retire&& retire_resources)
         {
-            std::lock_guard lock{mutex};retired=true;members.clear();handles.clear();
+            std::lock_guard lock{mutex};retired=true;members.clear();handles.clear();recent_handles={};
             for(auto& [alias,a]:grants)a.open_handles=0;
             retire_resources();
         }
@@ -873,7 +1023,7 @@ namespace uwvm2::imported::ros::scene
         for(std::size_t i{};i<count;++i)
         {
             auto const& expected=claims[i];auto const& actual=accepted[i];
-            if(expected.capability!=actual.capability||expected.action!=actual.action||expected.bytes!=actual.bytes||
+            if(expected.capability!=actual.capability||expected.action!=*actual.action||expected.bytes!=actual.bytes||
                expected.grant_only!=actual.grant_only||expected.validation_only!=actual.validation_only||expected.cleanup_only!=actual.cleanup_only)return false;
         }
         return true;

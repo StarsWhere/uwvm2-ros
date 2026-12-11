@@ -2,17 +2,19 @@
 
 [English](wasm-module-policy.md)
 
-在 `--run` 前指定宿主选项。主模块和预加载模块在解析声明前按“内置默认值 → 全局 → 组 → 单模块”逐项覆盖。参数在命令行中的顺序不影响结果。验证、初始化和重新编译都使用该模块已解析的配置。
+在 `--run` 前指定宿主选项。主模块和预加载模块在解析声明前应用全局默认值，再应用所属组或单模块的覆盖设置。验证、初始化和重新编译都使用该模块已解析的配置。
 
 | 命令 | 参数 |
 | --- | --- |
 | `--wasm-policy-global` | `键 值` |
+| `--wasm-policy-global-add-module` | `模块` |
 | `--wasm-policy-group` | `组 键 值` |
 | `--wasm-policy-group-add-module` | `组 模块` |
 | `--wasm-policy-single` | `模块 键 值` |
 | `--wasm-policy-memory-backend` | `模块 本地定义索引 后端` |
+| `--wasm-policy-memory` | `模块 内存索引 runtime.memtag 模式` |
 
-模块名使用最终注册名，优先取启动时显式指定的主模块或预加载别名，再取 Wasm 名称节，最后使用传入的文件名。每组须有设置且至少有一个已加载成员。每个模块最多加入一个组，也可有单模块设置。未知模块、空组、重复绑定和同一层的重复键会报错。
+模块名使用最终注册名，优先取启动时显式指定的主模块或预加载别名，再取 Wasm 名称节，最后使用传入的文件名。每组须有设置且至少有一个已加载成员。一个模块可显式绑定到全局作用域、一个组或单模块作用域。未知模块、空组、重复绑定和同一层的重复键会报错。
 
 ## 解析器
 
@@ -59,7 +61,7 @@ DEV 函数替换、签名更新和检查点恢复按每个模块最终生效的�
 | `init.element-expressions` | 一个模块所有元素段中的表达式项总数。进程默认上限为 1,048,576；索引形式使用解析器已持有的存储。 |
 | `init.allocation-bytes` | 每个本地定义的内存或表允许申请的初始字节数，受进程 `initializer allocation-bytes` 上限约束。定义模块的策略也适用于恢复时重建的长度。 |
 | `runtime.memory-pages` | `MIN` 或 `MIN:MAX`，单位为该内存定义的 Wasm 页。页数为宿主 `size_t` 可表示的非负十进制整数，且 `MAX >= MIN`。 |
-| `runtime.memtag` | `checked`、`unchecked` 设置模块访存检查。`on`、`no` 设置模块所定义的 WasmMTE 内存的标签存储默认值。默认启用存储，并对启用存储的内存执行隐式检查。 |
+| `runtime.memtag` | `checked` 启用标签比较，`unchecked` 保留标签存储和显式标签操作，`no` 关闭标签存储和比较。默认为 `checked`。 |
 | `runtime.memtag-backend` | `auto`（默认）、`software`、`arm-mte`、`x86-mtt`，用于该模块定义的带标签内存。 |
 | `runtime.interpreter.loop-unwind`、`runtime.interpreter.delay-local`、`runtime.interpreter.instruction-reorder` | 用 `on` 或 `off` 控制已编入解释器的对应优化。 |
 | `runtime.interpreter.loop-unwind-max-size` | 允许展开的循环体最大 Wasm 字节数，非负十进制整数。 |
@@ -75,17 +77,15 @@ uwvm2-ros \
   --wasm-policy-group sensors parser.custom-page-sizes on \
   --wasm-policy-group sensors init.local-defined-memories 2 \
   --wasm-policy-group-add-module sensors camera \
-  --wasm-policy-single camera runtime.memtag unchecked \
+  --wasm-policy-memory camera 0 runtime.memtag unchecked \
   --wasm-policy-memory-backend camera 0 software \
   --wasm-preload-library camera.wasm camera \
   --run app.wasm
 ```
 
-上例要求 `camera` 在本地定义索引零处声明 MTE 内存。索引排除所有导入内存。单内存后端优先于所有者模块默认值，所有导入别名共用该所有者的后端、标签位域与分配状态。`camera` 跳过普通访问的标签比较，仍执行地址掩码、边界检查、显式标签操作和清零。其他模块访问同一内存时可以开启比较。
+后端选项使用本地定义索引，模式选项使用模块内存索引，导入排在本地定义之前。上例中，如果 `camera` 没有导入内存，两个索引零指向同一内存。导入别名共用所有者的后端、标签位域与分配状态。`camera` 跳过普通访问的标签比较，仍执行地址掩码、边界检查、显式标签操作和清零。其他模块访问同一内存时可以开启比较。
 
-`--wasm-policy-memory camera 0 runtime.memtag no` 关闭这一内存定义的标签存储。用 `on` 可以覆盖继承的 `no`。全局、组和单模块设置的存储默认值仅应用于匹配模块的本地定义，单内存设置优先。导入与重导出沿用最终定义者的存储策略。
-
-每个作用域可以同时指定一项存储策略和一项访问策略。初始化器解析导入后，遇到显式 `checked` 或 `unchecked` 指向最终为 `no` 的内存会拒绝启动。隐式检查只作用于启用标签存储的内存。其他内存可以在同一进程内使用显式访问策略。
+单内存模式优先于模块的解析结果。初始化器将导入与重导出解析到定义内存。关闭标签存储时，指向该定义的每个内存引用都须选择 `no`。软件标签存储可以同时服务于 `checked` 与 `unchecked` 的访问方。
 
 WasmMTE 至少需要四位 ADM。新建软件内存的标签占指针最高四位。完整快照记录客体标签位置，恢复时，软件和 Arm 硬件均保留 ADM 忽略区内原有的连续四位。例如，memory64 忽略 16 位时，保存的标签起点可以是第 48 至 60 位。
 
@@ -99,7 +99,6 @@ WasmMTE 至少需要四位 ADM。新建软件内存的标签占指针最高四�
 uwvm2-ros \
   --wasm-policy-global runtime.memory-pages 1:4 \
   --wasm-policy-group sensors runtime.memory-pages 2:8 \
-  --wasm-policy-group-add-module sensors camera \
   --wasm-policy-group-add-module sensors lidar \
   --wasm-policy-single camera runtime.memory-pages 3:6 \
   --wasm-set-memory-limit camera 1 4 5 \

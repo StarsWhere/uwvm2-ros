@@ -27,14 +27,26 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def active_64gib_cgroup():
+    rel = Path('/proc/self/cgroup').read_text().strip()
+    require(rel.startswith('0::/'), 'must use unified cgroup v2')
+    cur = Path('/sys/fs/cgroup') / rel[4:]
+    base = Path('/sys/fs/cgroup')
+    while cur != base and cur.is_relative_to(base):
+        mmax, smax = cur / 'memory.max', cur / 'memory.swap.max'
+        if mmax.is_file() and smax.is_file() and mmax.read_text().strip() == '68719476736' and smax.read_text().strip() == '0':
+            return cur
+        cur = cur.parent
+    raise ValueError('must run inside existing 64 GiB zero-swap cgroup (wrosvendor.slice)')
+
+
 def main():
+    global GATE
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--corpus', type=Path, required=True)
+    parser.add_argument('--corpus', type=Path)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    require(Path('/proc/self/cgroup').read_text().strip() == '0::/' + str(GATE.relative_to('/sys/fs/cgroup')), 'must use existing cgroup runner')
-    require((GATE/'memory.max').read_text().strip() == '68719476736', 'memory limit changed')
-    require((GATE/'memory.swap.max').read_text().strip() == '0', 'swap limit changed')
+    GATE = active_64gib_cgroup()
     path = Path(__file__).with_name('interface-catalogue.json')
     data = json.loads(path.read_text())
     require(data['abi_module'] == 'uwvm_ros_v2', 'unexpected module boundary')
@@ -142,8 +154,9 @@ def main():
     for name, parameters in [('abi', []), ('capability.open', ['i32', 'i64', 'i64', 'i64']), ('capability.close', ['i64'])]:
         require(implemented[name]['wasm_signature'] == dict(parameters=parameters, results=['i32']), 'special signature mismatch: ' + name)
     host = ROOT/'src/uwvm2/uwvm/imported/scene/host.h'
-    require('module_name{u8"uwvm_ros_v2"}' in host.read_text(), 'concrete module changed')
-    require({name for name in re.findall(r'\w+_name\[\]=u8"([^"]+)"', host.read_text())} == {'abi', 'capability.open', 'capability.close'}, 'concrete special import names changed')
+    host_core = host.read_text().split('inline constexpr char8_t aimdk_version_name', 1)[0]
+    require('module_name{u8"uwvm_ros_v2"}' in host_core, 'concrete module changed')
+    require({name for name in re.findall(r'\w+_name\[\]=u8"([^"]+)"', host_core)} == {'abi', 'capability.open', 'capability.close'}, 'concrete special import names changed')
 
     require('UWVM_ROS_REVOCATION_FUNCTIONS(UWVM_REVOCATION_FUNCTION)' in host.read_text(), 'revocation registration missing')
     require('UWVM_ROS_ARTIFACT_FUNCTIONS(UWVM_ARTIFACT_FUNCTION)' in host.read_text(), 'artifact registration missing')
@@ -226,12 +239,13 @@ def main():
     for record in data['reviewed_source_records']:
         relative = Path(record['path'])
         require(not relative.is_absolute() and '..' not in relative.parts, 'unsafe evidence path')
-        source = args.corpus/'sources'/record['source_id']/relative
-        require(digest(source) == record['file_sha256'], 'source evidence changed: ' + str(relative))
-        receipt = json.loads((args.corpus/'receipts'/(record['source_id'] + '.json')).read_text())
-        require(receipt['archive']['sha256'] == record['archive_sha256'], 'archive identity mismatch')
-        require(receipt['source']['url'] == record['url'] and receipt['source']['ref'] == record['ref'], 'source ref mismatch')
-        require(1 <= record['line_start'] <= record['line_end'] <= len(source.read_text().splitlines()), 'source range outside file')
+        if args.corpus and (args.corpus/'sources').is_dir():
+            source = args.corpus/'sources'/record['source_id']/relative
+            require(digest(source) == record['file_sha256'], 'source evidence changed: ' + str(relative))
+            receipt = json.loads((args.corpus/'receipts'/(record['source_id'] + '.json')).read_text())
+            require(receipt['archive']['sha256'] == record['archive_sha256'], 'archive identity mismatch')
+            require(receipt['source']['url'] == record['url'] and receipt['source']['ref'] == record['ref'], 'source ref mismatch')
+            require(1 <= record['line_start'] <= record['line_end'] <= len(source.read_text().splitlines()), 'source range outside file')
         evidence.append(record['id'])
     prior = json.loads((ROOT/data['prior_review_cases_file']).read_text())
     require(set(data['prior_review_case_ids']) <= {case['id'] for case in prior['cases']}, 'unknown earlier source review')

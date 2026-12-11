@@ -147,6 +147,15 @@ def success_guest(operations, width, memory):
     g.call('guard.take', caps['signal'], [guard])
     g.equal(g.word(512), 2)
     g.call('guard.take', caps['signal'], [guard], expected=11)
+    # An empty span may name the first byte past the mapped data. A nonempty
+    # result at that address must fail until memory grows without losing a signal.
+    g.call('guard.trigger', caps['signal'], [guard], output=65537, capacity=0, expected=22)
+    g.call('guard.trigger', caps['signal'], [guard], output=65536, capacity=0)
+    g.call('guard.take', caps['signal'], [guard], output=65536, capacity=8, expected=22)
+    g.check(f'i{width}.const 1 memory.grow $work i{width}.const 1 i{width}.ne')
+    g.call('guard.take', caps['signal'], [guard], output=65536, length=65544, capacity=8)
+    g.equal(g.word(65536), 1)
+    g.equal(g.word(65544), 8)
     g.call('clock.create', caps['time'], [0], expected=13)
     g.call('clock.create', caps['time'], [2])
     clock = g.save('clock')

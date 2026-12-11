@@ -206,6 +206,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
             return ::uwvm2::imported::wasi::wasip1::abi::errno_t::eio;
         }
 
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+        if((static_cast<unsigned>(flags) & ~31u) != 0u) [[unlikely]]
+        { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::einval; }
+        if(curr_fd.wasi_fd.ptr->checkpoint_stdio_index >= 0 ||
+           curr_fd.wasi_fd.ptr->wasi_fd_storage.type == ::uwvm2::imported::wasi::wasip1::fd_manager::wasi_fd_type_e::file_observer) [[unlikely]]
+        { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::enotsup; }
+#endif
+
         switch(curr_fd.wasi_fd.ptr->wasi_fd_storage.type)
         {
             [[unlikely]] case ::uwvm2::imported::wasi::wasip1::fd_manager::wasi_fd_type_e::null:

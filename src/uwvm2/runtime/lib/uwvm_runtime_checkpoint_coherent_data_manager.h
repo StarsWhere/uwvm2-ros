@@ -992,13 +992,18 @@ extern "C++"
                         // Same stopped cohort / closed host / root transaction as
                         // the Wasm graph and WASI capsules. No later resource lookup
                         // during serialization may upgrade this detached DATA.
-#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2)
-                        unsigned ros_required{};
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+                        unsigned ros_required{},rosv2_required{};
                         for(auto const& object:census.snapshot.objects)
+                        {
                             if(object.kind==cp::object_kind::host_resource && object.flags==3u &&
                                object.words[0u]==cp::builtin_ros_v1_binding_kind)
                                 ros_required|=object.words[1u]<=2u?1u:2u;
-                        if(complete_requested->include_wasip1 && ros_required)
+                            else if(object.kind==cp::object_kind::host_resource && object.flags==3u &&
+                                    object.words[0u]==cp::builtin_ros_v2_binding_kind)
+                                rosv2_required|=4u;
+                        }
+                        if(complete_requested->include_wasip1 && (ros_required || rosv2_required))
                         {
                             namespace ros=::uwvm2::imported::ros::checkpoint;
                             ::uwvm2::utils::container::std_vector<ros::source_member> members;
@@ -1011,9 +1016,18 @@ extern "C++"
                                 members.push_back({module.runtime_module,epoch,id,
                                     {reinterpret_cast<char const*>(file->module_name.data()),file->module_name.size()},module.ros_authority_retired});
                             }
-                            auto capture=ros::capture_hook.load(::std::memory_order_acquire);
-                            if(!capture || capture(members,complete_requested->recording_id,ros_required,complete_observation->ros_environments)!=ros::status::ready)
-                            {complete_observation->data_error=cp::error::unavailable_capability;out.observation=status::invalid_typed_data;return;}
+                            if(ros_required)
+                            {
+                                auto capture=ros::capture_hook.load(::std::memory_order_acquire);
+                                if(!capture || capture(members,complete_requested->recording_id,ros_required,complete_observation->ros_environments)!=ros::status::ready)
+                                {complete_observation->data_error=cp::error::unavailable_capability;out.observation=status::invalid_typed_data;return;}
+                            }
+                            if(rosv2_required)
+                            {
+                                auto capture_scene=ros::capture_scene_hook.load(::std::memory_order_acquire);
+                                if(!capture_scene || capture_scene(members,complete_requested->recording_id,rosv2_required,complete_observation->ros_environments)!=ros::status::ready)
+                                {complete_observation->data_error=cp::error::unavailable_capability;out.observation=status::invalid_typed_data;return;}
+                            }
                         }
 #endif
                         ::std::shared_ptr<runtime_checkpoint_replay_session> pending_journal{};

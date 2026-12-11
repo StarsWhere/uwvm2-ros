@@ -11,13 +11,14 @@
     if constexpr(sizeof(void*) == 4u) { if(!region) { return nullptr; } }
     // The private child selects its native target after initial IR admission.
     // Instrumented builds retain byte atomics visible to the JIT TSan pass.
-    if(type == nullptr || !type->isIntegerTy()) { return nullptr; }
+    if(type == nullptr) { return nullptr; }
     char const* instruction{};
+    char const* constraints{};
 #if defined(__AARCH64EL__)
     // Only ordinary Linux user data inside the pinned reader region is
     // admitted here. Q addresses the exact checked byte span through one
     // base register. Atomic opcodes and physical MTE keep their own paths.
-    if(!region) { return nullptr; }
+    if(!region || !type->isIntegerTy()) { return nullptr; }
     switch(type->getIntegerBitWidth())
     {
         case 16u: instruction = store ? "strh ${1:w}, $0" : "ldrh ${0:w}, $1"; break;
@@ -25,18 +26,29 @@
         case 64u: instruction = store ? "str ${1:x}, $0" : "ldr ${0:x}, $1"; break;
         default: return nullptr;
     }
-    char const* constraints{store ? "=*Q,r,~{memory}" : "=r,*Q,~{memory}"};
+    constraints = store ? "=*Q,r,~{memory}" : "=r,*Q";
 #else
-    switch(type->getIntegerBitWidth())
+    if(auto* vec{::llvm::dyn_cast<::llvm::FixedVectorType>(type)})
     {
-        case 16u: instruction = "movw $1, $0"; break;
-        case 32u: instruction = "movl $1, $0"; break;
-        case 64u:
-            if constexpr(sizeof(void*) != 8u) { return nullptr; }
-            instruction = "movq $1, $0"; break;
-        default: return nullptr;
+        if constexpr(sizeof(void*) != 8u) { return nullptr; }
+        if(!region || !vec->getElementType()->isIntegerTy(8u) || vec->getNumElements() != 16u) { return nullptr; }
+        instruction = "movups $1, $0";
+        constraints = store ? "=*m,x,~{memory}" : "=x,*m";
     }
-    char const* constraints{store ? "=*m,r,~{memory}" : "=r,*m,~{memory}"};
+    else if(type->isIntegerTy())
+    {
+        switch(type->getIntegerBitWidth())
+        {
+            case 16u: instruction = "movw $1, $0"; break;
+            case 32u: instruction = "movl $1, $0"; break;
+            case 64u:
+                if constexpr(sizeof(void*) != 8u) { return nullptr; }
+                instruction = "movq $1, $0"; break;
+            default: return nullptr;
+        }
+        constraints = store ? "=*m,r,~{memory}" : "=r,*m";
+    }
+    else { return nullptr; }
 #endif
     auto& context{type->getContext()};
     auto* pointer{::llvm::PointerType::getUnqual(context)};
@@ -60,6 +72,7 @@
                       : builder.CreateCall(move->getFunctionType(), move, {pointer}, "threaded.plain.load")};
     call->addParamAttr(0u, ::llvm::Attribute::get(builder.getContext(), ::llvm::Attribute::ElementType, type));
     call->setDoesNotThrow();
+    if(stored == nullptr) { call->setOnlyReadsMemory(); }
     return call;
 }
 

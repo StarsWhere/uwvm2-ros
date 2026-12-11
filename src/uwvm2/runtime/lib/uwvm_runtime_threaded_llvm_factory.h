@@ -171,16 +171,19 @@
                         // a local definition in this source. The actual parent
                         // pins its mmap base. Growth prepares the shadow before
                         // publishing the acquired data length; restore drains the group.
+                        bool uniform_checks{};
+                        if(!module.has_uniform_tagged_memory_checks(uniform_checks))return {{},status::unsupported_shape};
                         bool const serial=lowering && lowering->allow_shared_scalars &&
                             data->world_->admission().initial_worker_only() && data->world_->kind_==world_type::storage_kind::actual_parent &&
-                            !module.memory_policy.check_tags() && tags.stable_address() && !tags.hardware_selected() &&
+                            !uniform_checks && tags.stable_address() && !tags.hardware_selected() &&
                             tags.ignored_bits() && tags.tag_data() && tags.maximum_memory_bytes()<=tags.address_mask()+1u &&
                             info.stable_memory_length_p->load(::std::memory_order_acquire)<=tags.prepared_memory_bytes();
                         if(serial)lowering->shared_scalars=true;
                         auto const count=tags.maximum_memory_bytes()/16u+(tags.maximum_memory_bytes()%16u!=0u);
                         if(count>SIZE_MAX/sizeof(::std::atomic<::std::uint8_t>)||
-                           !forbid_memtag_span(reinterpret_cast<::std::uintptr_t>(info.stable_memory_begin),info.stable_memory_reserved_span_bytes,
-                               serial ? address(info.memory_p) : 0u)||
+                           ((uniform_checks || tags.hardware_selected()) &&
+                            !forbid_memtag_span(reinterpret_cast<::std::uintptr_t>(info.stable_memory_begin),info.stable_memory_reserved_span_bytes,
+                                serial ? address(info.memory_p) : 0u))||
                            !forbid_memtag_span(reinterpret_cast<::std::uintptr_t>(tags.tag_data()),static_cast<::std::size_t>(count)*sizeof(::std::atomic<::std::uint8_t>)))
                             return {{},status::unsupported_shape};
                     }
@@ -297,9 +300,11 @@
                 auto const& ir_limits=llvm_limits.ir;
                 auto const cache_limit=relocatable?cache->limit:0u;
                 bounded_object_stream key{cache_limit},output{data->code_limit_};
+                bool module_uniform_checks{};
+                if(!module.has_uniform_tagged_memory_checks(module_uniform_checks))return {{},status::unsupported_shape};
                 object_scope const scope{&data->world_->admission(),file,data->world_->source_module_id(),
                     ir_limits.instructions,ir_limits.blocks,llvm_limits.relocations,policy.pipeline,policy.codegen_opt_level,
-                    lowering && lowering->allow_shared_scalars,module.memory_policy.check_tags(),adm16};
+                    lowering && lowering->allow_shared_scalars,module_uniform_checks,adm16};
                 prepared_object const* hit{};
                 ::uwvm2::utils::container::std_unique_ptr<prepared_object> fresh;
                 compile::llvm_jit_module_storage_t ir{};
@@ -342,7 +347,8 @@
                     auto validation=emit::build_runtime_validation_module(module);
                     compile::compile_option options{};options.curr_wasm_id=module_index;options.compiler_registry=nullptr; // private cold scope authenticates the exact single module
                     options.compilation_mode=compile::llvm_jit_compilation_mode::full;
-                    options.execute_memtag=module.memory_policy.check_tags();
+                    options.execute_memtag=module_uniform_checks;
+                    options.use_module_memory_policy=true;
                     options.validator_feature_parameter=data->world_->feature_parameter(module_index);options.verify_llvm_jit_ir=true;
                     options.emit_call_stack_frames=false;options.emit_unwind_call_stack_frames=false;
                     options.emit_precise_gc_root_frames=false;options.emit_debug_safe_points=false;

@@ -33,40 +33,70 @@ def row(name, category, **facts):
 
 def generate(source, sdk=None):
     rows = [row(f"{family}/{name}", family) for family, names in FAMILIES.items() for name in names]
+    catalogue_path = source / "tools/ros_scene/interface-catalogue.json"
+    catalogue = json.loads(catalogue_path.read_text())
+    module = catalogue["abi_module"]
+    registered = [op["name"] for op in catalogue["operations"] if op["implementation"] == "registered_local"]
+    if module != "uwvm_ros_v2" or not registered or len(registered) != len(set(registered)):
+        raise ValueError("invalid registered ROSv2 interface catalogue")
+    ros_cases = ["positive-native-witness", "denied", "malformed", "stale-or-revoked", "deadline-and-concurrency"]
+    catalogue_hash = sha(catalogue_path)
+    for name in registered:
+        rows.append(row(f"ros/{module}/{name}", "ros-import", namespace=module, export=name,
+                        source=str(catalogue_path.relative_to(source)), source_sha256=catalogue_hash,
+                        required_cases=ros_cases))
     ros_path = source / "src/uwvm2/uwvm/imported/ros/host.h"
     ros = ros_path.read_text()
-    names = dict(re.findall(r'char8_t\s+(\w+)\[\]\s*=\s*u8"([^"\n]+)"', ros))
-    modules = re.findall(r'module_name\s*\{u8"(uwvm_ros[^"\n]+)"\};(.*?)\n\s*};', ros, re.S)
-    if len(modules) != 7:
-        raise ValueError("public ROS namespace inventory changed; review inventory extraction")
+    names = dict(re.findall(r'\b(\w+)\[\]\s*=\s*u8"([^"\n]+)"', ros))
+    modules = re.findall(r'module_name\s*\{u8"([^"\n]+)"\};(.*?)\n\s*};', ros, re.S)
+    if {module for module, _ in modules} != set(catalogue["deprecated_modules"]):
+        raise ValueError("legacy ROS namespaces differ from the published catalogue")
+    ros_hash = sha(ros_path)
     for module, body in modules:
-        exports = re.findall(r'wrapper::(\w+_name)', body)
+        exports = re.findall(r'(?:wrapper::(\w+_name)|portable_names::(\w+))', body)
+        exports = [wrapper or portable for wrapper, portable in exports]
         if not exports or any(name not in names for name in exports):
             raise ValueError("public ROS export extraction incomplete: " + module)
         for name in exports:
             rows.append(row("ros/" + module + "/" + names[name], "ros-import", namespace=module, export=names[name],
-                            source=str(ros_path.relative_to(source)), source_sha256=sha(ros_path),
-                            required_cases=["positive-native-witness", "denied", "malformed", "stale-or-revoked", "deadline-and-concurrency"]))
+                            source=str(ros_path.relative_to(source)), source_sha256=ros_hash,
+                            deprecated=True, required_cases=ros_cases))
     wasi_path = source / "src/uwvm2/uwvm/imported/wasi/wasip1/local_imported/define.h"
     wasi = wasi_path.read_text()
     aliases = dict(re.findall(r'char8_t\s+name_(\w+)\[\]\s*=\s*u8"([^"\n]+)"', wasi))
     wasi_modules = re.findall(r'module_name\s*\{u8"([^"\n]+)"\};(.*?)\n\s*};', wasi, re.S)
     if not wasi_modules:
         raise ValueError("public WASI namespace extraction empty")
+    wasi_hash = sha(wasi_path)
     for module, body in wasi_modules:
-        exports = re.findall(r'details::(\w+)', body)
-        if not exports or any(name not in aliases for name in exports):
+        # The conditional socket wrapper binds the same public name on either branch.
+        body = re.sub(r'details::wasip1_local_imported_function<[^;]*?,\s*details::name_(\w+)>',
+                      r'details::\1', body)
+        exports = list(dict.fromkeys(re.findall(r'details::(\w+)', body)))
+        if not exports or set(exports) != set(aliases):
             raise ValueError("public WASI export extraction incomplete: " + module)
         for name in exports:
             rows.append(row("wasi/" + module + "/" + aliases[name], "wasi-import", namespace=module, export=aliases[name],
-                            source=str(wasi_path.relative_to(source)), source_sha256=sha(wasi_path),
+                            source=str(wasi_path.relative_to(source)), source_sha256=wasi_hash,
                             required_cases=["positive", "denied", "pointer-and-length-boundaries", "rights-and-lifetime", "host-error-mapping"]))
     # Preview 2/3 paths or platform names alone cannot establish a component implementation.
     for preview in ("preview2", "preview3"):
         rows.append(row("wasi/" + preview + "/implementation-audit", "wasi-component",
                         required_cases=["component-parser", "canonical-abi", "interface-inventory", "real-component-execution"],
                         note="Audit implemented scope first; unsupported interfaces remain NOT_IMPLEMENTED, not skipped passes."))
-    if sdk is not None:
+    if sdk is not None and (sdk / "include/u2rosv2/universal").is_dir():
+        bindings = sdk / "include/u2rosv2/universal"
+        languages = sorted(path for path in bindings.iterdir() if path.is_dir())
+        if not languages:
+            raise ValueError("SDK v2 universal binding inventory is empty")
+        for language in languages:
+            if not any(path.is_file() for path in language.rglob("*")):
+                raise ValueError("empty SDK v2 binding directory: " + str(language))
+            rows.append(row("sdk/v2/" + language.name, "sdk-language", language=language.name,
+                            namespace=catalogue["abi_module"], binding_path=str(language.relative_to(sdk)),
+                            required_cases=["real-language-source", "producer-identity", "link-and-load",
+                                            "guest-run", "deny-and-revoke"]))
+    elif sdk is not None:
         adapter = sdk / "tools/xmake/language_adapter.lua"
         text = adapter.read_text()
         languages = {"c", "cpp"} | set(re.findall(r'\b(\w+)\s*=\s*"tools/language/', text)) | set(re.findall(r'\b(\w+)\s*=\s*true', text))

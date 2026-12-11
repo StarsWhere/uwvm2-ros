@@ -117,7 +117,7 @@
             if(memories_.size()!=1u || memories_[0]->memtag_shadow.ignored_bits()!=16u ||
                world_->shared_memories_.size()!=1u || module_->imported_memory_vec_storage.size()!=1u ||
                !module_->local_defined_memory_vec_storage.empty() ||
-               mt::asynchronous_requested() || mt::hardware_checked_access_requested() || mt::logging_requested())return false;
+               mt::deferred_asynchronous_requested() || mt::hardware_checked_access_requested() || mt::logging_requested())return false;
             auto const* record=world_->shared_memories_[0];
             auto const* memory=memories_[0];
             auto const& imported=st::runtime_memory_type(*module_,0u);

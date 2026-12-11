@@ -53,7 +53,7 @@
             if(next_commit>mapped_reservation_bytes || base>UINTPTR_MAX-next_commit)return result;
             if(delta==0u){result.status=phase::success;return result;}
             ::uwvm2::utils::allocator::resource::resize_transaction<::uwvm2::utils::allocator::resource::pool::memory>
-                allocation_change{allocation_charge,next};
+                allocation_change{allocation_charge,next_commit};
             if(!allocation_change){result.status=phase::limit;return result;}
             if(memtag_shadow.ignored_bits())
             {

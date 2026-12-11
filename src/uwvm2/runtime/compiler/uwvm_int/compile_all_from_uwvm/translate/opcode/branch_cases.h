@@ -273,7 +273,7 @@ case wasm1_code::br:
 #if defined(UWVM_ENABLE_UWVM_INT_HEAVY_COMBINE_OPS) && defined(UWVM_ENABLE_UWVM_INT_EXTRA_HEAVY_COMBINE_OPS)
             // Extra-heavy: mega-fuse the full `test7`-style i32 sum loop into a single opfunc that keeps
             // `i/sum` in registers and performs at most one bounds check per slot.
-            if(runtime_uwvm_int_opcode_conbination_extra_enabled && target_frame.type == block_type::loop && label_index_uz == 0uz &&
+            if(!module_has_memtag_memory && runtime_uwvm_int_opcode_conbination_extra_enabled && target_frame.type == block_type::loop && label_index_uz == 0uz &&
                curr_size == target_base && target_frame.wasm_code_curr_at_start_label != nullptr)
             {
                 bool match_ok{true};
@@ -345,34 +345,42 @@ case wasm1_code::br:
 
                     // Header: `local.get sp; i32.load off_i; i32.const end; i32.lt_s; i32.const 1; i32.and; i32.eqz; br_if 1`.
                     match_ok = consume_op(wasm1_code::local_get) && consume_u32_leb(sp_local_idx) && consume_op(wasm1_code::i32_load) &&
-                               consume_u32_leb(memarg_align) && consume_u32_leb(off_i) && consume_op(wasm1_code::i32_const) && consume_i32_leb(end_i) &&
-                               consume_op(wasm1_code::i32_lt_s) && consume_op(wasm1_code::i32_const) && consume_i32_leb(one_i) &&
-                               consume_op(wasm1_code::i32_and) && consume_op(wasm1_code::i32_eqz) && consume_op(wasm1_code::br_if) &&
-                               consume_u32_leb(break_lbl_idx);
+                               consume_u32_leb(memarg_align) && ((memarg_align & 0x40u) == 0u) && consume_u32_leb(off_i) &&
+                               consume_op(wasm1_code::i32_const) && consume_i32_leb(end_i) && consume_op(wasm1_code::i32_lt_s) &&
+                               consume_op(wasm1_code::i32_const) && consume_i32_leb(one_i) && consume_op(wasm1_code::i32_and) &&
+                               consume_op(wasm1_code::i32_eqz) && consume_op(wasm1_code::br_if) && consume_u32_leb(break_lbl_idx);
                     if(match_ok) { match_ok = (one_i == wasm_i32{1} && break_lbl_idx == 1u); }
 
                     // Sum update:
                     // `local.get sp; local.get sp; i32.load off_sum; local.get sp; i32.load off_i; i32.add; i32.store off_sum;`
                     if(match_ok)
                     {
-                        match_ok = consume_local_get_sp() && consume_local_get_sp() && consume_op(wasm1_code::i32_load) && consume_u32_leb(tmp_memarg_align) &&
-                                   consume_u32_leb(off_sum) && consume_local_get_sp() && consume_op(wasm1_code::i32_load) &&
-                                   consume_u32_leb(tmp_memarg_align) && consume_u32_leb(tmp_memarg_off) && tmp_memarg_off == off_i &&
+                        match_ok = consume_local_get_sp() && consume_local_get_sp() && consume_op(wasm1_code::i32_load) &&
+                                   consume_u32_leb(tmp_memarg_align) && ((tmp_memarg_align & 0x40u) == 0u) && consume_u32_leb(off_sum) &&
+                                   consume_local_get_sp() && consume_op(wasm1_code::i32_load) && consume_u32_leb(tmp_memarg_align) &&
+                                   ((tmp_memarg_align & 0x40u) == 0u) && consume_u32_leb(tmp_memarg_off) && tmp_memarg_off == off_i &&
                                    consume_op(wasm1_code::i32_add) && consume_op(wasm1_code::i32_store) && consume_u32_leb(tmp_store_align) &&
-                                   consume_u32_leb(tmp_store_off) && tmp_store_off == off_sum;
+                                   ((tmp_store_align & 0x40u) == 0u) && consume_u32_leb(tmp_store_off) && tmp_store_off == off_sum;
                     }
 
                     // i increment:
                     // `local.get sp; local.get sp; i32.load off_i; i32.const step; i32.add; i32.store off_i;`
                     if(match_ok)
                     {
-                        match_ok = consume_local_get_sp() && consume_local_get_sp() && consume_op(wasm1_code::i32_load) && consume_u32_leb(tmp_memarg_align) &&
-                                   consume_u32_leb(tmp_memarg_off) && tmp_memarg_off == off_i && consume_op(wasm1_code::i32_const) && consume_i32_leb(step_i) &&
+                        match_ok = consume_local_get_sp() && consume_local_get_sp() && consume_op(wasm1_code::i32_load) &&
+                                   consume_u32_leb(tmp_memarg_align) && ((tmp_memarg_align & 0x40u) == 0u) && consume_u32_leb(tmp_memarg_off) &&
+                                   tmp_memarg_off == off_i && consume_op(wasm1_code::i32_const) && consume_i32_leb(step_i) &&
                                    consume_op(wasm1_code::i32_add) && consume_op(wasm1_code::i32_store) && consume_u32_leb(tmp_store_align) &&
-                                   consume_u32_leb(tmp_store_off) && tmp_store_off == off_i;
+                                   ((tmp_store_align & 0x40u) == 0u) && consume_u32_leb(tmp_store_off) && tmp_store_off == off_i;
                     }
 
-                    if(match_ok) { match_ok = (p == endp); }
+                    if(match_ok)
+                    {
+                        auto const i_u{static_cast<::std::uint64_t>(off_i)};
+                        auto const sum_u{static_cast<::std::uint64_t>(off_sum)};
+                        auto const diff{i_u <= sum_u ? (sum_u - i_u) : (i_u - sum_u)};
+                        match_ok = (p == endp) && (diff >= 4u);
+                    }
 
                     if(match_ok)
                     {
@@ -1593,8 +1601,9 @@ case wasm1_code::br_if:
             {
                 // Mega-fuse: `f32.load(local)` + `f32.{lt,gt}(local rhs)` + `br_if` into one dispatch.
                 // This is an AABB-style hot pattern: load a struct field, compare against a cached local scalar, and branch.
-                if(fuse_kind == br_if_fuse_kind::f32_lt_localget_rhs || fuse_kind == br_if_fuse_kind::f32_gt_localget_rhs ||
-                   fuse_kind == br_if_fuse_kind::f32_le_localget_rhs || fuse_kind == br_if_fuse_kind::f32_ge_localget_rhs)
+                if(!module_has_memtag_memory &&
+                   (fuse_kind == br_if_fuse_kind::f32_lt_localget_rhs || fuse_kind == br_if_fuse_kind::f32_gt_localget_rhs ||
+                    fuse_kind == br_if_fuse_kind::f32_le_localget_rhs || fuse_kind == br_if_fuse_kind::f32_ge_localget_rhs))
                 {
                     bool const mega_fused{
                         [&]() constexpr UWVM_THROWS -> bool
@@ -2030,6 +2039,16 @@ case wasm1_code::br_if:
                 case br_if_fuse_kind::i64_eqz:
                 {
                     fused_fptr = translate::get_uwvmint_br_if_i64_eqz_fptr_from_tuple<CompileOption>(fuse_stacktop_currpos, interpreter_tuple);
+                    break;
+                }
+                case br_if_fuse_kind::i64_and_imm_eqz:
+                {
+                    fused_fptr = translate::get_uwvmint_br_if_i64_and_imm_test_fptr_from_tuple<CompileOption, false>(fuse_stacktop_currpos, interpreter_tuple);
+                    break;
+                }
+                case br_if_fuse_kind::i64_and_imm_nz:
+                {
+                    fused_fptr = translate::get_uwvmint_br_if_i64_and_imm_test_fptr_from_tuple<CompileOption, true>(fuse_stacktop_currpos, interpreter_tuple);
                     break;
                 }
                 case br_if_fuse_kind::i64_eq:
@@ -2629,6 +2648,16 @@ case wasm1_code::br_if:
                     case conbine_brif_cmp_kind::i64_ge_u:
                     {
                         emit_opfunc_to(bytecode, translate::get_uwvmint_br_if_i64_ge_u_imm_fptr_from_tuple<CompileOption>(curr_stacktop, interpreter_tuple));
+                        break;
+                    }
+                    case conbine_brif_cmp_kind::i64_and_eqz:
+                    {
+                        emit_opfunc_to(bytecode, translate::get_uwvmint_br_if_i64_and_imm_test_localget_fptr_from_tuple<CompileOption, false>(curr_stacktop, interpreter_tuple));
+                        break;
+                    }
+                    case conbine_brif_cmp_kind::i64_and_nez:
+                    {
+                        emit_opfunc_to(bytecode, translate::get_uwvmint_br_if_i64_and_imm_test_localget_fptr_from_tuple<CompileOption, true>(curr_stacktop, interpreter_tuple));
                         break;
                     }
                     case conbine_brif_cmp_kind::none:

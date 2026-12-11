@@ -160,7 +160,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::native_provenan
 #endif
 
 #if defined(__linux__) && (defined(__arm__) || (defined(__powerpc__) && __SIZEOF_POINTER__ == 4))
-    [[nodiscard]] inline bool effective_native_32bit_i64_fp(::llvm::IRBuilder<>& ir) noexcept
+    [[nodiscard]] inline bool effective_native_32bit_i64_fp([[maybe_unused]] ::llvm::IRBuilder<>& ir) noexcept
     {
 # if defined(__arm__) && (!defined(__ARM_FP) || (__ARM_FP & 8) == 0)
         return false;

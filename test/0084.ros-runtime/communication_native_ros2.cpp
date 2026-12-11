@@ -266,6 +266,10 @@ int main()
 
     c::graph::watch watcher{retained_graph, graph_owner, 1};
     ev::snapshot watched;
+    assert(watcher.inspect(graph_owner, 1, graph_owner.generation, watched) == c::error::ok && !watched.ready);
+    c::handle captured_revision{};
+    bool captured_ready{};
+    assert(graph.observe(graph_owner, captured_revision, captured_ready) == c::error::ok && captured_ready && captured_revision == 1);
     assert(watcher.inspect(graph_owner, 1, graph_owner.generation, watched) == c::error::ok && watched.ready);
 
     struct graph_page
@@ -443,8 +447,11 @@ int main()
         registry
             .service_mutate(client_owner, client, {client, 2}, 0, "std_srvs/srv/SetBool_Request", "scene-canonical", request_body, deadline, false, receipt) ==
         c::error::ok);
-    assert(registry.service_abandon(client_owner, client, receipt.request, retry) == c::error::ok && retry.observed == c::effect::unknown);
-    assert(registry.service_abandon(client_owner, client, receipt.request, retry) == c::error::ok);
+    for(unsigned attempt{}; attempt != 2; ++attempt)
+    {
+        assert(registry.service_abandon(client_owner, client, receipt.request, retry) == c::error::ok);
+        assert(retry.status == c::error::ok && retry.observed == c::effect::locally_accepted);
+    }
     auto native_request = std::make_shared<std_srvs::srv::SetBool::Request>();
     native_request->data = true;
     auto native_future = native_client->async_send_request(native_request);
@@ -503,13 +510,14 @@ int main()
     assert(executor.spin_until_future_complete(native_future, std::chrono::seconds(5)) == rclcpp::FutureReturnCode::SUCCESS);
     auto native_response = native_future.get();
     assert(native_response->success && native_response->message == "managed response");
-    assert(registry.close(client_owner, client) == c::error::busy && registry.close(server_owner, server) == c::error::ok);
+    assert(registry.close(client_owner, client) == c::error::ok && registry.close(server_owner, server) == c::error::ok);
     assert(registry.close(publish_owner, p) == c::error::ok);
     until = c::now() + 5000000000ULL;
     do
     {
         assert(c::now() < until);
-        assert(watcher.inspect(graph_owner, 1, graph_owner.generation, watched) == c::error::ok);
+        assert(graph.observe(graph_owner, captured_revision, captured_ready) == c::error::ok);
+        assert(watcher.inspect(graph_owner, 1, graph_owner.generation, watched) == c::error::ok && watched.ready == captured_ready);
         if(!watched.ready) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
     }
     while(!watched.ready);

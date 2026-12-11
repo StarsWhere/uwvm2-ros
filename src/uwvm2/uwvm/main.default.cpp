@@ -63,7 +63,7 @@ UWVM_GNU_USED int main(
         }
         image verified;
         refusal why{refusal::policy};
-        if(auto error=verified.prepare(argv[3],::std::string_view{argv[2]}=="executable",&why,256u*1024u*1024u))
+        if(auto error=verified.verify_only(argv[3],::std::string_view{argv[2]}=="executable",&why,512ull*1024ull*1024ull))
         {
             ::std::fprintf(stderr,"ELF verification: %s\n",error);
             if(why==refusal::unsigned_elf)return 2;

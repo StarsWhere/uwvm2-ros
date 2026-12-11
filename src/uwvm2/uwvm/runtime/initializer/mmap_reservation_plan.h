@@ -142,7 +142,8 @@ template <typename Visit>
             {
                 auto const& type{memories.index_unchecked(i)};
                 auto const* manual{local_mmap_data_cap(config, i)};
-                auto const range{mmap_owner_range(type, owner_pages(i), manual, result)};
+                auto const* pages{owner_pages(i)};
+                auto const range{mmap_owner_range(type, pages, manual, result)};
                 if(!range)
                 {
                     auto const reason{[&]() -> ::uwvm2::utils::container::u8string_view
@@ -151,6 +152,10 @@ template <typename Visit>
                         { return u8"wasm32 has a fixed reservation on this host"; }
                         if(manual && (!*manual || (wasm_memory_is_address64(type) && !::std::has_single_bit(*manual))))
                         { return u8"a manual quota must be positive and memory64 requires a power of two"; }
+                        if(pages && pages->present_max && pages->max < type.limits.min)
+                        { return u8"configured maximum is below the declared minimum"; }
+                        if(pages && type.limits.present_max && pages->min > type.limits.max)
+                        { return u8"configured minimum exceeds the declared maximum"; }
                         return u8"data and guard must fit the host and memory bounds";
                     }()};
                     ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,

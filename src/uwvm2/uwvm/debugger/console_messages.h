@@ -443,7 +443,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_messages
             { text.append("Inline source entries are available in the detailed \"bt THREAD\" query.\n"); }
             return text;
         }
-        return ::fast_io::concat_fast_io("No Wasm call stack was captured at this stop. Type \"help bt\" for requirements.\n");
+        ::fast_io::string out{"No Wasm call stack was captured at this stop. Type \"help bt\" for requirements.\n"};
+        if(reply.native_backtrace && reply.native_backtrace->count != 0u && reply.native_backtrace->count <= reply.native_backtrace->frames.size())
+        {
+            out.append("Authenticated physical Wasm callers (use \"bt THREAD\" for full provenance):\n");
+            for(::std::size_t i{}; i != reply.native_backtrace->count; ++i)
+            {
+                auto const& f{reply.native_backtrace->frames[i]};
+                if(!f.valid) { break; }
+                out.append(::fast_io::concat_fast_io("  #", ::fast_io::mnp::dec(i + 1u), " Wasm module ",
+                    ::fast_io::mnp::dec(f.module), ", function ", ::fast_io::mnp::dec(f.function), "\n"));
+            }
+        }
+        return out;
     }
     // Emit only the selected copied frame for GDB-style shorthand. Explicit
     // THREAD/STOP queries retain the bounded, detailed transport-like listing.

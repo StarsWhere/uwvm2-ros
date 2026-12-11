@@ -12,8 +12,9 @@
     namespace mt = ::uwvm2::extension::memtag;
     auto const& shadow{info.memory_p->memtag_shadow};
     if(shadow.ignored_bits() == 0u || shadow.shared() || shadow.hardware_selected() ||
-       mt::asynchronous_requested() || mt::hardware_checked_access_requested()) { return false; }
-    if(!shadow.enabled() || !state.execute_memtag) { return true; }
+       mt::pure_asynchronous_requested() || (mt::asymmetric_requested() && !mt::software_asymmetric_fast_trap()) ||
+       mt::hardware_checked_access_requested()) { return false; }
+    if(!shadow.enabled() || !state.current_memory_executes_memtag()) { return true; }
     auto const maximum{shadow.maximum_memory_bytes()};
     auto const extent{maximum / 16u + (maximum % 16u != 0u)};
     return !mt::logging_requested() && shadow.stable_address() && shadow.tag_data() != nullptr &&
@@ -45,8 +46,10 @@ inline void llvm_jit_private_bulk_fill(::std::byte* destination, ::std::uint32_t
     ::std::size_t destination, ::std::size_t source, ::std::size_t bytes, ::std::uint32_t colors) noexcept
 {
     if(bytes == 0uz) { return 1u; }
+    namespace mt = ::uwvm2::extension::memtag;
+    bool const check_src{!(mt::store_only_requested() && !mt::logging_requested())};
     if(!llvm_jit_private_bulk_tags_match(tags, destination, bytes, static_cast<::std::uint8_t>(colors & 15u)) ||
-       !llvm_jit_private_bulk_tags_match(tags, source, bytes, static_cast<::std::uint8_t>(colors >> 4u))) { return 0u; }
+       (check_src && !llvm_jit_private_bulk_tags_match(tags, source, bytes, static_cast<::std::uint8_t>(colors >> 4u)))) { return 0u; }
     ::std::memmove(base + destination, base + source, bytes);
     return 1u;
 }
@@ -143,7 +146,7 @@ template<bool Copy>
         auto* const native{live_length->getType()};
         auto* const native_destination{b.CreateZExtOrTrunc(destination_offset, native)};
         auto* const native_source{Copy ? b.CreateZExtOrTrunc(source_offset, native) : source_or_fill};
-        bool const checked{shadow.enabled() && state.execute_memtag};
+        bool const checked{shadow.enabled() && state.current_memory_executes_memtag()};
         unsigned const max_inline_bytes{checked ? 64u : 32u};
         bool const short_transfer{constant != nullptr && constant->getZExtValue() <= max_inline_bytes};
         if(checked)
@@ -165,8 +168,12 @@ template<bool Copy>
                 auto* mismatch{emit_llvm_jit_private_bulk_tag_mismatch(b, tags, native_destination, destination_color, count)};
                 if constexpr(Copy)
                 {
-                    mismatch = b.CreateOr(mismatch,
-                        emit_llvm_jit_private_bulk_tag_mismatch(b, tags, native_source, source_color, count));
+                    if(!(::uwvm2::extension::memtag::store_only_requested() &&
+                         !::uwvm2::extension::memtag::logging_requested()))
+                    {
+                        mismatch = b.CreateOr(mismatch,
+                            emit_llvm_jit_private_bulk_tag_mismatch(b, tags, native_source, source_color, count));
+                    }
                 }
                 auto* const transfer{::llvm::BasicBlock::Create(b.getContext(), "memory.bulk.checked", function)};
                 b.CreateCondBr(mismatch, slow, transfer, weights);

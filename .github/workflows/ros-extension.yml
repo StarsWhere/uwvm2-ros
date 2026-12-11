@@ -1,51 +1,70 @@
-name: ROS extension build and policy
+name: ROSv2 product and SDK guest
+
 on:
   push:
-    paths: ['src/uwvm2/imported/ros/**', 'src/uwvm2/uwvm/imported/ros/**', 'src/uwvm2/uwvm/cmdline/**', 'src/uwvm2/runtime/**', 'test/0073.ros-tests/support/source/ros*/**', 'tools/ci/linux_smoke/**', 'sdk/**', 'gateways/**', '.github/workflows/ros-extension.yml']
+    paths: ['src/**', 'third-parties/**', 'xmake/**', 'xmake.lua', 'tools/ci/linux_smoke/**', 'test/0017.runtime/**', 'test/0073.ros-tests/support/source/ros/**', 'test/0084.ros-runtime/**', '.github/workflows/ros-extension.yml']
   pull_request:
-    paths: ['src/uwvm2/imported/ros/**', 'src/uwvm2/uwvm/imported/ros/**', 'src/uwvm2/uwvm/cmdline/**', 'src/uwvm2/runtime/**', 'test/0073.ros-tests/support/source/ros*/**', 'tools/ci/linux_smoke/**', 'sdk/**', 'gateways/**', '.github/workflows/ros-extension.yml']
+    paths: ['src/**', 'third-parties/**', 'xmake/**', 'xmake.lua', 'tools/ci/linux_smoke/**', 'test/0017.runtime/**', 'test/0073.ros-tests/support/source/ros/**', 'test/0084.ros-runtime/**', '.github/workflows/ros-extension.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ros-scene-product-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  interpreter-products:
+  current-product:
+    name: Linux x86_64 / ROSv2 / SDK v2 / INT and AOT
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        profile: [none, ros1, ros2, dual]
+    timeout-minutes: 180
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
-      - uses: actions/checkout@v4
-      - name: Pinned C++26 compiler and WABT
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Acquire pinned native compiler, WABT and public SDK v2 headers
         run: |
           python3 -B tools/ci/linux_smoke/prepare_products.py \
             --work "$RUNNER_TEMP/ros-providers" --out "$RUNNER_TEMP/ros-provider-evidence"
-      - name: Independent product, without ROS development libraries
-        env:
-          CXX: ${{ env.UWVM_CI_CXX }}
-        run: python3 test/0073.ros-tests/support/source/ros/build_product.py --profile '${{ matrix.profile }}' --stdlib libstdc++ --out "$RUNNER_TEMP/ros-product"
-      - name: Policy, handle, message and IPC unit tests
-        if: matrix.profile == 'dual'
-        env:
-          CXX: ${{ env.UWVM_CI_CXX }}
-          ROS_TEST_CXXFLAGS: -std=c++26 -stdlib=libstdc++ -O1 -g0
+      - name: Install Xmake and the WebAssembly guest compiler
         run: |
-          python3 test/0073.ros-tests/support/source/ros/run_unit.py --out "$RUNNER_TEMP/ros-unit"
-          python3 test/0073.ros-tests/support/source/ros_cli/run.py --uwvm "$RUNNER_TEMP/ros-product/dual/uwvm2-ros" --output "$RUNNER_TEMP/ros-cli.json"
-      - name: Existing WASI, Memory64, tail-call and Trusted DL regression
-        env:
-          CC: ${{ env.UWVM_CI_CC }}
-        run: python3 test/0073.ros-tests/support/source/ros/regression.py --uwvm "$RUNNER_TEMP/ros-product/${{ matrix.profile }}/uwvm2-ros" --wat2wasm '${{ env.UWVM_CI_WAT2WASM }}' --out "$RUNNER_TEMP/ros-regression"
-      - uses: actions/upload-artifact@v4
+          mkdir -p "$RUNNER_TEMP/ros-tools"
+          cd "$RUNNER_TEMP/ros-tools"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/xmake-io/xmake/releases/download/v3.0.5/xmake-bundle-v3.0.5.linux.x86_64 -o xmake
+          echo '4075ef1b4cba7f5eb5c55a4451761ef081086bb3142e7d4b130cf9c7484e68f0  xmake' | sha256sum --check
+          chmod +x xmake
+          echo "$PWD" >> "$GITHUB_PATH"
+          if ! test -x /usr/bin/clang-18 || ! test -x /usr/bin/wasm-ld-18; then
+            sudo apt-get -qq update
+            sudo apt-get -y install --no-install-recommends clang-18 lld-18
+          fi
+      - name: Build the release VM with its pinned LLVM, libc++ and OpenSSL
+        run: |
+          export PATH="$(dirname "$UWVM_CI_CXX"):$PATH"
+          xmake f -y -c -m release -p linux -a x86_64 -o build/ros \
+            --use-llvm-compiler=y --use-cxx-module=n --march=none \
+            --execution-int=uwvm-int --execution-jit=llvm --llvm-build-targets=Native \
+            --llvm-build-jobs=3 --openssl-build-jobs=3 --import-u2rosv2=y
+          xmake -j1 uwvm2-ros
+      - name: Execute the SDK guest, launch edges, WASI, Memory64 and tail calls
+        run: |
+          mapfile -t products < <(find build/ros -type f -name uwvm2-ros -executable)
+          test "${#products[@]}" -eq 1
+          python3 -B tools/ci/linux_smoke/product_checks.py --vm "${products[0]}" \
+            --sdk-root "$UWVM_ROS_SDK_ROOT" --guest-cc /usr/bin/clang-18 --wasm-ld /usr/bin/wasm-ld-18 \
+            --wat2wasm "$UWVM_CI_WAT2WASM" --out "$RUNNER_TEMP/ros-product-checks"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: ros-${{ matrix.profile }}-build-evidence
+          name: ros-v2-linux-${{ github.sha }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/ros-provider-evidence/**
-            ${{ runner.temp }}/ros-product/*/*.log
-            ${{ runner.temp }}/ros-product/*/commands.json
-            ${{ runner.temp }}/ros-product/results.json
-            ${{ runner.temp }}/ros-product/source-manifest.json
-            ${{ runner.temp }}/ros-unit/*.log
-            ${{ runner.temp }}/ros-unit/results.json
-            ${{ runner.temp }}/ros-cli.json
-            ${{ runner.temp }}/ros-regression/**
+            ${{ runner.temp }}/ros-provider-evidence/*.json
+            ${{ runner.temp }}/ros-product-checks/**/*.json
+            ${{ runner.temp }}/ros-product-checks/**/*.stderr
+            ${{ runner.temp }}/ros-product-checks/**/*.log
+          if-no-files-found: warn
+          retention-days: 7

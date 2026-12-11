@@ -157,14 +157,38 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
             // WASIp1 replaces an existing descriptor; unlike dup2, it cannot
             // claim an arbitrary free number. Validate the destination while
             // holding the same table lock, before detaching the source.
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+            auto const is_protected_preopen{[&](::std::size_t pos, ::uwvm2::imported::wasi::wasip1::fd_manager::wasi_fd_t const* cell) constexpr noexcept -> bool
+            {
+                if(cell == nullptr || cell->close_pos != SIZE_MAX || cell->wasi_fd.ptr == nullptr ||
+                   cell->wasi_fd.ptr->wasi_fd_storage.type != ::uwvm2::imported::wasi::wasip1::fd_manager::wasi_fd_type_e::dir ||
+                   !cell->wasi_fd.ptr->wasi_fd_storage.storage.dir_stack.is_preload_dir())
+                { return false; }
+                for(auto const& binding: env.policy_resources)
+                {
+                    if(binding.kind == 3u && binding.logical_slot == static_cast<::std::uint64_t>(pos)) { return true; }
+                }
+                return pos >= 3uz && pos < 3uz + env.mount_dir_roots.size();
+            }};
+#endif
             if(wasm_fd_storage.opens.size() > fd_opens_pos_to)
             {
                 auto const& target{wasm_fd_storage.opens.index_unchecked(fd_opens_pos_to)};
                 if(target.fd_p == nullptr || target.fd_p->close_pos != SIZE_MAX)
                 { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::ebadf; }
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+                if(is_protected_preopen(fd_opens_pos_to, target.fd_p))
+                { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::enotcapable; }
+#endif
             }
             else if(wasm_fd_storage.renumber_map.find(fd_to) == wasm_fd_storage.renumber_map.end())
             { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::ebadf; }
+
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+            if(fd_opens_pos_from < wasm_fd_storage.opens.size() &&
+               is_protected_preopen(fd_opens_pos_from, wasm_fd_storage.opens.index_unchecked(fd_opens_pos_from).fd_p))
+            { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::enotcapable; }
+#endif
 
             // from
 
@@ -224,8 +248,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
 
                 // Construct a new one, then add it to close_pos.
                 fd_uniptr.reconstruct();
-                auto const new_close_pos_from{::std::addressof(wasm_fd_storage.closes.emplace_back(fd_opens_pos_from))};
-                fd_uniptr.fd_p->close_pos = static_cast<::std::size_t>(new_close_pos_from - wasm_fd_storage.closes.cbegin());
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+                if(fd_opens_pos_from < 3uz)
+                {
+                    fd_uniptr.fd_p->close_pos = SIZE_MAX - 1uz;
+                }
+                else
+#endif
+                {
+                    auto const new_close_pos_from{::std::addressof(wasm_fd_storage.closes.emplace_back(fd_opens_pos_from))};
+                    fd_uniptr.fd_p->close_pos = static_cast<::std::size_t>(new_close_pos_from - wasm_fd_storage.closes.cbegin());
+                }
             }
 
 #if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)

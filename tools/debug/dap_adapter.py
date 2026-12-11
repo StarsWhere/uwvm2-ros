@@ -3376,7 +3376,7 @@ def debug_capabilities(permission, step_level="source", threaded=False):
     full = permission == "full" and not threaded
     inspect = permission in ("full", "read-only") and not threaded
     return {"supportsConfigurationDoneRequest": True, "supportsEvaluateForHovers": inspect and step_level != "wasm",
-            "supportsSteppingGranularity": full, "supportsInstructionBreakpoints": full,
+            "supportsSteppingGranularity": full, "supportsStepBack": full, "supportsInstructionBreakpoints": full,
             "supportsHitConditionalBreakpoints": full, "supportsConditionalBreakpoints": full,
             "supportsLogPoints": False, "supportsDataBreakpoints": full,
             "supportsSetVariable": full, "supportsReadMemoryRequest": inspect,
@@ -3461,7 +3461,7 @@ def read_snapshot_history(send, args):
         event = snapshot_binding_integer(args.get("event", "0"), 64, "history event")
         text += f" open {event} {path}"
     elif args:
-        if set(args) != {"kind", "id"} or args["kind"] not in ("wasip1", "ros1", "ros2"):
+        if set(args) != {"kind", "id"} or args["kind"] not in ("wasip1", "ros1", "ros2", "rosv2"):
             raise ValueError("history selection requires kind and id")
         selected_identifier = snapshot_binding_integer(args["id"], 64, "history id")
     header = send(text)
@@ -3477,14 +3477,14 @@ def read_snapshot_history(send, args):
     serial_number = snapshot_binding_integer(serial, 64, "history serial")
     rows, previous = [], None
     for line in lines[1:]:
-        row = re.fullmatch(r"environment kind=([6-8]) id=(0|[1-9][0-9]*) bytes=([1-9][0-9]*)", line)
+        row = re.fullmatch(r"environment kind=(6|7|8|12) id=(0|[1-9][0-9]*) bytes=([1-9][0-9]*)", line)
         if not row:
             raise ValueError("invalid historical environment index")
         kind, identifier, size = map(int, row.groups())
         if identifier >= 1 << 64 or size >= 1 << 64 or (previous is not None and (kind, identifier) <= previous):
             raise ValueError("invalid historical environment identity")
         previous = kind, identifier
-        rows.append({"kind": {6: "wasip1", 7: "ros1", 8: "ros2"}[kind], "id": str(identifier), "bytes": str(size)})
+        rows.append({"kind": {6: "wasip1", 7: "ros1", 8: "ros2", 12: "rosv2"}[kind], "id": str(identifier), "bytes": str(size)})
     result = {"historical": True, "position": position, "event": event, "instruction": instruction, "recording": recording,
               "serial": str(serial_number), "environments": rows, "restoreAuthority": False}
     if sample_count is not None:
@@ -3499,7 +3499,7 @@ def read_snapshot_history(send, args):
     row = next((r for r in rows if r["kind"] == args["kind"] and int(r["id"]) == identifier), None)
     if row is None:
         raise ValueError("historical environment is not present")
-    kind, size = {"wasip1": 6, "ros1": 7, "ros2": 8}[args["kind"]], int(row["bytes"])
+    kind, size = {"wasip1": 6, "ros1": 7, "ros2": 8, "rosv2": 12}[args["kind"]], int(row["bytes"])
     payload = bytearray()
     while len(payload) < size:
         offset, count = len(payload), min(4096, size - len(payload))
@@ -3514,7 +3514,8 @@ def read_snapshot_history(send, args):
         raise ValueError("historical environment changed during transfer")
     from snapshot import wasip1, ros
     environment = wasip1(payload) if kind == 6 else ros(payload)
-    if environment["recording"] != recording or (kind == 6 and int(environment["module"]) != identifier) or (kind != 6 and environment["backend"] != kind - 6):
+    expected_backend = 3 if kind == 12 else kind - 6
+    if environment["recording"] != recording or (kind == 6 and int(environment["module"]) != identifier) or (kind != 6 and environment["backend"] != expected_backend):
         raise ValueError("historical environment payload identity differs from index")
     result["environment"] = environment
     return result
@@ -4171,6 +4172,26 @@ class Adapter:
             result["stopId"] = str(thread["stop_id"])
         if native:
             result["nativePc"] = thread["native_pc"]
+            result["asmPc"] = thread["native_pc"]
+            result["nativeOwner"] = {
+                "module": str(thread["module"]),
+                "function": str(thread["function"]),
+                "lastWasmOffset": str(thread["offset"]),
+            }
+            if self.wasm_source_session:
+                snap = self.query_boundary_snapshot_dict(thread)
+                if snap.get("available"):
+                    result["boundarySnapshot"] = {
+                        "available": True,
+                        "valid": True,
+                        "module": snap.get("module"),
+                        "function": snap.get("function"),
+                        "wasmOffset": snap.get("wasmOffset"),
+                        "boundaryStopId": snap.get("boundaryStopId"),
+                        "source": snap.get("source"),
+                        "sourceLocals": snap.get("sourceLocals", []),
+                        "locals": snap.get("wasmLocals", []),
+                    }
         # Only an EXACT pointer can be moved, and only where the runtime can
         # relocate: today that is the native PC at an assembly stop, inside the
         # same JIT function (the VM refuses Wasm/source relocation because it
@@ -4797,6 +4818,15 @@ class Adapter:
             raise ValueError('native instruction belongs to a retired stop')
         if not self.threads or self.threads[0]['id'] != location['id']:
             raise ValueError('native breakpoint creation requires the controller-selected current participant')
+        if (self.wasm_source_session and "native_pc" not in self.threads[0]
+                and self.debug_permissions == "full" and len(self.threads) == 1
+                and "stop_id" in self.threads[0]):
+            cur_t = self.threads[0]
+            cap_reply = self.command(f"inspect asm {cur_t['id']} {cur_t['stop_id']}")
+            cap_snap = self._decode_status(cap_reply)
+            if cap_snap[0] == "stopped" and len(cap_snap[2]) == 1 and "native_pc" in cap_snap[2][0]:
+                self._commit_status(cap_snap, notify=False)
+                location = self.threads[0]
         fresh, _ = self.native_range_page(location, 1, 0, 0, False)
         if fresh[:9] != identity[:9]: raise ValueError('native function owner or generation changed')
         ignore = breakpoint_ignore_count(point)
@@ -5005,6 +5035,188 @@ class Adapter:
         if source_document:
             return instructions
         self.respond(request, {"instructions": instructions})
+
+    def query_boundary_snapshot_dict(self, location):
+        if "native_pc" not in location or "stop_id" not in location or self.debug_permissions not in ("full", "read-only"):
+            return {"available": False, "valid": False}
+        try:
+            raw = self.command(f"boundary-snapshot {location['id']} {location['stop_id']}")
+        except (OSError, ValueError, RuntimeError, ConnectionError):
+            return {"available": False, "valid": False}
+        if not raw.startswith("boundary-snapshot "):
+            return {"available": False, "valid": False}
+        header = raw.splitlines()[0]
+        bstop_m = re.search(r"boundary-stop=(\d+)", header)
+        mod_m = re.search(r"module=(\d+)", header)
+        fn_m = re.search(r"function=(\d+)", header)
+        off_m = re.search(r"wasm-offset=(\d+)", header)
+        wasm_locals = []
+        out = {
+            "available": True,
+            "valid": True,
+            "stopId": str(location["stop_id"]),
+            "boundaryStopId": bstop_m.group(1) if bstop_m else "",
+            "module": mod_m.group(1) if mod_m else str(location["module"]),
+            "function": fn_m.group(1) if fn_m else str(location["function"]),
+            "wasmOffset": off_m.group(1) if off_m else str(location["offset"]),
+            "source": None,
+            "sourceLocals": [],
+            "wasmLocals": wasm_locals,
+            "locals": wasm_locals,
+            "wasmOperands": [],
+            "wasip1Fds": [],
+        }
+        for line in raw.splitlines()[1:]:
+            if line.startswith("source-anchor "):
+                ms = re.match(r'source-anchor line=(\d+) column=(\d+) file="([^"]*)"', line)
+                if ms:
+                    raw_file = bytes(ms.group(3), "utf-8").decode("unicode_escape", "replace")
+                    try:
+                        mapped = map_source_path(raw_file, self.source_map)
+                    except ValueError:
+                        mapped = raw_file
+                    out["source"] = {"path": mapped, "line": int(ms.group(1)), "column": int(ms.group(2))}
+            elif line.startswith("  source-local "):
+                ms = re.match(r'  source-local param=(\d+) name="([^"]*)" type="([^"]*)" value="([^"]*)"', line)
+                if ms:
+                    out["sourceLocals"].append({
+                        "name": ms.group(2),
+                        "type": ms.group(3),
+                        "value": ms.group(4),
+                        "parameter": ms.group(1) == "1",
+                    })
+            elif line.startswith("  wasm-local "):
+                out["wasmLocals"].append(line.strip()[len("wasm-local "):])
+            elif line.startswith("  wasm-operand "):
+                out["wasmOperands"].append(line.strip()[len("wasm-operand "):])
+            elif line.startswith("  wasip1-fd "):
+                out["wasip1Fds"].append(line.strip()[len("wasip1-fd "):])
+        return out
+
+    def build_asm_document(self, args):
+        self.observe(self.command("status"), notify=False)
+        candidates = [t for t in self.threads if "stop_id" in t]
+        if self.state != "stopped" or self.stop_key is None or not candidates:
+            raise LocalRequestRefusal("Assembly view requires a current stopped thread")
+        if self.debug_permissions not in ("full", "read-only"):
+            raise LocalRequestRefusal("Assembly view requires inspection permission")
+        expected_key = self.stop_key
+        req_tid = args.get("threadId")
+        location = next((t for t in candidates if req_tid is not None and t["id"] == req_tid),
+                        next((t for t in candidates if "native_pc" in t), candidates[0]))
+        if location.get("retained_host"):
+            raise LocalRequestRefusal("Assembly is unavailable while parked in a retained host call")
+        self.sync_breakpoints()
+
+        # Probe current instruction to discover owner_begin / owner_end, then binary-search
+        # backward to the first owned instruction so we display the entire function cleanly.
+        try:
+            identity, probe = self.native_range_page(location, 1, 0, 0, True)
+        except NativeLandingUnavailable as exc:
+            raise LocalRequestRefusal("JIT assembly is unavailable at this stop") from exc
+        if not probe or probe[0].get("presentationHint") == "invalid":
+            raise LocalRequestRefusal("JIT assembly is unavailable at this stop")
+
+        owner_begin, owner_end = identity[7], identity[8]
+        active_pc = identity[6]
+        module_id, func_id = identity[2], identity[3]
+        func_name = probe[0].get("symbol") or self.wasm_function_name(module_id, func_id)
+
+        # Find earliest instruction offset >= -512 inside [owner_begin, owner_end)
+        lo, hi = -512, 0
+        _, check_lo = self.native_range_page(location, 1, 0, lo, False)
+        if check_lo and check_lo[0].get("presentationHint") != "invalid":
+            first_ord = lo
+        else:
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                _, cand = self.native_range_page(location, 1, 0, mid, False)
+                if cand and cand[0].get("presentationHint") != "invalid":
+                    hi = mid
+                else:
+                    lo = mid
+            first_ord = hi
+
+        bp_by_offset = {}
+        for bid, bp in self.breakpoint_inventory.items():
+            if bp.get("level") == "asm" and str(bp.get("module")) == str(module_id) and str(bp.get("function")) == str(func_id):
+                try:
+                    bp_by_offset[int(bp["offset"])] = {"id": bid, "enabled": bp.get("enabled", True)}
+                except (KeyError, ValueError):
+                    pass
+
+        rows_out = []
+        cursor = first_ord
+        max_instructions = 1024
+        while len(rows_out) < max_instructions:
+            page_id, page = self.native_range_page(location, 32, 0, cursor, False)
+            if page_id[:9] != identity[:9]:
+                raise LocalRequestRefusal("JIT function owner changed while reading assembly")
+            ended = False
+            for r in page:
+                if r.get("presentationHint") == "invalid":
+                    ended = True
+                    break
+                addr = int(r["address"], 16)
+                if not (owner_begin <= addr < owner_end):
+                    ended = True
+                    break
+                self.native_instruction_addresses[addr] = (expected_key, dict(location), identity)
+                fn_off = addr - owner_begin
+                inst_txt = r.get("instruction", "")
+                bp_info = bp_by_offset.get(fn_off)
+                rows_out.append({
+                    "pc": f"0x{addr:x}",
+                    "address": f"0x{addr:x}",
+                    "offset": str(fn_off),
+                    "offsetHex": f"+0x{fn_off:03x}",
+                    "bytes": r.get("instructionBytes", ""),
+                    "instructionBytes": r.get("instructionBytes", ""),
+                    "text": inst_txt,
+                    "instruction": inst_txt,
+                    "isCurrent": addr == active_pc,
+                    "breakpoint": bp_info,
+                    "breakpointId": bp_info["id"] if bp_info else None,
+                    "breakpointEnabled": bp_info["enabled"] if bp_info else False,
+                    **({"source": r["location"], "line": r["line"]} if r.get("location") and r.get("line") else {}),
+                })
+            if ended or len(page) < 32:
+                break
+            cursor += 32
+
+        is_captured = "native_pc" in location
+        boundary_snap = self.query_boundary_snapshot_dict(location) if is_captured else {
+            "available": True,
+            "valid": True,
+            "module": str(module_id),
+            "function": str(func_id),
+            "wasmOffset": str(location.get("offset", 0)),
+            "source": location.get("source"),
+            "sourceLocals": [],
+            "locals": [],
+        }
+
+        self.observe(self.command("status"), notify=False)
+        if self.state != "stopped" or self.stop_key != expected_key:
+            raise LocalRequestRefusal("Stop retired while reading assembly")
+
+        return {
+            "available": True,
+            "captured": is_captured,
+            "stopId": str(location["stop_id"]),
+            "threadId": location["id"],
+            "native": is_captured,
+            "module": str(module_id),
+            "function": str(func_id),
+            "functionName": func_name,
+            "ownerBegin": f"0x{owner_begin:x}",
+            "ownerEnd": f"0x{owner_end:x}",
+            "activePc": f"0x{active_pc:x}",
+            "currentPc": f"0x{active_pc:x}",
+            "boundarySnapshot": boundary_snap,
+            "truncated": len(rows_out) >= max_instructions,
+            "instructions": rows_out,
+        }
 
 
     def query_wasithread_state(self, arguments):
@@ -6552,19 +6764,43 @@ class Adapter:
             elif command == "uwvm/breakpointCreate":
                 def coordinate(name):
                     value = args.get(name)
-                    if isinstance(value, str) and re.fullmatch(r'(?:0x[0-9a-fA-F]+|[0-9]+)', value):
-                        value = int(value, 16 if value.startswith('0x') else 10)
+                    if isinstance(value, str):
+                        s = value.strip()
+                        if s.startswith('+'): s = s[1:]
+                        if re.fullmatch(r'(?:0x[0-9a-fA-F]+|[0-9]+)', s):
+                            value = int(s, 16 if s.lower().startswith('0x') else 10)
                     if type(value) is not int or not 0 <= value < 1 << 64: raise ValueError(name+' must be an unsigned coordinate')
                     return value
                 temporary = args.get('temporary', False)
                 if type(temporary) is not bool: raise ValueError('temporary must be boolean')
-                module, function, offset = (coordinate(name) for name in ('module', 'function', 'offset'))
+                bp_level = args.get('level', 'wasm')
                 condition = breakpoint_condition_suffix(args)
                 ignore = breakpoint_ignore_count(args)
                 suffix = (f' ignore {ignore}' if ignore is not None else '')+condition
                 self.observe(self.command('status'), notify=False)
                 if self.state != 'stopped': raise ValueError('breakpoint creation requires a stopped VM')
-                reply = self.command(('tbreak ' if temporary else '')+f'breakwasm {module} {function} {offset}{suffix}')
+                prefix = 'tbreak ' if temporary else ''
+                if bp_level == 'asm':
+                    offset = coordinate('offset')
+                    if (self.threads and 'native_pc' not in self.threads[0]
+                            and self.debug_permissions == 'full' and len(self.threads) == 1
+                            and 'stop_id' in self.threads[0]):
+                        cur_t = self.threads[0]
+                        cap_reply = self.command(f"inspect asm {cur_t['id']} {cur_t['stop_id']}")
+                        cap_snap = self._decode_status(cap_reply)
+                        if cap_snap[0] == 'stopped' and len(cap_snap[2]) == 1 and 'native_pc' in cap_snap[2][0]:
+                            self._commit_status(cap_snap, notify=False)
+                    reply = self.command(f'{prefix}bi {offset}{suffix}' if temporary else f'breakasm {offset}{suffix}')
+                elif bp_level == 'source':
+                    module = coordinate('module')
+                    line_no = coordinate('line')
+                    src_file = args.get('file', '')
+                    if not isinstance(src_file, str) or not src_file.strip() or any(ord(c) < 32 for c in src_file):
+                        raise ValueError('source file path required')
+                    reply = self.command(f'{prefix}breaksrc {module} {src_file.strip()}:{line_no}{suffix}')
+                else:
+                    module, function, offset = (coordinate(name) for name in ('module', 'function', 'offset'))
+                    reply = self.command(f'{prefix}breakwasm {module} {function} {offset}{suffix}')
                 match = BREAK_RE.match(reply)
                 if match is None: raise ValueError(reply.strip())
                 self.respond(request, {'id': int(match[1]), 'text': reply})
@@ -6648,6 +6884,16 @@ class Adapter:
                 self.respond(request, dict(result, stopId=str(location["stop_id"]), threadId=location["id"]))
             elif command == "uwvm/positions":
                 self.respond(request, self.current_positions())
+            elif command == "uwvm/asmDocument":
+                self.respond(request, self.build_asm_document(args))
+            elif command == "uwvm/boundarySnapshot":
+                self.observe(self.command("status"), notify=False)
+                candidates = [t for t in self.threads if "stop_id" in t]
+                if self.state != "stopped" or not candidates:
+                    self.respond(request, {"available": False})
+                else:
+                    location = next((t for t in candidates if "native_pc" in t), candidates[0])
+                    self.respond(request, self.query_boundary_snapshot_dict(location))
             elif command == "uwvm/currentWasmDocument":
                 # Display-only document for the current authenticated function at
                 # any step level, so the Wasm view can follow source/asm stops.
@@ -7021,6 +7267,55 @@ class Adapter:
                     # controller's diagnostic instead of silently discarding it.
                     self.event("output", {"category": "console", "output": reply.splitlines()[0] + "\n"})
                 self._commit_status(observation)
+            elif command in ("stepBack", "reverseContinue"):
+                if self.threaded_profile:
+                    raise ValueError("private thread histories replay by journal cursor via uwvm/threadReplay")
+                thread = unsigned_id(args.get("threadId"), "Wasm threadId")
+                self.observe(self.command("status"), notify=False)
+                if not self.threads and self.state == "stopped" and self.stop_key and self.stop_key[0] == "entry":
+                    raise ValueError("Initial Wasm entry: no instruction has executed yet.")
+                if self.state != "stopped" or self.stop_key is None:
+                    raise ValueError("reverse execution requires an identified stopped execution domain")
+                target = next((entry for entry in self.threads if entry["id"] == thread), None)
+                if target is None:
+                    raise ValueError("selected participant is not in the observed stop")
+                if any("native_pc" in row for row in self.threads):
+                    raise ValueError("Native ASM trap active: finish to a Wasm safepoint or switch to Source/Wasm level before reverse stepping.")
+                stop_id = target.get("stop_id")
+                if not isinstance(stop_id, int) or stop_id <= 0:
+                    raise ValueError("reverse execution requires a valid nonzero stopId")
+                granularity = args.get("granularity", "statement")
+                effective_level = self.step_level
+                if "wasmReference" in args:
+                    if not isinstance(args.get("ifStop"), str):
+                        raise ValueError("current Wasm view stop required")
+                    self.current_wasm_document(unsigned_id(args["wasmReference"], "Wasm document reference"), args["ifStop"], thread)
+                    effective_level = "wasm"
+                status_reply = self.command("dump record status")
+                rec_match = re.match(r"snapshot-record mode=([0-5]) instructions=([0-9]+)", status_reply)
+                if rec_match:
+                    rec_mode, rec_insns = int(rec_match[1]), int(rec_match[2])
+                    if rec_mode == 0:
+                        raise ValueError("No active execution recording or replay: start recording first (UWVM: Start Execution Recording or 'dump record start').")
+                    if rec_insns == 0:
+                        self.respond(request)
+                        self.event("output", {"category": "console", "output": "Already at recording origin (instruction 0).\n"})
+                        self.event("stopped", {"reason": "step", "description": "At recording origin", "threadId": thread, "allThreadsStopped": True}, force=True)
+                        return
+                if command == "reverseContinue":
+                    native = f"reverse-continue {thread} {stop_id}"
+                else:
+                    mode = "wasm" if (effective_level == "wasm" or granularity == "instruction") else "source"
+                    native = f"step-back {mode} {thread} {stop_id}"
+                self.invalidate_stop()
+                self.last_step_kind = "wasm" if (command == "stepBack" and mode == "wasm") else "source"
+                reply = self.command(native)
+                observation = self._decode_status(reply)
+                self._commit_status(observation, notify=False)
+                self.sync_breakpoints()
+                self.respond(request)
+                self.event("invalidated", {"areas": ["all"]})
+                self._commit_status(observation)
             elif command == "stackTrace":
                 thread = unsigned_id(args.get("threadId"), "Wasm threadId")
                 start, levels = args.get("startFrame", 0), args.get("levels", 0)
@@ -7250,6 +7545,27 @@ class Adapter:
                         target = self.code_location('source', location)
                         frames[-1].update(uwvmSourceExact=target['exact'],
                                           uwvmSourceLocation=dict(path=target['source']['path'], line=target['line'], column=target['column']))
+                    if self.wasm_source_session:
+                        for cline in trace.splitlines():
+                            pm = re.search(
+                                r"physical Wasm caller module=(\d+) function=(\d+).*?\((?:authenticated frame (\d+)|one authenticated frame)\)",
+                                cline,
+                            )
+                            if pm:
+                                c_mod, c_fn = int(pm.group(1)), int(pm.group(2))
+                                c_idx = int(pm.group(3)) if pm.group(3) else 1
+                                c_name = self.wasm_function_name(c_mod, c_fn)
+                                c_fid = self.stack_frame_reference("native-caller", thread, c_idx, c_mod, c_fn)
+                                self.frames[c_fid] = (thread, -4, c_mod, c_fn)
+                                frames.append({
+                                    "id": c_fid,
+                                    "name": f"{c_name} · caller",
+                                    "line": 0,
+                                    "column": 0,
+                                    "presentationHint": "subtle",
+                                    "moduleId": str(c_mod),
+                                    "canRestart": False,
+                                })
                 for line in (() if total_frames is not None else trace.splitlines()):
                     match = FRAME_RE.match(line)
                     if not match:
@@ -7376,6 +7692,25 @@ class Adapter:
                         self.native_register_scopes[reference] = (self.stop_key, args["frameId"])
                         scopes.append({"name": "Registers", "presentationHint": "registers",
                                        "variablesReference": reference, "expensive": False})
+                        if self.wasm_source_session:
+                            snap = self.query_boundary_snapshot_dict(identified[0])
+                            if snap.get("available"):
+                                snap_fields = {"Safepoint Wasm Offset": f"@{snap.get('wasmOffset', '0')}"}
+                                if snap.get("sourceLocals"):
+                                    snap_fields["Source variables"] = {
+                                        f"{item['name']} ({item['type']})": item["value"]
+                                        for item in snap["sourceLocals"]
+                                    }
+                                if snap.get("wasmLocals"):
+                                    snap_fields["Wasm locals"] = list(snap["wasmLocals"])
+                                if snap.get("wasmOperands"):
+                                    snap_fields["Wasm operand stack"] = list(snap["wasmOperands"])
+                                snap_ref = self.structured_reference(snap_fields, self.stop_key)
+                                scopes.append({
+                                    "name": f"Safepoint Snapshot (@{snap.get('wasmOffset', '0')}, read-only)",
+                                    "variablesReference": snap_ref,
+                                    "expensive": False,
+                                })
                 language_frame = self.source_frame_ordinals.get(args["frameId"])
                 if language_frame is not None:
                     expected_key, row = language_frame

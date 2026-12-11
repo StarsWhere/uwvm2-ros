@@ -183,12 +183,18 @@ namespace uwvm2::imported::ros::scene::communication_worker
          * occupied, even after worker cleanup has been confirmed.
          */
         error pump()noexcept
+        {return advance(true);}
+        /** @brief Settle this action binding after the pair supervisor advanced its shared RPCs. */
+        error settle_ready()noexcept{return advance(false);}
+    private:
+        error advance(bool pump_family)noexcept
         {
             if(!ready())return error::denied;
             std::unique_lock lock{transaction,std::try_to_lock};if(!lock.owns_lock())return error::again;
             if(released){auto status=dispatch->drain_released(current);if(status!=scene::error::success)return static_cast<error>(status);
                 core.reset();facade.reset();released=false;return error::ok;}
-            auto status=factory->pump_actions(),settled=settle(),cleaned=reconcile();
+            auto status=pump_family?factory->pump_actions():error::again;
+            auto settled=settle(),cleaned=reconcile();
             for(auto result:{status,settled,cleaned})if(result!=error::ok&&result!=error::again&&result!=error::busy)return result;
             return status==error::ok||settled==error::ok||cleaned==error::ok?error::ok:error::again;
         }

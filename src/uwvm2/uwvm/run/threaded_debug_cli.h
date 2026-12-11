@@ -328,6 +328,9 @@
                 snapshot.history.replay_until=cursor?cursor:snapshot.history.replay_until;
                 if(!t::encode_threaded_snapshot(snapshot.history,snapshot.modules,data,snapshot.environments))return "error: invalid replay target\n";
                 if(!retire())return "error: original workers have not physically joined\n";
+#if defined(UWVM_IMPORT_ROSV2)
+                ::uwvm2::uwvm::imported::scene::configuration.enter_virtual_replay();
+#endif
                 api::reset_runtime_state_host_api();
                 if(!api::runtime_threaded_profile_snapshot_replay_configure_host_api(data)||prepare_owned_full_cli_source(true,true)!=0||!start())
                 {closed_=true;return "error: replacement refused; old world retired\n";}

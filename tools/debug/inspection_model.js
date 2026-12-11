@@ -9,8 +9,8 @@ const {ROUNDING} = require("./memory_values");
 const PERMISSIONS = ["full", "read-only", "limited", "none"];
 const KINDS = {memory: "Memory", registers: "Registers", wasip1: "WASIp1", wasithread: "WASI Threads", ros: "u2rosv1", scene: "u2rosv2 · Robot scene", preloaddl: "preloaddl", diagnostics: "Diagnostics", breakpoints: "Breakpoints", watch: "Watch"};
 const KIND_ICONS = {memory: "database", registers: "symbol-numeric", wasip1: "terminal", wasithread: "list-tree", ros: "radio-tower", scene: "shield", preloaddl: "file-binary", diagnostics: "info", breakpoints: "debug-breakpoint", watch: "eye"};
-const WASI_GROUPS = {args: "Arguments", env: "Environment", fds: "Descriptors", preopens: "Preopens", policy: "Policy", calls: "Recorded calls"};
-const WASI_ICONS = {args: "list-flat", env: "symbol-field", fds: "files", preopens: "folder-opened", policy: "law", calls: "record"};
+const WASI_GROUPS = {args: "Arguments", env: "Environment", fds: "Descriptors", preopens: "Preopens", checkpoints: "Checkpoints", policy: "Policy", calls: "Recorded calls"};
+const WASI_ICONS = {args: "list-flat", env: "symbol-field", fds: "files", preopens: "folder-opened", checkpoints: "history", policy: "law", calls: "record"};
 const ROS_GROUPS = {capabilities: "Capabilities", sessions: "Sessions", queues: "Queues", services: "Services", actions: "Actions",
   parameters: "Parameters", tf: "Transforms", graph: "Graph", stats: "Interface statistics", calls: "Call statistics",
   trace: "Call metadata", journal: "Recorded calls"};
@@ -253,10 +253,13 @@ function view(model) {
     base.watch = {rows: model.watchRows || [], values: model.data || {}, children: model.watchChildren || {}};
   } else if (model.kind === "registers") {
     base.registers = {rows: model.data ? model.data.variables : [], frame: model.data ? model.data.frameName : undefined,
-      available: !!model.data, canWrite: permission.canWrite};
+      boundary: model.data ? model.data.boundary : undefined,
+      available: !!model.data, canWrite: permission.canWrite, canCapture: model.permission === "full" && !!model.sessionId && !model.running};
   } else if (model.kind === "diagnostics") {
     base.diagnostics = {details: model.data || {}, text: model.diagnostics || (model.data && model.data.Status) || "",
-      permission: model.permission, stopId: model.stopId, dumpPath: model.dumpPath || "", initialSection: model.focusDump ? "capture" : "overview",
+      permission: model.permission, stopId: model.stopId, dumpPath: model.dumpPath || "",
+      recordPath: model.recordPath || model.dumpPath || "", historyPath: model.historyPath || "",
+      initialSection: model.focusDump ? "capture" : "overview",
       dumpReply: model.dumpReply, dumpPolicy: model.dumpPolicy, disclosure: model.dumpDisclosure,
       restorePath: model.restorePath || "", restoreEnvironment: model.restoreEnvironment || "current",
       restoreBindings: model.restoreBindings || "", restoreReply: model.restoreReply,
@@ -272,6 +275,8 @@ function view(model) {
     const data = model.data;
     base.wasip1 = {
       module: model.module, groups: WASI_GROUPS, icons: WASI_ICONS, active: model.wasiGroup,
+      canEdit: model.permission === "full" && !!model.stopId && !model.retired,
+      checkpointPath: model.checkpointPath || "", checkpointResult: model.checkpointResult,
       policy: data && data.policy ? {...groupRows(data.policy), total: data.policy.total, more: !!data.policy.more,
         status: data.policy.status, available: data.policy.available !== false, hasNext: data.policy.more, start: model.policyPage,
         back: !!(model.policyHistory && model.policyHistory.length)} : undefined,

@@ -76,6 +76,9 @@ CHANGED |= {'llvm/lib/Target/ARM/ARMISelLowering.cpp',
 CHANGED |= {'llvm/include/llvm/PassAnalysisSupport.h',
             'llvm/lib/IR/LegacyPassManager.cpp'}
 CHANGED |= {'llvm/include/llvm/CodeGen/LiveVariables.h'}
+CHANGED |= {'llvm/lib/CodeGen/RegisterCoalescer.cpp',
+            'llvm/lib/CodeGen/LiveInterval.cpp'}
+CHANGED |= {'llvm/lib/Transforms/Utils/PromoteMemoryToRegister.cpp'}
 BUILD_POLICY_CHANGED = {'llvm/lib/CodeGen/CMakeLists.txt', 'llvm/cmake/config-ix.cmake'}
 ADDED = {'llvm/test/CodeGen/SystemZ/load-trap-motion.ll',
          'llvm/test/CodeGen/RISCV/rtdyld-call-range.s',

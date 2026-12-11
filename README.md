@@ -62,12 +62,10 @@ ROSv2 is compiled by default with `--import-u2rosv2=y`; its interfaces and resou
 
 The deprecated ROSv1 host families are compiled out by default. Explicit `--import-u2rosv1-ros1=y` and `--import-u2rosv1-ros2=y` rebuilds restore their retained implementations and CLI options. Runtime enablement still requires separate grants and emits the deprecation warning. These old build switches do not enable ROSv2 or authorize native drivers.
 
-The [uwvm2-ros SDK](https://github.com/UlteSoft/uwvm2-ros-sdk) is maintained
-in a separate MIT-licensed repository. It provides language bindings, platform
-SDKs, Xmake examples, bilingual manuals and precompiled development inputs
-distributed with Git LFS. This repository provides the underlying virtual
-machine. See the SDK review documents for qualified language and platform
-scopes. SDK construction grants no ROS authority.
+WROS SDK v2 provides guest language bindings, robot platform interfaces,
+Xmake examples and precompiled development inputs. Its installer pins the
+selected Linux ABI, language and platform to a Git revision. Guest execution
+uses the VM's explicit ROSv2 scene permissions. [SDK v2 and installation](https://github.com/UlteSoft/uwvm2-ros-sdk-v2)
 
 See the [platform SDK build and test guide](documents/how-to-build/ros-platform-sdk.md)
 for explicit vendor selections, source-only imports and numbered test entry points.

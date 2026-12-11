@@ -71,7 +71,7 @@ extern "C++"
                 return checked_result(offset,::uwvm2::runtime::memtag::check_host_access(shared,offset,bytes));
             }
             [[nodiscard]] bool aligned(::std::uint64_t offset,unsigned alignment) noexcept
-            {if((offset&(alignment-1u))==0u)return true;actual.request_trap(trap_memory,module,function,UINT64_MAX);return false;}
+            { return (offset&(alignment-1u))==0u; }
             using byte_type=typename ::uwvm2::runtime::compiler::shared::wasm_threads::atomic_access_traits<1>::type;
             [[nodiscard]] bool copy_in(::std::uint64_t offset,::std::span<::std::byte> out) noexcept
             {

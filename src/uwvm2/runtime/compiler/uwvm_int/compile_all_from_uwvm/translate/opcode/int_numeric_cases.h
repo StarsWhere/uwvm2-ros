@@ -1220,7 +1220,7 @@ case wasm1_code::i32_shl:
         {
             wasm1_code next_op{};  // init
             if(code_curr != code_end) { ::std::memcpy(::std::addressof(next_op), code_curr, sizeof(next_op)); }
-            if(next_op == wasm1_code::i32_load16_u)
+            if(!module_has_memtag_memory && next_op == wasm1_code::i32_load16_u)
             {
                 conbine_pending.kind = conbine_pending_kind::u16_copy_scaled_index_after_shl;
                 break;
@@ -1924,6 +1924,20 @@ case wasm1_code::i64_add:
                     }
                 }
             }
+# if defined(UWVM_SUPPORT_MMAP)
+            if constexpr(CompileOption.is_tail_call)
+            {
+                if(allow_adm16_local_load && !is_polymorphic && module_has_memtag_memory &&
+                   (next_op == wasm1_code::local_get || next_op == wasm1_code::i64_load ||
+                    next_op == wasm1_code::i64_load32_u || next_op == wasm1_code::i32_load ||
+                    next_op == wasm1_code::i32_load16_u || next_op == wasm1_code::i32_load8_u ||
+                    (sizeof(::std::size_t) >= 8u && next_op == wasm1_code::f64_load)))
+                {
+                    conbine_pending.kind = conbine_pending_kind::local_get_const_i64_add;
+                    break;
+                }
+            }
+# endif
         }
 
         stacktop_prepare_push1_if_reachable(bytecode, curr_operand_stack_value_type::i64);
@@ -2350,6 +2364,56 @@ case wasm1_code::i64_and:
 #ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
     if(conbine_pending.kind == conbine_pending_kind::const_i64)
     {
+        if(!is_polymorphic && code_curr != code_end)
+        {
+            if constexpr(!stacktop_enabled ||
+                         stacktop_ranges_merged_for(curr_operand_stack_value_type::i64, curr_operand_stack_value_type::i32))
+            {
+                bool stack_ok{true};
+                if constexpr(stacktop_enabled)
+                {
+                    auto const b_pos{stacktop_range_begin_pos(curr_operand_stack_value_type::i64)};
+                    auto const e_pos{stacktop_range_end_pos(curr_operand_stack_value_type::i64)};
+                    stack_ok = (b_pos != e_pos) && (stacktop_cache_count_for_range(b_pos, e_pos) != 0uz);
+                }
+                if(stack_ok)
+                {
+                    wasm1_code op1{};
+                    ::std::memcpy(::std::addressof(op1), code_curr, sizeof(op1));
+                    if(op1 == wasm1_code::i64_eqz)
+                    {
+                        bool is_nez{};
+                        if((code_curr + 1) != code_end)
+                        {
+                            wasm1_code op2{};
+                            ::std::memcpy(::std::addressof(op2), code_curr + 1, sizeof(op2));
+                            if(op2 == wasm1_code::i32_eqz) { is_nez = true; }
+                        }
+                        (void)validate_integer_compare.template operator()<0x50u>(u8"i64.eqz");
+                        if(is_nez) { (void)validate_integer_compare.template operator()<0x45u>(u8"i32.eqz"); }
+                        wasm1_code after_cmp{};
+                        if(code_curr != code_end) { ::std::memcpy(::std::addressof(after_cmp), code_curr, sizeof(after_cmp)); }
+                        if(after_cmp == wasm1_code::br_if)
+                        {
+                            br_if_fuse.kind = is_nez ? br_if_fuse_kind::i64_and_imm_nz : br_if_fuse_kind::i64_and_imm_eqz;
+                            br_if_fuse.site = bytecode.size();
+                            br_if_fuse.stacktop_currpos_at_site = curr_stacktop;
+                        }
+                        emit_opfunc_to(
+                            bytecode,
+                            is_nez
+                                ? translate::get_uwvmint_i64_and_imm_test_stack_fptr_from_tuple<CompileOption, true>(curr_stacktop, interpreter_tuple)
+                                : translate::get_uwvmint_i64_and_imm_test_stack_fptr_from_tuple<CompileOption, false>(curr_stacktop, interpreter_tuple));
+                        emit_imm_to(bytecode, conbine_pending.imm_i64);
+                        if(after_cmp == wasm1_code::br_if) { br_if_fuse.end = bytecode.size(); }
+                        if constexpr(stacktop_enabled) { codegen_stack_set_top(curr_operand_stack_value_type::i32); }
+                        conbine_pending.kind = conbine_pending_kind::none;
+                        break;
+                    }
+                }
+            }
+        }
+
         emit_opfunc_to(
             bytecode,
             translate::get_uwvmint_i64_binop_imm_stack_fptr_from_tuple<CompileOption,
@@ -2393,6 +2457,36 @@ case wasm1_code::i64_and:
 # endif
     if(conbine_pending.kind == conbine_pending_kind::local_get_const_i64)
     {
+        if(!is_polymorphic && code_curr != code_end)
+        {
+            wasm1_code op1{};
+            ::std::memcpy(::std::addressof(op1), code_curr, sizeof(op1));
+            if(op1 == wasm1_code::i64_eqz && (code_curr + 1) != code_end)
+            {
+                wasm1_code op2{};
+                ::std::memcpy(::std::addressof(op2), code_curr + 1, sizeof(op2));
+                if(op2 == wasm1_code::br_if)
+                {
+                    (void)validate_integer_compare.template operator()<0x50u>(u8"i64.eqz");
+                    conbine_pending.kind = conbine_pending_kind::local_get_const_i64_cmp_brif;
+                    conbine_pending.brif_cmp = conbine_brif_cmp_kind::i64_and_eqz;
+                    break;
+                }
+                if(op2 == wasm1_code::i32_eqz && (code_curr + 2) != code_end)
+                {
+                    wasm1_code op3{};
+                    ::std::memcpy(::std::addressof(op3), code_curr + 2, sizeof(op3));
+                    if(op3 == wasm1_code::br_if)
+                    {
+                        (void)validate_integer_compare.template operator()<0x50u>(u8"i64.eqz");
+                        (void)validate_integer_compare.template operator()<0x45u>(u8"i32.eqz");
+                        conbine_pending.kind = conbine_pending_kind::local_get_const_i64_cmp_brif;
+                        conbine_pending.brif_cmp = conbine_brif_cmp_kind::i64_and_nez;
+                        break;
+                    }
+                }
+            }
+        }
         if(code_curr != code_end)
         {
             wasm1_code next_op{};  // init

@@ -355,7 +355,7 @@ extern "C++"
                 if(!layout.valid || layout.parameter_bytes!=param_bytes || layout.result_bytes!=result_bytes)
                 {fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));return;}
                 auto* const caller=e->child;auto const previous_function=e->function;auto const previous_crossing=e->cross_module;
-                ::uwvm2::extension::memtag::scoped_access_checks tag_checks{callee->module_->memory_policy.check_tags()};
+                ::uwvm2::extension::memtag::scoped_access_checks tag_checks{callee->module_->effective_module_checks_tags()};
                 e->child=callee;e->cross_module=previous_crossing || caller!=callee;
                 using entry=void(UWVM2_RUNTIME_LLVM_JIT_RAW_ENTRY_PTR_ABI*)(::std::uintptr_t,::std::uintptr_t,::std::size_t,::std::uintptr_t,::std::size_t);
                 auto raw=reinterpret_cast<entry>(callee->entries_[target_function-callee->imports_].raw);
@@ -634,7 +634,7 @@ extern "C++"
             ever_entered_=true;
             execution e{*this,lease};
             if(e.cancellation.stop_requested())return run_status::group_stopped;
-            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{module_->memory_policy.check_tags()};
+            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{module_->effective_module_checks_tags()};
             active_=::std::addressof(e);
             struct reset_active{~reset_active(){leave_scalar_region();active_=nullptr;}} reset_scope;
             ::uwvm2::runtime::wasm_threads::execution_scope waits{lease.waits(),e.cancellation,lease.debug_wait_attachment()};
