@@ -10,8 +10,14 @@
 #include <uwvm2/imported/ros/scene/communication_worker_protocol.h>
 #include <uwvm2/imported/ros/scene/communication_receive_contract.h>
 #include <uwvm2/imported/ros/scene/native/communication_static_transport.h>
+#if !defined(UWVM_SCENARIO_SROS_WORKER)
 #include <uwvm2/imported/ros/scene/native/communication_actions_ros2.h>
+#endif
 #include <uwvm2/imported/ros/scene/native/communication_graph_ros2.h>
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+#include <uwvm2/imported/ros/scene/native/communication_sros_network.h>
+#include <uwvm2/imported/ros/scene/communication_sros_audit.h>
+#endif
 #include <fastdds/dds/log/Log.hpp>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -54,7 +60,7 @@ namespace
     struct state
     {
         manifest::specification specification;
-        std::shared_ptr<c::ros2::static_network> network;
+        std::shared_ptr<c::ros2::network_policy> network;
         std::shared_ptr<c::ros2::provider> provider;
         std::shared_ptr<c::registry> registry;
         containers::std_vector<c::handle> resources;
@@ -74,6 +80,11 @@ namespace
         ~state(){for(auto& action:actions)if(action)action->retire();graphs.clear();actions.clear();if(registry)registry->retire();}
     };
     std::shared_ptr<state> current;
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+    std::uint64_t secure_namespace_device{},secure_namespace_inode{};
+    int secure_initial_namespace{-1};
+    s::sros_audit::channel audit;
+#endif
     bool prewarm_logs()
     {
         auto p=uwvm2::utils::allocator::fast_io_strict::native_strict_typed_global_allocator<log_sink>::allocate(1);if(!p)return false;
@@ -85,6 +96,11 @@ namespace
         // These literal SONAMEs refer only to digest-pinned files in the private
         // worker closure. No guest or manifest path reaches dlopen.
         constexpr char const* libraries[]={
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+            "librmw_fastrtps_cpp.so","libstd_msgs__rosidl_typesupport_fastrtps_cpp.so",
+            "libgeometry_msgs__rosidl_typesupport_fastrtps_cpp.so","libstd_msgs__rosidl_typesupport_introspection_cpp.so",
+            "libgeometry_msgs__rosidl_typesupport_introspection_cpp.so"};
+#else
             "librmw_fastrtps_cpp.so","libstd_msgs__rosidl_typesupport_fastrtps_cpp.so","libstd_srvs__rosidl_typesupport_fastrtps_cpp.so",
             "libtf2_msgs__rosidl_typesupport_fastrtps_cpp.so","libgeometry_msgs__rosidl_typesupport_fastrtps_cpp.so",
             "libbuiltin_interfaces__rosidl_typesupport_fastrtps_cpp.so","libaction_msgs__rosidl_typesupport_fastrtps_cpp.so",
@@ -96,6 +112,7 @@ namespace
             "libaction_msgs__rosidl_typesupport_introspection_cpp.so","libunique_identifier_msgs__rosidl_typesupport_introspection_cpp.so",
             "librosgraph_msgs__rosidl_typesupport_introspection_cpp.so","librcl_interfaces__rosidl_typesupport_introspection_cpp.so",
             "libservice_msgs__rosidl_typesupport_introspection_cpp.so"};
+#endif
         for(auto name:libraries)if(!::dlopen(name,RTLD_NOW|RTLD_LOCAL)){std::fprintf(stderr,"worker preload failed: %s: %s\n",name,::dlerror());return false;}
 #if defined(UWVM_ROS_BOUNDED_TOPICS_HEADER)
         if(!c::ros2::approved_bounded_topics::preload())return false;
@@ -137,7 +154,13 @@ namespace
             if(schema&&std::get<c::type_plan>(schema->policy).validate.bounded())return false;
         }
 #endif
-        auto& spec=value.specification;value.network=c::ros2::static_network::install(spec.network);if(!value.network){std::fputs("worker static_network failed\n",stderr);return false;}
+        auto& spec=value.specification;
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+        value.network=c::ros2::sros_network::install(secure_namespace_device,secure_namespace_inode,secure_initial_namespace,static_cast<std::uint32_t>(spec.network.domain));
+#else
+        value.network=c::ros2::static_network::install(spec.network);
+#endif
+        if(!value.network){std::fputs("worker network policy failed\n",stderr);return false;}
         value.provider=containers::make_shared<c::ros2::provider>(c::ros2::builtin_types(),value.network,c::ros2::builtin_services(),+[](std::string_view stage,std::string_view reason)noexcept
         {std::fprintf(stderr,"worker native %.*s: %.*s\n",static_cast<int>(std::min<std::size_t>(stage.size(),32)),stage.data(),static_cast<int>(std::min<std::size_t>(reason.size(),1024)),reason.data());},std::move(bounded));
         c::limits limits{spec.capacity.contexts,spec.capacity.nodes,spec.capacity.topics,spec.capacity.types,spec.capacity.queue_bytes,spec.response_bytes,spec.capacity.services};
@@ -244,9 +267,22 @@ namespace
                 if(maximum>output.size()||256+type->type_identity.size()+type->encoding.size()>output.size()-maximum)return answer(c::error::too_large);
                 if(topic_receive)
                 {
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+                    std::array<char,65> payload_digest{};bool digest_ready{};
+#endif
                     auto status=value.registry->reserve_topic(owner,id,consumer,deadline,[&](c::delivery_reference reference,std::uint64_t until,c::delivery const& message)
-                    {return receive_contract::encode(writer,{id,value.specification.network.generation,reference.sequence,reference.nonce},until,
-                        message.information,0,"topic.message",{type->type_identity,type->encoding,message.body});});
+                    {
+                        bool encoded=receive_contract::encode(writer,{id,value.specification.network.generation,reference.sequence,reference.nonce},until,
+                            message.information,0,"topic.message",{type->type_identity,type->encoding,message.body});
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+                        if(encoded)digest_ready=s::sros_audit::payload(type->type_identity,message.body,payload_digest);
+#endif
+                        return encoded;
+                    });
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+                    if(status==c::error::ok&&(!digest_ready||!audit.emit(request.generation,request.sequence,"take",std::get<c::topic_plan>(definition.policy).resolved_name,payload_digest.data())))
+                        return answer(c::error::io,c::effect::unknown);
+#endif
                     return answer(status);
                 }
                 struct target{wire::writer* writer;c::type_plan const* type;std::uint64_t generation;};
@@ -278,12 +314,21 @@ namespace
             {
                 if(!input.done())return invalid();if(output.size()<8)return answer(c::error::too_large);if(id)return answer(c::error::busy);
                 auto status=value.registry->open_topic(owner,value.owner(value.node_index),value.node(),plan.selected,plan.resolved_name,type->type_identity,plan.direction,id);
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+                if(status==c::error::ok&&plan.direction==c::role::subscription&&!audit.emit(request.generation,request.sequence,"subscribe",plan.resolved_name,nullptr))
+                    return answer(c::error::io,c::effect::unknown);
+#endif
                 if(status==c::error::ok)writer.u64(id);return answer(status);
             }
             if(!id)return answer(c::error::bad_handle);
             if(action==rpc::operation::topic_publish)
             {wire::bytes body;std::uint64_t deadline{};if(!input.blob(body)||!input.u64(deadline)||!input.done())return invalid();c::receipt receipt;
-             auto status=value.registry->publish(owner,id,key,type->type_identity,type->encoding,body,deadline,receipt);return finish(status,receipt);}
+             auto status=value.registry->publish(owner,id,key,type->type_identity,type->encoding,body,deadline,receipt);auto result=finish(status,receipt);
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+             if(result.status==c::error::ok&&result.observed==c::effect::locally_accepted)
+             {std::array<char,65> digest{};if(!s::sros_audit::payload(type->type_identity,body,digest)||!audit.emit(request.generation,request.sequence,"publish",plan.resolved_name,digest.data()))return answer(c::error::io,c::effect::unknown);}
+#endif
+             return result;}
             if(action==rpc::operation::topic_take)
             {
                 if(!input.done())return invalid();bool attempted{},encoded{};auto status=value.registry->take(owner,id,[&](c::delivery const& message)
@@ -331,6 +376,7 @@ namespace
             auto status=value.registry->describe_qos(owner,id,quality,gid,count);if(status!=c::error::ok)return answer(status);
             if(!contract::qos_body(writer,quality)||!writer.blob({gid.data(),count}))return answer(c::error::too_large);return answer(status);
         }
+#if !defined(UWVM_SCENARIO_SROS_WORKER)
         if(definition.kind==cfg::family::action)
         {
             auto const& wrapper=std::get<s::communication_action_dispatch::plan>(definition.policy);auto const& plan=wrapper.policy;
@@ -363,6 +409,7 @@ namespace
             {bool selected{};std::uint64_t goal{};if(!input.boolean(selected)||(selected&&!input.u64(goal))||!input.done())return invalid();c::actions::endpoint_info info;std::optional<c::actions::goal_info> detail;
              auto status=endpoint->describe(owner,info);if(status==c::error::ok&&selected){detail.emplace();status=endpoint->describe(owner,goal,*detail);}if(status==c::error::ok&&!action_contract::encode_state(writer,info,detail))status=c::error::too_large;return answer(status);}
         }
+#endif
         if(definition.kind==cfg::family::graph&&action==rpc::operation::graph_capture)
         {
             if(!input.done())return invalid();auto const& wrapper=std::get<s::communication_graph_dispatch::plan>(definition.policy);
@@ -384,11 +431,36 @@ extern "C" bool uwvm_communication_prepare(wire::bytes input,startup::startup_li
     try
     {
         auto candidate=containers::make_shared<state>();if(manifest::decode(input,16u*1024u*1024u,candidate->specification)!=s::error::success)return false;
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+        for(auto const& definition:candidate->specification.definitions)
+        {
+            if(definition.kind!=cfg::family::context&&definition.kind!=cfg::family::node&&definition.kind!=cfg::family::type&&definition.kind!=cfg::family::topic)return false;
+            if(definition.kind==cfg::family::context&&
+               (definition.backend!=cfg::provider::ros2_sros_worker||std::get<c::context_plan>(definition.policy).network!=c::transport::sros2_isolated))return false;
+            if(definition.kind==cfg::family::node)
+            {auto const& node=std::get<c::node_plan>(definition.policy);if(node.name!="wros_candidate"||node.name_space!="/")return false;}
+            if(definition.kind==cfg::family::topic)
+            {
+                auto const& topic=std::get<c::topic_plan>(definition.policy);
+                auto const* found=manifest::find(candidate->specification,cfg::family::type,topic.type);if(!found)return false;
+                auto const& type=std::get<c::type_plan>(found->policy).type_identity;
+                auto const& name=topic.resolved_name;
+                bool valid=(type=="std_msgs/msg/String"&&(name=="/wasmros_qualification/control"||name=="/wasmros_qualification/challenge"))||
+                    (type=="std_msgs/msg/UInt64"&&(name=="/wros/test/challenge"||name=="/wros/test/ack"||name=="/wros/test/ready/challenge"||name=="/wros/test/ready/ack"))||
+                    (type=="geometry_msgs/msg/Point"&&(name=="/wros/test/goal"||name=="/wros/test/position"))||
+                    (type=="geometry_msgs/msg/Twist"&&name=="/wros/test/cmd_vel");
+                if(!valid)return false;
+            }
+        }
+#endif
         if(limits.request_bytes!=candidate->specification.request_bytes||limits.response_bytes!=candidate->specification.response_bytes||!limits.thread_count)return false;
         if(!prewarm_logs()){std::fputs("worker prewarm logs failed\n",stderr);return false;}
         if(!preload()){std::fputs("worker preload failed\n",stderr);return false;}
+        startup::prepared_backend prepared;prepared.context=candidate.get();
+#if !defined(UWVM_SCENARIO_SROS_WORKER)
         if(!initialize(*candidate)){std::fputs("worker initialize failed\n",stderr);return false;}
-        startup::prepared_backend prepared;prepared.context=candidate.get();if(!notifications(prepared)){std::fputs("worker notifications failed\n",stderr);return false;}
+        if(!notifications(prepared)){std::fputs("worker notifications failed\n",stderr);return false;}
+#endif
         current=std::move(candidate);output=prepared;return true;
     }
     catch(std::exception const& failure){std::fprintf(stderr,"worker prepare exception: %.1024s\n",failure.what());return false;}
@@ -396,9 +468,26 @@ extern "C" bool uwvm_communication_prepare(wire::bytes input,startup::startup_li
 }
 extern "C" bool uwvm_communication_activate(void* opaque,std::span<startup::role_fd const> descriptors) noexcept
 {
-    if(!current||opaque!=current.get()||current->attached||!current->network->activate(descriptors))return false;
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+    (void)opaque;(void)descriptors;return false;
+#else
+    if(!current||opaque!=current.get()||current->attached)return false;
+    auto network=std::dynamic_pointer_cast<c::ros2::static_network>(current->network);
+    if(!network||!network->activate(descriptors))return false;
     current->attached=true;return true;
+#endif
 }
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+extern "C" bool uwvm_sros_configure(std::uint64_t device,std::uint64_t inode,int initial_namespace)noexcept
+{if(current||secure_namespace_device||secure_namespace_inode||!device||!inode||initial_namespace<3)return false;secure_namespace_device=device;secure_namespace_inode=inode;secure_initial_namespace=initial_namespace;return true;}
+extern "C" bool uwvm_sros_set_audit(int fd,char const* session)noexcept
+{return !current&&session&&audit.configure(fd,session);}
+extern "C" bool uwvm_sros_enable(void* opaque)noexcept
+{
+    if(!current||opaque!=current.get()||current->attached||!secure_namespace_device||!secure_namespace_inode||!audit.configured())return false;
+    try{if(!initialize(*current))return false;current->attached=true;return true;}catch(...){return false;}
+}
+#endif
 extern "C" int uwvm_communication_serve(void* opaque) noexcept
 {
     if(!current||opaque!=current.get()||!current->attached)return 130;
@@ -411,6 +500,9 @@ extern "C" int uwvm_communication_serve(void* opaque) noexcept
         std::uint64_t extent{};if(!rpc::request_extent(header,value.specification.network.generation,value.specification.request_bytes,extent))return 132;
         if(!transfer(0,std::span<std::uint8_t>{value.input}.subspan(rpc::header_bytes,extent),false,value.specification.network.frame_deadline_ns,read_deadline))return 133;
         wire::bytes response;if(!value.history.execute({value.input.data(),rpc::header_bytes+extent},[&](auto const& call,auto out){return dispatch(value,call,out);},response))return 134;
+#if defined(UWVM_SCENARIO_SROS_WORKER)
+        if(audit.failed())return 136;
+#endif
         if(!transfer(1,{const_cast<std::uint8_t*>(response.data()),response.size()},true,value.specification.network.frame_deadline_ns,write_deadline))return 135;
     }
 }
