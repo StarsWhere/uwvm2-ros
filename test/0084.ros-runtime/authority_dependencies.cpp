@@ -80,8 +80,36 @@ static void semantic_catalogue_is_exact()
     assert(!s::permits(static_cast<s::purpose>(255),"resource.close")&&!s::permits(s::purpose::device,"parameter.get"));
     assert(s::permits(s::purpose::service,"service.abandon")&&s::permits(s::purpose::action,"action.describe"));
 }
+static void exact_claims_survive_move_and_exposure_cache_collisions()
+{
+    fixture f;
+    std::array<s::admission_claim,s::maximum_admission_claims> claims;
+    for(auto& claim:claims)claim={f.node,"node.open",0,false,true};
+    claims.front()={f.topic,"topic.publish",8};
+    std::string temporary="topic.publish";
+    claims.front().action=temporary;
+    s::group_lease held;
+    assert(f.authority.admit_group(f.who,claims,held)==error::success);
+    temporary[0]='x';
+    assert(!held.matches(f.who,claims));
+    claims.front().action="topic.publish";
+    s::group_lease moved{std::move(held)},reused;
+    assert(!held&&moved.matches(f.who,claims)&&moved.specification(claims.size()-1)->alias=="node");
+    reused=std::move(moved);
+    assert(!moved&&reused.consume(f.who,claims)&&!reused.consume(f.who,claims));
+    assert(!reused.specification(claims.size()));
+    claims.back()={f.node,"node.describe",0,false,true}; // same length as the previously allowed topic.publish
+    assert(f.authority.admit_group(f.who,claims,reused)==error::denied&&!reused&&!reused.specification(0));
+    claims.back()={f.node,"topic.publish",0,false,true};
+    assert(f.authority.admit_group(f.who,claims,reused)==error::denied&&!reused);
+    auto one=std::span{claims}.first(1);
+    assert(f.authority.admit_group(f.who,one,reused)==error::success&&reused.matches(f.who,one));
+    assert(!reused.specification(1));
+    assert(f.authority.revoke("topic",[](auto){})==error::success&&!reused&&!reused.consume(f.who,one));
+}
 int main()
 {
     retained_node_is_not_created_again();dependencies_still_need_authority_and_exposure();grant_only_does_not_bypass_scope_or_attenuation();semantic_catalogue_is_exact();
-    std::cout<<"passed 4 authority dependency security groups\n";
+    exact_claims_survive_move_and_exposure_cache_collisions();
+    std::cout<<"passed 5 authority dependency security groups\n";
 }

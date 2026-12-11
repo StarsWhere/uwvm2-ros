@@ -291,11 +291,25 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
                     for(char c:args) { if(c>='0' && c<='9') { values[count-1u]=values[count-1u]*10u+static_cast<unsigned>(c-'0'); }
                       else if(c==';' && count<16u) { ++count; } }
                     if(code=='H') { y_=values[0] ? values[0]-1u : 0u;x_=count>1u && values[1] ? values[1]-1u : 0u; }
-                    else if(code=='m') { for(unsigned i{};i<count;++i) { auto v{values[i]};
-                        if(v==0u) { style_=cell{}; }else if(v==7u || v==27u) { style_.reverse=v==7u; }
-                        else if(v==1u || v==22u) { style_.bold=v==1u; }
-                        else if((v>=30u && v<=37u)||(v>=90u&&v<=97u)||v==39u) { style_.foreground=v==39u ? 0u : v; }
-                        else if((v>=40u && v<=47u)||(v>=100u&&v<=107u)||v==49u) { style_.background=v==49u ? 0u : v; } } }
+                    else if(code=='m')
+                    {
+                        for(unsigned i{};i<count;++i)
+                        {
+                            auto v{values[i]};
+                            if(v==0u) { style_=cell{}; }
+                            else if(v==7u || v==27u) { style_.reverse=v==7u; }
+                            else if(v==1u || v==22u) { style_.bold=v==1u; }
+                            else if((v==38u || v==48u) && i+1u<count)
+                            {
+                                auto& slot{v==38u ? style_.foreground : style_.background};
+                                if(values[i+1u]==5u && i+2u<count) { slot=0x100u | (values[i+2u] & 0xffu); i+=2u; }
+                                else if(values[i+1u]==2u && i+4u<count)
+                                { slot=0x1000000u | ((values[i+2u]&0xffu)<<16u) | ((values[i+3u]&0xffu)<<8u) | (values[i+4u]&0xffu); i+=4u; }
+                            }
+                            else if((v>=30u && v<=37u)||(v>=90u&&v<=97u)||v==39u) { style_.foreground=v==39u ? 0u : v; }
+                            else if((v>=40u && v<=47u)||(v>=100u&&v<=107u)||v==49u) { style_.background=v==49u ? 0u : v; }
+                        }
+                    }
                     text=text.subview(end+1u);continue;
                 }
                 auto c{decode(text)};auto bytes{text.subview(0u,c.bytes)};text=text.subview(c.bytes);
@@ -331,8 +345,24 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
                 for(auto c{first};c<last;++c)
                 { auto const& value{next_[r*columns_+c]};if(value.width==0u) { continue; }
                   if(value.foreground!=active.foreground || value.background!=active.background || value.reverse!=active.reverse || value.bold!=active.bold)
-                  { delta.append("\x1b[0");if(value.foreground) { ::fast_io::io::print(sink,";",value.foreground); }
-                    if(value.background) { ::fast_io::io::print(sink,";",value.background); }if(value.reverse) { delta.append(";7"); }if(value.bold) { delta.append(";1"); }delta.push_back('m');active=value; }
+                  {
+                      delta.append("\x1b[0");
+                      auto emit_color{[&](unsigned code, unsigned base)
+                      {
+                          if(!code) { return; }
+                          if((code & 0x1000000u) != 0u)
+                          { ::fast_io::io::print(sink,";",base,";2;",(code>>16u)&0xffu,";",(code>>8u)&0xffu,";",code&0xffu); }
+                          else if((code & 0x100u) != 0u)
+                          { ::fast_io::io::print(sink,";",base,";5;",code&0xffu); }
+                          else { ::fast_io::io::print(sink,";",code); }
+                      }};
+                      emit_color(value.foreground, 38u);
+                      emit_color(value.background, 48u);
+                      if(value.reverse) { delta.append(";7"); }
+                      if(value.bold) { delta.append(";1"); }
+                      delta.push_back('m');
+                      active=value;
+                  }
                   delta.append(value.text); }
             }
             previous_.swap(next_);invalid_=false;
@@ -378,6 +408,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
         mutable ::std::size_t memory_rendered_rows_{};
         ::std::uint64_t source_first_{1u}, source_total_{1u}, source_stop_{};
         ::fast_io::string source_path_{}, fd_query_{}, pending_query_{};
+        ::fast_io::string pending_ui_command_{}, gutter_breakpoint_{}, step_mode_label_{"auto"};
         ::std::uint64_t wasip1_module_{};
         console_layout::tree tree_{};
         bool tree_active_{},custom_layout_{};
@@ -399,16 +430,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
         ::fast_io::string drop_hint_{};
         ::std::size_t title_drag_{command_pane+1u};point title_origin_{};bool title_resize_{};box title_box_{};
         ::std::size_t execution_drag_{command_pane+1u},execution_origin_row_{};
-        [[nodiscard]] ::fast_io::string execution_target(box const& b,::std::size_t y) const
+        [[nodiscard]] static bool valid_gutter_prefix(view p) noexcept
+        { return p=="=> " || p=="N> " || p=="   " || p=="*> " || p=="*N " || p=="*  "; }
+        [[nodiscard]] ::fast_io::string gutter_token(box const& b,::std::size_t y) const
         {
             if((b.pane!=0u && b.pane!=1u && b.pane!=4u) || y<=b.top || y>=b.top+b.height) { return {}; }
             auto storage{plain(row(panels_[b.pane],pane_scroll_[b.pane]+y-b.top-1u))};auto text{storage.subview(0u)};
-            if(text.size()<4u || (text.subview(0u,3u)!="=> " && text.subview(0u,3u)!="N> " && text.subview(0u,3u)!="   ")) { return {}; }
+            if(text.size()<4u || !valid_gutter_prefix(text.subview(0u,3u))) { return {}; }
             text=text.subview(3u);auto end{text.find_character(' ')};if(end==::fast_io::containers::npos) { return {}; }
             auto token{text.subview(0u,end)};if(token.empty()) { return {}; }
             auto digits{token};bool const hex{digits.starts_with("0x")};if(hex) { digits=digits.subview(2u); }
             if(digits.empty() || (b.pane==1u)!=hex) { return {}; }
             for(char c:digits) { if(!((c>='0' && c<='9') || (hex && ((c>='a'&&c<='f') || (c>='A'&&c<='F'))))) { return {}; } }
+            return ::fast_io::concat_fast_io(token);
+        }
+        [[nodiscard]] ::fast_io::string execution_target(box const& b,::std::size_t y) const
+        {
+            auto token{gutter_token(b,y)}; if(token.empty()) { return {}; }
             return ::fast_io::concat_fast_io(b.pane==0u ? view{"jump src "} : b.pane==4u ? view{"jump wasm "} : view{"jump asm *"},token);
         }
         static ::fast_io::string plain(view text)
@@ -688,14 +726,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
             emit(::fast_io::concat_fast_io("\x1b[",::fast_io::mnp::dec(number),";",::fast_io::mnp::dec(column),"H"));
             color(UWVM_AES_GRAY); emit("| ");
             auto prefix{source != nullptr ? source->prefix : 0u};
-            if(source_pane && (text.starts_with("=> ") || text.starts_with("N> ") || text.starts_with("   ")))
+            if(source_pane && text.size()>=4u && valid_gutter_prefix(text.subview(0u,3u)))
             {
                 ::std::size_t end{3u};while(end<text.size() && text[end]>='0' && text[end]<='9') { ++end; }
                 if(end>3u && end<text.size() && text[end]==' ') { prefix=::std::min(end+1u,clipped.size()); }
             }
             if(prefix != 0u && prefix <= clipped.size())
             {
-                if(text.starts_with("=> ") || text.starts_with("N> ")) { color(UWVM_AES_YELLOW); } else { color(UWVM_AES_GRAY); }
+                if(text.starts_with("*> ") || text.starts_with("*N ") || text.starts_with("*  ")) { color(UWVM_AES_LT_RED); }
+                else if(text.starts_with("=> ") || text.starts_with("N> ")) { color(UWVM_AES_YELLOW); }
+                else { color(UWVM_AES_GRAY); }
                 emit(clipped.subview(0u,prefix));
                 auto const code{clipped.subview(prefix)};
                 if(source == nullptr) { paint(code,console_source_highlight::style::plain); }
@@ -1164,6 +1204,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
         void hover_reply(view text) { while(!text.empty() && text.back()=='\n') { text=text.subview(0u,text.size()-1u); }tooltip_=styled_clean(text); }
         [[nodiscard]] view fd_query() const noexcept { return fd_query_.subview(0u); }
         [[nodiscard]] ::fast_io::string take_query() { auto query{::std::move(pending_query_)}; pending_query_.clear(); return query; }
+        [[nodiscard]] ::fast_io::string take_ui_command() { auto cmd{::std::move(pending_ui_command_)}; pending_ui_command_.clear(); return cmd; }
+        [[nodiscard]] ::fast_io::string take_gutter_breakpoint() { auto bp{::std::move(gutter_breakpoint_)}; gutter_breakpoint_.clear(); return bp; }
+        void set_step_mode(view mode) { step_mode_label_=::fast_io::concat_fast_io(mode); }
+        [[nodiscard]] ::fast_io::string header_bar_text() const
+        {
+            return ::fast_io::concat_fast_io("UWVM | ", layout_names[static_cast<unsigned>(layout_)],
+                " | mode:", step_mode_label_, " [Src] [Wasm] [ASM] [Cont] [Next] [Step] [Back]");
+        }
         void mouse(console_editing::mouse_event event, dimensions size=terminal_dimensions())
         {
             if(!enabled_ || !mouse_enabled_) { return; }auto const plan{arrange(size)};
@@ -1175,8 +1223,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
                 auto query{hit && hit->pane==execution_drag_ ? execution_target(*hit,event.row) : ::fast_io::string{}};
                 drop_hint_=query.empty() ? ::fast_io::string{} : ::fast_io::concat_fast_io("Move execution: ",query);
                 if(event.released)
-                { if(!query.empty() && event.row!=execution_origin_row_) { pending_query_=::std::move(query); }
-                  execution_drag_=command_pane+1u;drop_hint_.clear(); }
+                {
+                    if(!query.empty() && event.row!=execution_origin_row_) { pending_query_=::std::move(query); }
+                    else if(hit && hit->pane==execution_drag_ && event.row==execution_origin_row_)
+                    {
+                        auto token{gutter_token(*hit,event.row)};
+                        if(!token.empty()) { gutter_breakpoint_=::fast_io::concat_fast_io(::fast_io::mnp::dec(hit->pane)," ",token); }
+                    }
+                    execution_drag_=command_pane+1u;drop_hint_.clear();
+                }
                 return;
             }
             if(title_drag_<=command_pane)
@@ -1217,7 +1272,30 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
                       if(end && p.code==::fast_io::parse_code::ok && p.iter==text.begin()+end) { fd_query_=::fast_io::concat_fast_io("info wasip1 fd ",wasip1_module_," ",fd);pending_query_=fd_query_; } } }
                 }return;
             }
-            if(!hit) { tooltip_.clear();hover_token_.clear();return; }
+            if(!hit)
+            {
+                tooltip_.clear();hover_token_.clear();
+                if(event.row==1u && !event.released && (event.button&3u)==0u && (event.button&96u)==0u)
+                {
+                    auto const dims{rendered_size_.columns ? rendered_size_ : terminal_dimensions()};
+                    if(dims.columns>=30u && dims.rows>=13u)
+                    {
+                        auto const bar{header_bar_text()};
+                        struct button_spec { view label{}, cmd{}; };
+                        for(auto const btn : {
+                            button_spec{"[Src]", "mode src"}, button_spec{"[Wasm]", "mode wasm"}, button_spec{"[ASM]", "mode asm"},
+                            button_spec{"[Cont]", "continue"}, button_spec{"[Next]", "next"}, button_spec{"[Step]", "step"},
+                            button_spec{"[Back]", "step-back"}})
+                        {
+                            auto const pos{bar.subview(0u).find(btn.label)};
+                            if(pos!=::fast_io::containers::npos && pos+btn.label.size()<=dims.columns &&
+                               event.column>=pos+1u && event.column<pos+1u+btn.label.size())
+                            { pending_ui_command_=::fast_io::concat_fast_io(btn.cmd); content_changed_=true; break; }
+                        }
+                    }
+                }
+                return;
+            }
             if((event.button&64u)!=0u) { selection_valid_=false;tooltip_.clear();focus_pane(hit->pane);scroll_pane(hit->pane,(event.button&1u)!=0u,3u);return; }
             if(event.released) { return; }
             if((event.button&32u)!=0u && (event.button&3u)==3u)
@@ -1265,8 +1343,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
             if((hit->pane==0u || hit->pane==1u || hit->pane==4u) && event.column>=hit->left+2u && event.column<hit->left+4u)
             {
                 auto text{plain(row(panels_[hit->pane],pane_scroll_[hit->pane]+event.row-hit->top-1u))};
-                if(text.subview(0u).starts_with("=> ") && !execution_target(*hit,event.row).empty())
+                if((text.subview(0u).starts_with("=> ") || text.subview(0u).starts_with("*> ")) && !execution_target(*hit,event.row).empty())
                 { execution_drag_=hit->pane;execution_origin_row_=event.row;selection_valid_=false;return; }
+                auto token{gutter_token(*hit,event.row)};
+                if(!token.empty())
+                { gutter_breakpoint_=::fast_io::concat_fast_io(::fast_io::mnp::dec(hit->pane)," ",token);selection_valid_=false;content_changed_=true;return; }
             }
             selection_pane_=hit->pane;selection_first_=selection_last_={event.row,::std::clamp(static_cast<::std::size_t>(event.column),hit->left+2u,hit->left+hit->width-4u)};
             selecting_=selection_valid_=true;selection_text_.clear();
@@ -1292,6 +1373,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
             else if(enabled_ && (key == action::page_up || key == action::page_down))
             {
               scroll_pane(code_focus_ ? static_cast<::std::size_t>(selected_[focused_]) : command_pane,key==action::page_down,5u); }
+            else if(enabled_ && (key == action::scroll_up || key == action::scroll_down))
+            {
+              scroll_pane(code_focus_ ? static_cast<::std::size_t>(selected_[focused_]) : command_pane,key==action::scroll_down,2u); }
+            else if(enabled_ && (key == action::focus_next || key == action::focus_prev))
+            {
+              auto index{code_focus_ ? focused_ : selected_count_};
+              index=key == action::focus_next ? (index+1u)%(selected_count_+1u) : (index+selected_count_)%(selected_count_+1u);
+              code_focus_=index<selected_count_; if(code_focus_) { focused_=index; } content_changed_=true;
+            }
+            else if(key == action::fkey_continue) { pending_ui_command_=::fast_io::concat_fast_io("continue"); }
+            else if(key == action::fkey_next) { pending_ui_command_=::fast_io::concat_fast_io("next"); }
+            else if(key == action::fkey_step) { pending_ui_command_=::fast_io::concat_fast_io("step"); }
+            else if(key == action::fkey_finish) { pending_ui_command_=::fast_io::concat_fast_io("finish"); }
+            else if(key == action::fkey_toggle_bp) { pending_ui_command_=::fast_io::concat_fast_io("toggle-bp"); }
 
         }
         void render(console_editing::editor const& editor, dimensions size = terminal_dimensions())
@@ -1302,15 +1397,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::console_tui
             { rendered_size_=size;execution_drag_=command_pane+1u;drop_hint_.clear();selection_valid_=selecting_=false;title_drag_=command_pane+1u;tooltip_.clear();hover_token_.clear();
               }
             emit("\x1b[?25l\x1b[r");
-            if(size.rows < 13u || size.columns < 30u)
+            auto const plan{arrange(size)};
+            if(size.rows < 13u || size.columns < 30u || !plan.valid)
             { for(::std::size_t i{1u}; i<size.rows; ++i) { draw_row(i,view{},size.columns); }
               draw_row(1u, "TUI: enlarge terminal or Ctrl+X A", size.columns); }
             else
             {
-                draw_row(1u, ::fast_io::concat_fast_io("UWVM debugger | layout ", layout_names[static_cast<unsigned>(layout_)],
-                    " | Ctrl+X A toggle | PgUp/PgDn"), size.columns,console_source_highlight::style::keyword);
+                draw_row(1u, header_bar_text(), size.columns,console_source_highlight::style::keyword);
                 draw_row(2u, drop_hint_.empty() ? status_.subview(0u) : drop_hint_.subview(0u), size.columns,console_source_highlight::style::number);
-                auto const plan{arrange(size)};
                 for(::std::size_t i{};i+1u<plan.count;++i)
                 { auto const& box{plan.boxes[i]}; panel(box.top,box.height,static_cast<layout>(box.pane),{box.width,size.rows},box.left); }
                 auto const log_start{plan.log_start}, height{plan.log_height};

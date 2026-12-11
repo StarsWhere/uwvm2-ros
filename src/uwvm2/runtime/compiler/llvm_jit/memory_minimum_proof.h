@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <memory>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
@@ -40,17 +41,23 @@ namespace uwvm2::runtime::compiler::llvm_jit::memory_minimum_proof
             lower->getValue()==minimum->getValue() && upper->isZero();
     }
 
-    [[nodiscard]] inline ::std::size_t discard_unused_bounds_reads(::llvm::Module& module) noexcept
+    [[nodiscard]] inline ::std::size_t discard_unused_bounds_reads(::llvm::Module& module,
+        ::llvm::SmallVectorImpl<::llvm::Function*>* modified_functions = nullptr) noexcept
     {
         ::std::size_t removed{};
-        for(auto& function:module) for(auto& block:function)
+        for(auto& function:module)
         {
-            for(auto at=block.begin();at!=block.end();)
+            bool fn_modified{};
+            for(auto& block:function)
             {
-                auto* load{::llvm::dyn_cast<::llvm::LoadInst>(::std::addressof(*at++))};
-                if(load!=nullptr && redundant_bounds_load(*load,module.getDataLayout()))
-                { load->eraseFromParent(); ++removed; }
+                for(auto at=block.begin();at!=block.end();)
+                {
+                    auto* load{::llvm::dyn_cast<::llvm::LoadInst>(::std::addressof(*at++))};
+                    if(load!=nullptr && redundant_bounds_load(*load,module.getDataLayout()))
+                    { load->eraseFromParent(); ++removed; fn_modified = true; }
+                }
             }
+            if(fn_modified && modified_functions != nullptr) { modified_functions->push_back(&function); }
         }
         return removed;
     }

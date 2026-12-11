@@ -38,6 +38,120 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         ~scoped_access_checks() { access_checks_enabled=previous_; }
     };
 
+    // Exclusive write guard dedicated to memtag's shared_tag_gate_, whose readers
+    // and writers strictly obey the fair PENDING|WRITER protocol (no blind reader
+    // fetch_add). While exclusive ownership is held, bits == WRITER|PENDING and no
+    // other thread modifies it, so unlock is a single release store(0).
+    struct shared_tag_exclusive_guard
+    {
+        ::uwvm2::utils::mutex::rwlock_t* lock_ptr{};
+
+        [[gnu::always_inline]] explicit shared_tag_exclusive_guard(::uwvm2::utils::mutex::rwlock_t& lock) noexcept
+            : lock_ptr(::std::addressof(lock))
+        {
+            namespace locks = ::uwvm2::utils::mutex;
+            constexpr auto writer_mask{locks::rwlock_writer_mask()};
+            constexpr auto pending_mask{locks::rwlock_pending_mask()};
+            unsigned expected{};
+            if(lock_ptr->bits.compare_exchange_strong(
+                   expected, writer_mask | pending_mask,
+                   ::std::memory_order_acq_rel, ::std::memory_order_relaxed)) [[likely]]
+            { return; }
+            acquire_slow(expected);
+        }
+
+        [[gnu::always_inline]] ~shared_tag_exclusive_guard() noexcept
+        {
+            this->lock_ptr->bits.store(0u, ::std::memory_order_release);
+        }
+
+        shared_tag_exclusive_guard() = delete;
+        shared_tag_exclusive_guard(shared_tag_exclusive_guard const&) = delete;
+        shared_tag_exclusive_guard& operator=(shared_tag_exclusive_guard const&) = delete;
+        shared_tag_exclusive_guard(shared_tag_exclusive_guard&&) = delete;
+        shared_tag_exclusive_guard& operator=(shared_tag_exclusive_guard&&) = delete;
+
+    private:
+        [[gnu::noinline, gnu::cold]] void acquire_slow(unsigned old) noexcept
+        {
+            namespace locks = ::uwvm2::utils::mutex;
+            auto& bits{this->lock_ptr->bits};
+            constexpr auto writer_mask{locks::rwlock_writer_mask()};
+            constexpr auto pending_mask{locks::rwlock_pending_mask()};
+            constexpr auto reader_count_mask{locks::rwlock_reader_count_mask()};
+            unsigned spin_count{};
+            bool have_pending_ticket{};
+            for(;;)
+            {
+                if(!have_pending_ticket)
+                {
+                    if((old & pending_mask) != 0u)
+                    {
+                        if(++spin_count > 1000u) { ::fast_io::this_thread::yield(); }
+                        else { locks::rwlock_pause(); }
+                        old = bits.load(::std::memory_order_relaxed);
+                        continue;
+                    }
+                    bool const idle{old == 0u};
+                    auto const desired{idle ? (writer_mask | pending_mask) : (old | pending_mask)};
+                    if(!bits.compare_exchange_weak(old, desired, ::std::memory_order_acq_rel, ::std::memory_order_relaxed))
+                    {
+                        if(++spin_count > 1000u) { ::fast_io::this_thread::yield(); }
+                        else { locks::rwlock_pause(); }
+                        continue;
+                    }
+                    if(idle) { return; }
+                    have_pending_ticket = true;
+                    if(++spin_count > 1000u) { ::fast_io::this_thread::yield(); }
+                    else { locks::rwlock_pause(); }
+                    old = bits.load(::std::memory_order_relaxed);
+                    continue;
+                }
+                if((old & writer_mask) == 0u && (old & reader_count_mask) == 0u)
+                {
+                    auto const desired{old | writer_mask};
+                    if(bits.compare_exchange_weak(old, desired, ::std::memory_order_acquire, ::std::memory_order_relaxed))
+                    { return; }
+                }
+                if(++spin_count > 1000u) { ::fast_io::this_thread::yield(); }
+                else { locks::rwlock_pause(); }
+                old = bits.load(::std::memory_order_relaxed);
+            }
+        }
+    };
+
+    // Call-free non-blocking exclusive try-guard for leaf shared tag bridges.
+    // Succeeds iff shared_tag_gate_ is completely idle (0 -> WRITER|PENDING).
+    struct shared_tag_try_exclusive_guard
+    {
+        ::uwvm2::utils::mutex::rwlock_t* lock_ptr{};
+
+        [[gnu::always_inline]] explicit shared_tag_try_exclusive_guard(::uwvm2::utils::mutex::rwlock_t* lock) noexcept
+        {
+            if(!lock) [[unlikely]] { return; }
+            namespace locks = ::uwvm2::utils::mutex;
+            constexpr auto exclusive_bits{locks::rwlock_writer_mask() | locks::rwlock_pending_mask()};
+            unsigned expected{};
+            if(lock->bits.compare_exchange_strong(
+                   expected, exclusive_bits,
+                   ::std::memory_order_acq_rel, ::std::memory_order_relaxed)) [[likely]]
+            { lock_ptr = lock; }
+        }
+
+        [[gnu::always_inline]] ~shared_tag_try_exclusive_guard() noexcept
+        {
+            if(lock_ptr) { lock_ptr->bits.store(0u, ::std::memory_order_release); }
+        }
+
+        [[nodiscard,gnu::always_inline]] explicit operator bool() const noexcept { return lock_ptr != nullptr; }
+
+        shared_tag_try_exclusive_guard() = delete;
+        shared_tag_try_exclusive_guard(shared_tag_try_exclusive_guard const&) = delete;
+        shared_tag_try_exclusive_guard& operator=(shared_tag_try_exclusive_guard const&) = delete;
+        shared_tag_try_exclusive_guard(shared_tag_try_exclusive_guard&&) = delete;
+        shared_tag_try_exclusive_guard& operator=(shared_tag_try_exclusive_guard&&) = delete;
+    };
+
     enum class access_error : unsigned
     {
         none,
@@ -153,6 +267,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             return check_tags(result,bytes,comparison_mask);
         }
 
+        /// Check a private scalar that can touch at most two allocation granules.
+        template<::std::size_t Bytes>
+        [[nodiscard,gnu::always_inline]] inline access_result check_private_scalar(Address pointer, ::std::uint64_t offset) const noexcept requires (!Shared)
+        {
+            static_assert(Bytes == 1u || Bytes == 2u || Bytes == 4u || Bytes == 8u);
+            auto result{bounds(pointer, offset, Bytes)};
+            if(!result || !has_tags_ || !access_checks_enabled) { return result; }
+            auto const first{static_cast<::std::size_t>(result.address >> 4u)};
+            auto const first_tag{tags_[first]};
+            if(first_tag != result.pointer_tag) [[unlikely]] { return mismatch(result,first,first_tag); }
+            if constexpr(Bytes > 1u)
+            {
+                auto const last{static_cast<::std::size_t>((result.address + Bytes - 1u) >> 4u)};
+                if(last != first)
+                {
+                    auto const last_tag{tags_[last]};
+                    if(last_tag != result.pointer_tag) [[unlikely]] { return mismatch(result,last,last_tag); }
+                }
+            }
+            return result;
+        }
+
     private:
         [[nodiscard]] static access_result mismatch(access_result result, ::std::size_t index,
                                                      ::std::uint8_t actual) noexcept
@@ -203,24 +339,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         }
 
     public:
-        // A complete, pinned interval of up to two words of software tags.
-        // First and last words may overlap, but never reach outside the interval.
+        // A complete, pinned interval of up to 32 software tags (512 bytes).
+        // Overlapping word loads/stores cover the interval without loops and never reach outside it.
         class short_allocation_tags
         {
             friend class shadow_view;
             ::std::uint8_t* tags_;
             ::std::size_t count_;
             static constexpr unsigned halfword_pair_count{2u * sizeof(::std::uint16_t)};
+            static constexpr unsigned word32_pair_count{2u * sizeof(::std::uint32_t)};
+            static constexpr unsigned word64_pair_count{2u * sizeof(::std::uint64_t)};
+            static constexpr unsigned four_word64_count{4u * sizeof(::std::uint64_t)};
 
             short_allocation_tags(::std::uint8_t* tags, ::std::size_t count) noexcept : tags_{tags},count_{count} {}
             template<typename Word>
-            [[nodiscard]] bool matches_pair(::std::uint8_t expected) const noexcept
+            [[nodiscard,gnu::always_inline]] bool matches_pair(::std::uint8_t expected) const noexcept
             {
                 auto const [first,last]{compare_pair<Word>(tags_,count_,expected)};
                 return (first | last) == 0u;
             }
             template<typename Word>
-            void store_pair(::std::uint8_t tag) const noexcept
+            [[gnu::always_inline]] void store_pair(::std::uint8_t tag) const noexcept
             {
                 auto const repeated{static_cast<Word>((::std::numeric_limits<Word>::max()/255u)*tag)};
                 ::std::memcpy(tags_,&repeated,sizeof repeated);
@@ -228,7 +367,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             }
 
         public:
-            static constexpr unsigned maximum_count{2u * sizeof(::std::uint32_t)};
+            static constexpr unsigned maximum_count{8u * sizeof(::std::uint64_t)};
             [[nodiscard]] static constexpr bool supports(Address input, Address bytes) noexcept
             { return bytes && bytes <= granule_size*maximum_count && !((input | bytes) & (granule_size-1u)); }
             // Each byte of this slice covers one complete committed data granule.
@@ -238,17 +377,43 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
                 return {tags.data(),tags.size()};
             }
             [[nodiscard]] explicit operator bool() const noexcept { return tags_ != nullptr; }
-            [[nodiscard]] bool matches(::std::uint8_t expected) const noexcept
+            [[nodiscard,gnu::always_inline]] bool matches(::std::uint8_t expected) const noexcept
             {
-                if(count_ == 1u) { return *tags_ == expected; }
+                if(count_ == 1u) [[likely]] { return *tags_ == expected; }
                 if(count_ <= halfword_pair_count) { return matches_pair<::std::uint16_t>(expected); }
-                return matches_pair<::std::uint32_t>(expected);
+                if(count_ <= word32_pair_count) { return matches_pair<::std::uint32_t>(expected); }
+                if(count_ <= word64_pair_count) { return matches_pair<::std::uint64_t>(expected); }
+                auto const repeated{static_cast<::std::uint64_t>((::std::numeric_limits<::std::uint64_t>::max()/255u)*expected)};
+                if(count_ <= four_word64_count)
+                {
+                    ::std::uint64_t words[4];
+                    ::std::memcpy(words,tags_,16u);
+                    ::std::memcpy(words+2u,tags_+count_-16u,16u);
+                    return ((words[0]^repeated) | (words[1]^repeated) | (words[2]^repeated) | (words[3]^repeated)) == 0u;
+                }
+                ::std::uint64_t words[8];
+                ::std::memcpy(words,tags_,32u);
+                ::std::memcpy(words+4u,tags_+count_-32u,32u);
+                return (((words[0]^repeated) | (words[1]^repeated) | (words[2]^repeated) | (words[3]^repeated)) |
+                        ((words[4]^repeated) | (words[5]^repeated) | (words[6]^repeated) | (words[7]^repeated))) == 0u;
             }
-            void store(::std::uint8_t tag) const noexcept
+            [[gnu::always_inline]] void store(::std::uint8_t tag) const noexcept
             {
-                if(count_ == 1u) { *tags_=tag; }
+                if(count_ == 1u) [[likely]] { *tags_=tag; }
                 else if(count_ <= halfword_pair_count) { store_pair<::std::uint16_t>(tag); }
-                else { store_pair<::std::uint32_t>(tag); }
+                else if(count_ <= word32_pair_count) { store_pair<::std::uint32_t>(tag); }
+                else if(count_ <= word64_pair_count) { store_pair<::std::uint64_t>(tag); }
+                else if(count_ <= four_word64_count)
+                {
+                    auto const repeated{static_cast<::std::uint64_t>((::std::numeric_limits<::std::uint64_t>::max()/255u)*tag)};
+                    ::std::uint64_t const pair[2]{repeated,repeated};
+                    ::std::memcpy(tags_,pair,16u);
+                    ::std::memcpy(tags_+count_-16u,pair,16u);
+                }
+                else
+                {
+                    ::std::memset(tags_,tag,count_);
+                }
             }
         };
 
@@ -413,37 +578,57 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         // No partial update is permitted when any part of the range is invalid.
         [[nodiscard]] access_result store(Address pointer, ::std::uint64_t bytes) const noexcept
         {
+            bool ignored{};
+            return store_with_zero(pointer, bytes, false, ignored);
+        }
+        [[nodiscard]] access_result store_with_zero(Address pointer, ::std::uint64_t bytes,
+            bool zero_aligned_data, bool& hardware_zeroed) const noexcept
+        {
+            hardware_zeroed = false;
             if constexpr(Shared)
             {
                 if(tag_write_gate_ != nullptr)
                 {
-                    ::uwvm2::utils::mutex::rw_fair_unique_guard_t held{*tag_write_gate_};
-                    return store_under_lease(pointer, bytes);
+                    shared_tag_exclusive_guard held{*tag_write_gate_};
+                    return store_under_lease(pointer, bytes, zero_aligned_data, hardware_zeroed);
                 }
             }
-            return store_under_lease(pointer, bytes);
+            return store_under_lease(pointer, bytes, zero_aligned_data, hardware_zeroed);
         }
 
     private:
-        [[nodiscard]] access_result store_under_lease(Address pointer, ::std::uint64_t bytes) const noexcept
+        [[nodiscard]] access_result store_under_lease(Address pointer, ::std::uint64_t bytes,
+            bool zero_aligned_data, bool& hardware_zeroed) const noexcept
         {
             auto result{bounds(pointer, 0u, bytes)};
             if(!result || bytes == 0u) { return result; }
-            write_tags(result,bytes);
+            if(zero_aligned_data && !Shared && (result.address & 15u) == 0u && (bytes & 15u) == 0u)
+            { hardware_zeroed = write_tags<false, true>(result, bytes); }
+            else
+            { hardware_zeroed = write_tags<false, false>(result, bytes); }
             return result;
         }
 
-        template<bool Allocation = false>
-        void write_tags(access_result const& result,::std::uint64_t bytes) const noexcept
+        template<bool Allocation = false, bool ZeroData = false>
+        bool write_tags(access_result const& result,::std::uint64_t bytes) const noexcept
         {
             auto const first{static_cast<::std::size_t>(result.address >> 4u)};
             auto const end{static_cast<::std::size_t>(((result.address + bytes - 1u) >> 4u) + 1u)};
+            auto const count{end - first};
+            bool hardware_zeroed{false};
 #if defined(__linux__) && defined(__aarch64__)
             if(hardware_base_ != nullptr)
             {
-                for(auto index{first}; index != end; ++index)
-                { hardware_mte::store_tag(hardware_base_ + index * 16u, result.pointer_tag); }
-                hardware_mte::finish_tag_writes();
+                if constexpr(!Shared && ZeroData)
+                {
+                    hardware_mte::store_tags_span<true>(hardware_base_ + first * 16u, count, result.pointer_tag);
+                    hardware_zeroed = true;
+                }
+                else
+                {
+                    hardware_mte::store_tags_span<false>(hardware_base_ + first * 16u, count, result.pointer_tag);
+                }
+                if constexpr(Shared) { hardware_mte::finish_tag_writes(); }
             }
 #endif
             if constexpr(Shared)
@@ -453,20 +638,43 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             }
             else
             {
-                auto const count{end-first};
-                if constexpr(Allocation)
+                if(count <= short_allocation_tags::maximum_count)
                 {
-                    if(count <= short_allocation_tags::halfword_pair_count)
-                    {
-                        short_allocation_tags{tags_+first,count}.store(result.pointer_tag);
-                        return;
-                    }
+                    short_allocation_tags{tags_+first,count}.store(result.pointer_tag);
+                    return hardware_zeroed;
                 }
                 ::std::memset(tags_+first,result.pointer_tag,count);
             }
+            return hardware_zeroed;
         }
 
     public:
+        template<bool ZeroData = false>
+        [[nodiscard,gnu::always_inline]] bool write_hw_tags(::std::size_t first_granule,
+            ::std::size_t granule_count, ::std::uint8_t tag) const noexcept requires (!Shared)
+        {
+#if defined(__linux__) && defined(__aarch64__)
+            if(hardware_base_ != nullptr)
+            {
+                hardware_mte::store_tags_span<ZeroData>(hardware_base_ + first_granule * 16u, granule_count, tag);
+                return ZeroData;
+            }
+#else
+            static_cast<void>(first_granule); static_cast<void>(granule_count); static_cast<void>(tag);
+#endif
+            return false;
+        }
+
+        template<::std::unsigned_integral Address2 = Address>
+        [[nodiscard]] constexpr ::std::byte* hardware_base() const noexcept
+        {
+#if defined(__linux__) && defined(__aarch64__)
+            return hardware_base_;
+#else
+            return nullptr;
+#endif
+        }
+
         // The native caller has proved the complete shadow interval against
         // the owner's acquired data length and excludes concurrent tag writes.
         [[nodiscard]] static bool matches_committed_private_tags(::std::span<::std::uint8_t const> tags,
@@ -503,12 +711,18 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
                 }
                 else { return view_.check_tags(result,bytes_,0xffu); }
             }
-            [[nodiscard]] access_result store(::std::uint8_t tag) const noexcept requires (!Shared)
+            [[nodiscard]] access_result store(::std::uint8_t tag, bool zero_aligned_data = false,
+                bool* hardware_zeroed = nullptr) const noexcept requires (!Shared)
             {
                 auto result{proof_};
                 if(!result || !bytes_) { return result; }
                 result.pointer_tag=tag;
-                view_.template write_tags<true>(result,bytes_);
+                bool z{false};
+                if(zero_aligned_data && (result.address & 15u) == 0u && (bytes_ & 15u) == 0u)
+                { z = view_.template write_tags<true, true>(result, bytes_); }
+                else
+                { z = view_.template write_tags<true, false>(result, bytes_); }
+                if(hardware_zeroed != nullptr) { *hardware_zeroed = z; }
                 return result;
             }
         };

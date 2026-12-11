@@ -32,7 +32,19 @@ int main()
     assert(invoke(who,cap,{&extra,1})==error::invalid&&result.empty());
     assert(invoke(who,other,{})==error::denied&&result.empty());
     assert(invoke(foreign,cap,{})!=error::success&&result.empty());
+    // A checkpoint handoff preserves the opener of retained handles and
+    // removes both ownership and cached lookup for discarded handles.
+    s::lease checked;assert(authority->dependency(who,other,"context.open",checked)==error::success);checked.release();
+    int replacement_identity{};s::caller replacement{&replacement_identity,2};
+    std::array mapping{std::pair{who,replacement}};
+    std::array<s::handle,1> keep{cap};std::span<s::handle const> retained{keep};
+    assert(authority->rebind_principals(mapping,&retained));
+    assert(invoke(who,cap,{})==error::denied&&result.empty());
+    assert(invoke(replacement,cap,{})==error::success&&!native->creations);
+    result.clear();
+    assert(!authority->opened_by(replacement,other));
+    assert(authority->dependency(replacement,other,"context.open",checked)==error::bad_handle);
     assert(authority->revoke("allowed",[&](auto alias){dispatch.revoke(alias);})==error::success);
-    assert(invoke(who,cap,{})!=error::success&&result.empty());
+    assert(invoke(replacement,cap,{})!=error::success&&result.empty());
     std::cout<<"PASS explicitly authorized communication profile description\n";
 }

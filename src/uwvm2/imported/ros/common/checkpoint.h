@@ -48,4 +48,7 @@ namespace uwvm2::imported::ros::checkpoint
     using prepare_recorded_function = status(*)(::std::span<member const>,
         ::std::span<environment_owner const>, owner&) noexcept;
     inline ::std::atomic<prepare_recorded_function> prepare_recorded_hook{};
+    inline ::std::atomic<prepare_function> prepare_scene_hook{};
+    inline ::std::atomic<capture_function> capture_scene_hook{};
+    inline ::std::atomic<prepare_recorded_function> prepare_recorded_scene_hook{};
 }

@@ -409,12 +409,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
                         this->mapped_reservation_bytes = bytes;
                         auto const full{mmap_reservation::full_window(mmap_reservation::host_bits, this->status == mmap_memory_status_t::wasm64,
                             this->reservation_adm_bits, custom_page_size, platform_page)};
-                        this->full_protection = full && bytes >= full;
+                        this->full_protection = !this->require_dynamic_determination_memory_size_cached && full && bytes >= full;
                         break;
                     }
                     mmap_reservation::release(bytes, this->reservation_participates());
                 }
-                if(this->allow_reservation_fallback && (mmap_reservation::host_bits < 64u || this->reservation_adm_bits))
+                // A 64-bit host can have less user virtual address space than
+                // the default pool. A plain memory64 owner can use a smaller
+                // partial window when the OS declines its automatic reservation.
+                bool const retry_automatic_memory64{charged && !this->reservation_manual && this->status == mmap_memory_status_t::wasm64};
+                if(this->allow_reservation_fallback && (mmap_reservation::host_bits < 64u || this->reservation_adm_bits || retry_automatic_memory64))
                 {
                     // A smaller guard can still cover the entire manual data quota.
                     // An automatic quota can shrink to the initial page count.

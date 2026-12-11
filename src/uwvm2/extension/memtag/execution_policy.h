@@ -14,17 +14,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
 
     inline constexpr owner_backend default_owner_backend{owner_backend::automatic};
 
-    enum class runtime_tag_mode : unsigned char { checked, unchecked };
+    enum class runtime_tag_mode : unsigned char { checked, unchecked, disabled };
 
     struct module_memory_policy
     {
         owner_backend backend{default_owner_backend};
         runtime_tag_mode mode{runtime_tag_mode::checked};
-        bool store_tags_by_default{true};
-        bool explicit_tag_access{};
 
         [[nodiscard]] constexpr bool check_tags() const noexcept { return mode == runtime_tag_mode::checked; }
-        [[nodiscard]] constexpr bool requires_tag_storage() const noexcept { return explicit_tag_access || !check_tags(); }
+        [[nodiscard]] constexpr bool maintain_tags() const noexcept { return mode != runtime_tag_mode::disabled; }
     };
 
     // A published VM can contain both software and hardware owners. This flag
@@ -37,6 +35,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
     // Configured during cold startup, before any owner or generated code is
     // published. Atomic reads also make the policy safe for admitted workers.
     inline ::std::atomic<fault_delivery> selected_fault_delivery{fault_delivery::synchronous};
+    inline ::std::atomic<bool> selected_asymmetric_delivery{false};
+    inline ::std::atomic<bool> selected_store_only_checking{false};
     inline ::std::atomic<unsigned> asynchronous_worker_count{1u};
     enum class report_action : unsigned char { crash, silent_log };
     inline ::std::atomic<report_action> selected_report_action{report_action::crash};
@@ -54,10 +54,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
     { return mode==fault_delivery::hardware_sync || mode==fault_delivery::hardware_async; }
     [[nodiscard]] inline bool asynchronous_requested() noexcept
     { return is_asynchronous(selected_fault_delivery.load(::std::memory_order_relaxed)); }
+    [[nodiscard]] inline bool asymmetric_requested() noexcept
+    { return selected_asymmetric_delivery.load(::std::memory_order_relaxed); }
+    [[nodiscard]] inline bool store_only_requested() noexcept
+    { return selected_store_only_checking.load(::std::memory_order_relaxed); }
     [[nodiscard]] inline bool hardware_requested() noexcept
     { return is_hardware(selected_fault_delivery.load(::std::memory_order_relaxed)); }
     [[nodiscard]] inline bool hardware_checked_access_requested() noexcept
     { return (hardware_requested() || selected_hardware_owner.load(::std::memory_order_acquire)) && !logging_requested(); }
+    [[nodiscard]] inline bool pure_asynchronous_requested() noexcept
+    { return asynchronous_requested() && !asymmetric_requested(); }
+    [[nodiscard]] inline bool software_asymmetric_fast_trap() noexcept
+    { return asymmetric_requested() && !hardware_checked_access_requested() && !logging_requested(); }
+    [[nodiscard]] inline bool deferred_asynchronous_requested() noexcept
+    { return asynchronous_requested() && !software_asymmetric_fast_trap(); }
     // Cold host-only setters preserve the other axis regardless of CLI order.
     inline void select_backend(bool hardware) noexcept
     {
@@ -65,10 +75,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
         selected_fault_delivery.store(hardware ? (async?fault_delivery::hardware_async:fault_delivery::hardware_sync) :
             (async?fault_delivery::software_async:fault_delivery::synchronous),::std::memory_order_relaxed);
     }
+    inline void select_memtag_mode(bool async, bool asymm = false, bool store_only = false) noexcept
+    {
+        selected_asymmetric_delivery.store(asymm,::std::memory_order_relaxed);
+        selected_store_only_checking.store(store_only,::std::memory_order_relaxed);
+        bool const hardware{hardware_requested()};
+        bool const effective_async{async || asymm};
+        selected_fault_delivery.store(hardware ? (effective_async?fault_delivery::hardware_async:fault_delivery::hardware_sync) :
+            (effective_async?fault_delivery::software_async:fault_delivery::synchronous),::std::memory_order_relaxed);
+    }
     inline void select_delivery(bool async) noexcept
     {
-        bool const hardware{hardware_requested()};
-        selected_fault_delivery.store(hardware ? (async?fault_delivery::hardware_async:fault_delivery::hardware_sync) :
-            (async?fault_delivery::software_async:fault_delivery::synchronous),::std::memory_order_relaxed);
+        select_memtag_mode(async, false, false);
     }
 }

@@ -95,23 +95,15 @@ def exercise(kind, runtime, wat2wasm, directory):
         stale = request(f"dump record start {int(origin) + 1}")
         assert "snapshot-record rejected" in stale and "origin-wasm-state=" not in stale, stale
         started = request("dump record start " + origin)
-        if kind == "scene":
-            assert "snapshot-record rejected" in started and "origin-wasm-state=unavailable" in started, started
-        else:
-            assert "snapshot-record mode=1" in started, started
+        assert "snapshot-record mode=1" in started, started
         end, end_generation = reach(marker)
         assert generation == end_generation
         archive = directory / "interval.uwsnap"
         reply = request(f"dump record save {end} {archive}")
-        if kind == "scene":
-            assert "snapshot-record rejected" in reply and not archive.exists(), reply
-            output = directory / "observed.uwsnap"
-            assert "wasm-dump saved" in request(f"dump wasm full {end} {output}")
-            components = decode(output.read_bytes()).describe()["records"]
-            assert any(row["kind"] == "wasm-state" and row["capture"] == "unavailable" for row in components)
-            assert any(row["kind"] == "wasm-module" and row["capture"] == "complete" for row in components)
-            return {"module_sha256": digest(wasm), "full_dump_sha256": digest(output)}
         assert "saved=1" in reply and archive.is_file(), reply
+        if kind == "scene":
+            components = decode(archive.read_bytes()).describe()["records"]
+            assert any(row["kind"] == "rosv2" and row["capture"] == "partial" for row in components), components
         restored = request(f"dump replay {end} {archive}")
         assert "snapshot-restored stop=" in restored and "source=ready" in restored, restored
         restored_position = request("status")

@@ -815,7 +815,7 @@ bool LiveRange::isLiveAtIndexes(ArrayRef<SlotIndex> Slots) const {
     return false;
 
   // Look for each slot in the live range.
-  for ( ; SlotI != SlotE; ++SlotI) {
+  while (SlotI != SlotE) {
     // Go to the next segment that ends after the current slot.
     // The slot may be within a hole in the range.
     SegmentI = advanceTo(SegmentI, *SlotI);
@@ -825,7 +825,12 @@ bool LiveRange::isLiveAtIndexes(ArrayRef<SlotIndex> Slots) const {
     // If this segment contains the slot, we're done.
     if (SegmentI->contains(*SlotI))
       return true;
-    // Otherwise, look for the next slot.
+    // The next segment starts after this slot. A late-starting interval can
+    // share a function with thousands of earlier, sorted register-mask slots.
+    // Skip the whole gap when the immediately following slot is also early.
+    ++SlotI;
+    if (SlotI != SlotE && *SlotI < SegmentI->start)
+      SlotI = std::lower_bound(SlotI + 1, SlotE, SegmentI->start);
   }
 
   // We didn't find a segment containing any of the slots.

@@ -61,14 +61,15 @@ def main():
         "compiler_sha256": sha(prefix / "bin/clang++"), "linker_sha256": sha(prefix / "bin/ld.lld"),
         "scope": "Finite ROS units only; existing product configure environment is unchanged."})
     unit_driver = source / "test/0073.ros-tests/support/source/ros/run_unit.py"
-    for suite, timeout in (("security", 240), ("ipc", 720)):
+    sdk = source / "tools/ci/linux_smoke/frozen-sdk"
+    for suite, timeout in (("scene-authority", 240), ("sdk-v2-wire", 240), ("ipc", 720)):
         # Linux sockaddr_un is bounded. Keep real IPC paths short and private;
         # retain all subreceipts, logs and binaries before owned temporary cleanup.
         with tempfile.TemporaryDirectory(prefix="uq-", dir="/tmp") as temporary:
             unit_out = Path(temporary) / suite
             try:
                 status = run("ros-" + suite + "-units", ("implementation",),
-                             [sys.executable, "-B", unit_driver, "--suite", suite, "--out", unit_out],
+                             [sys.executable, "-B", unit_driver, "--suite", suite, "--sdk-root", sdk, "--out", unit_out],
                              timeout, (unit_driver,), environment=unit_environment)
             finally:
                 if unit_out.exists():
@@ -79,7 +80,7 @@ def main():
     configure = ["xmake", "f", "-y", "-c", "-m", "release", "--use-llvm-compiler=y",
                  "--sdk=" + str(args.llvm_prefix.resolve(strict=True)), "--stdlib=libc++", "--march=none",
                  "--static=none", "--execution-int=none", "--execution-jit=llvm",
-                 "--import-u2rosv1-ros1=y", "--import-u2rosv1-ros2=y", "--linux-native-debug=y", "--use-cxx-module=n",
+                 "--import-u2rosv2=y", "--linux-native-debug=y", "--use-cxx-module=n",
                  "--llvm-runtimes-provider=bundled", "--llvm-build-jobs=1", "--openssl-provider=bundled",
                  "--openssl-build-jobs=1", "--enable-lto=n", "--strip=none", "--ccache=n", "--build-source-id=" + identity]
     status = run("configure", ("build",), configure, 1800)
@@ -121,7 +122,7 @@ def main():
         "host_machine": os.uname().machine, "dependencies": {
             name: {"physical_path": str(Path(name).resolve(strict=True)), "sha256": sha(name)} for name in dependencies}})
     save(out / "product.json", {"path": str(binary), "sha256": sha(binary), "source_id": identity,
-                               "mode": "release", "ros_imports": [1, 2], "execution": "AOT", "stack": "checked native unwind",
+                               "mode": "release", "ros_imports": ["uwvm_ros_v2"], "execution": "AOT", "stack": "checked native unwind",
                                "native_ros": "UNTESTED", "qemu": "UNTESTED", "performance": "UNTESTED"})
     shutil.copy2(binary, out / "uwvm2-ros")
     status = run("version", ("execution",), [binary, "--version"], 60, (binary,))

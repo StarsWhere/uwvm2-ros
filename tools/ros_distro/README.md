@@ -125,13 +125,16 @@ run, and native mode must agree with the explicit actual tool-host platform.
 
 ## Run a fresh source-bound matrix
 
-Freeze the complete implementation. The current freeze helper does not select
-the whole `tools/` directory, so explicitly include this new narrow subtree:
+The native distribution matrix uses the historical Gateway from commit
+`36344458c0ead59e3a5827dd99478b0afb602d2f` of this repository. Check out
+that revision separately. The freeze pairs its native sources and witnesses
+with the distribution tools from the current VM commit and verifies each file
+against its Git blob. The hosted ROSv2 product job exercises the current guest SDK.
 
 ```sh
-python3 -B tests/ros_acceptance/freeze_source.py \
+python3 -B test/0073.ros-tests/support/source/ros_acceptance/freeze_source.py \
   --source /absolute/uwvm2-ros --out /var/tmp/ros-distro-source-r1 \
-  --extra tools/ros_distro=/absolute/uwvm2-ros/tools/ros_distro
+  --distro-gateway /absolute/historical-native-gateway
 ```
 
 Create a closed selection document containing only absolute profile paths:
@@ -256,8 +259,8 @@ opened headers are kept. This records the real retained dependency closure; it
 does not manufacture a unique full-MD invocation or complete external toolchain
 and runtime-library closure. Those scopes remain explicitly unqualified.
 
-`tests/ros_distro/test_profiles.py` provides pure configuration/argv contracts.
-The new CI workflow runs them on pull requests and performs **real** serial
+`test/0073.ros-tests/support/source/ros_distro/test_profiles.py` exercises configuration and command arguments.
+CI runs these checks on changes to the matrix and performs serial
 Gateway builds/native SDK topic runs only on a manually selected, provisioned
 self-hosted Linux runner carrying at least two explicit host profiles. That
 runner can itself be the user's explicitly admitted container. Its evidence

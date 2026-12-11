@@ -65,7 +65,6 @@ namespace uwvm2::imported::ros::scene
             return true;
 #endif
         }
-        bool available()const noexcept{return same_process()&&ready.load(std::memory_order_acquire)&&!retired.load();}
         std::shared_ptr<communication_dispatch> target(std::string_view alias)const noexcept
         {if(domains.empty())return core;for(auto const& row:routes)if(row.alias==alias)return row.dispatcher;return {};}
         std::shared_ptr<communication_action_dispatch> action_target(std::string_view alias)const noexcept
@@ -126,6 +125,7 @@ namespace uwvm2::imported::ros::scene
         communication_host& operator=(communication_host const&)=delete;
         ~communication_host(){retire();}
         /// @brief Host-only access for immutable plan binding and provider preparation.
+        bool available()const noexcept{return same_process()&&ready.load(std::memory_order_acquire)&&!retired.load();}
         std::shared_ptr<communication_dispatch> dispatcher()const noexcept{return same_process()?core:std::shared_ptr<communication_dispatch>{};}
         /** @brief Mint a private registry for one sealed worker in the same authority environment.
          * @details Equal ROS type/profile names on distinct workers remain local

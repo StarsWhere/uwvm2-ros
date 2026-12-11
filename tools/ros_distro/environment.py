@@ -12,7 +12,7 @@ import sys
 
 sys.dont_write_bytecode = True
 from common import atomic_json, require
-from profile import ROS1_HISTORICAL
+from profile import ROS1_HISTORICAL, ROS2_PRERELEASE
 
 KEYS = ("PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PYTHONPATH", "CMAKE_PREFIX_PATH",
         "AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH", "ROS_PACKAGE_PATH", "PKG_CONFIG_PATH",
@@ -22,7 +22,7 @@ KEYS = ("PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PYTHONPATH", "CMAKE_PRE
 def classify_setup(profile, environment):
     """Retain absent historical metadata without inventing an SDK identity.
 
-    Pre-Groovy source trees can predate modern ROS_DISTRO hooks. A required
+    Early ROS source trees can predate modern ROS_DISTRO hooks. A required
     physical source lock permits that absence. Any nonempty contradictory
     export still fails. This is not an upstream authenticity certificate and
     does not replace any actual feature, link or native behavior requirement.
@@ -30,7 +30,7 @@ def classify_setup(profile, environment):
     distro = environment.get("ROS_DISTRO")
     if profile["distro"] == "legacy":
         scope = "USER_LEGACY_SOURCE_LOCK_LABEL"
-    elif profile["distro"] in ROS1_HISTORICAL and not distro:
+    elif profile["distro"] in ROS1_HISTORICAL + ROS2_PRERELEASE and not distro:
         require(profile["sdk"]["source_lock"] is not None, "historical setup without metadata requires source lock")
         scope = "HISTORICAL_LOCKED_SOURCE_LABEL_NO_SETUP_DISTRO_EXPORT"
     else:

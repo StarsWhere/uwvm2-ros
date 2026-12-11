@@ -77,7 +77,7 @@ def main():
     key = "runtime.memory-pages"
     preloads = [v for name in ("base", "lidar", "camera") for v in ("--wasm-preload-library", files[name], name)]
     groups = ["--wasm-policy-global", key, "1:2", "--wasm-policy-group-add-module", "sensors", "lidar",
-              "--wasm-policy-group", "sensors", key, "2:4", "--wasm-policy-group-add-module", "sensors", "camera",
+              "--wasm-policy-group", "sensors", key, "2:4",
               "--wasm-policy-single", "app", key, "0:0"]
     single = ["--wasm-policy-single", "camera", key, "3:6"]
     indexed = ["--wasm-set-memory-limit", "lidar", "1", "4", "5"]
@@ -91,7 +91,8 @@ def main():
 
     run("global/group/single/index through aliases", preloads + groups + single + indexed)
     run("reordered settings and preloads", indexed + single + groups + preloads)
-    run("legacy all above group", indexed + legacy + groups + preloads)
+    run("legacy all above group", indexed + legacy + groups +
+        ["--wasm-policy-group-add-module", "sensors", "camera"] + preloads)
     run("minimum alone replaces the complete pair", groups + single[:-1] + ["3"] + indexed + preloads, "open")
     run("an importer has no local index for its aliases", groups + single + indexed + preloads +
         ["--wasm-set-memory-limit", "app", "0", "0", "0"], status=126, message="Unknown local memory definition")

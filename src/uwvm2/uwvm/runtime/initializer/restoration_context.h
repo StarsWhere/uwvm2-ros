@@ -552,7 +552,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             chunk.bytes.data(), chunk.bytes.size());
                     }
                     auto const saved_tag_start{tag_bits ? ::std::optional<unsigned>{ml::tag_start(layout_word)} : ::std::nullopt};
-                    if(!details::configure_owner_addressing(actual, name, module->memory_policy, saved_tag_start) ||
+                    if(!details::configure_owner_addressing(actual, name, actual.checks_memory_tags(), saved_tag_start) ||
                        ml::encode(memory.memtag_shadow) != layout_word) { return false; }
                     if(tag_bits!=0u)
                     {

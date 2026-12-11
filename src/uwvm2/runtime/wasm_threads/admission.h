@@ -35,11 +35,22 @@ namespace uwvm2::runtime::wasm_threads
     struct threaded_llvm_module_limits
     {
         static constexpr ::std::size_t default_blocks{threaded_llvm_ir_limits::maximum_blocks};
-        static constexpr ::std::size_t maximum_blocks{1uz << 20u};
+        static constexpr ::std::size_t ordinary_blocks{1uz << 20u};
+        static constexpr ::std::size_t maximum_blocks{1uz << 22u};
+        static constexpr ::std::size_t maximum_instructions{1uz << 24u};
         ::std::size_t instructions{threaded_llvm_ir_limits::default_instructions};
         ::std::size_t blocks{default_blocks};
         [[nodiscard]] constexpr bool valid() const noexcept
-        { return threaded_llvm_ir_limits{instructions}.valid() && blocks != 0u && blocks <= maximum_blocks; }
+        { return threaded_llvm_ir_limits{instructions}.valid() && blocks != 0u && blocks <= ordinary_blocks; }
+        [[nodiscard]] constexpr bool valid(::std::size_t code_bytes) const noexcept
+        {
+            // A larger work allowance requires an explicit, correspondingly sized
+            // per-child grant. Division keeps boundary checks exact on 32-bit hosts.
+            return instructions != 0u && instructions <= maximum_instructions &&
+                   blocks != 0u && blocks <= maximum_blocks &&
+                   (instructions <= threaded_llvm_ir_limits::maximum_instructions || instructions <= code_bytes / 64u) &&
+                   (blocks <= ordinary_blocks || blocks <= code_bytes / 128u);
+        }
     };
     struct threaded_llvm_limits
     {
@@ -72,7 +83,7 @@ namespace uwvm2::runtime::wasm_threads
 
         [[nodiscard]] constexpr bool valid(::std::size_t code_bytes) const noexcept
         {
-            return ir.valid() && relocations.valid(code_bytes);
+            return ir.valid(code_bytes) && relocations.valid(code_bytes);
         }
     };
     // Host policy DATA. Zero does not grant any threaded execution. The bridge

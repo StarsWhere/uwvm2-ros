@@ -25,7 +25,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_archive
     enum class operating_system : ::std::uint16_t { unknown, linux, windows, macos, freebsd };
     enum class byte_order : unsigned char { little=1, big=2 };
     enum class component : ::std::uint16_t
-    { diagnostic=1, wasm_state, wasm_module, effective_code, debug_source, wasip1, ros1, ros2, events, wasm_inspection, retained_native };
+    { diagnostic=1, wasm_state, wasm_module, effective_code, debug_source, wasip1, ros1, ros2, events, wasm_inspection, retained_native, rosv2 };
     enum class completeness : unsigned char { complete, partial, redacted, unavailable };
     enum class visibility : unsigned char { diagnostic=1, full=2 };
     enum class error : unsigned char
@@ -126,7 +126,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_archive
         }
         [[nodiscard]] inline bool valid(record const& r) noexcept
         {
-            return r.kind>=component::diagnostic&&r.kind<=component::retained_native && r.capture<=completeness::unavailable &&
+            return r.kind>=component::diagnostic&&r.kind<=component::rosv2 && r.capture<=completeness::unavailable &&
                 r.schema!=0 && r.payload.size()<=static_cast<::std::size_t>(PTRDIFF_MAX) &&
                 (r.payload.empty()||r.payload.data()!=nullptr) &&
                 (r.capture!=completeness::unavailable||r.payload.empty());

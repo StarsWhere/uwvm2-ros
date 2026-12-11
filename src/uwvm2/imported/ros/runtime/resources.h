@@ -22,6 +22,7 @@
 #include <uwvm2/utils/container/standard.h>
 #include <uwvm2/utils/container/shared.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -101,28 +102,52 @@ namespace uwvm2::imported::ros::resources
     {
         struct object;
         struct member { std::shared_ptr<object> source;std::uint64_t token{},mask{},seen{}; };
+        static constexpr std::size_t sparse_capacity=4;
+        using sparse_members=std::array<member const*,sparse_capacity>;
         struct object
         {
             handle id{};kind type{};::uwvm2::utils::container::std_string grant;bool retired{},armed{},started{};
-            std::uint64_t sequence{},taken{},epoch{};
+            std::uint64_t sequence{},taken{},epoch{},snapshot_revision{};
             clock_kind clock_source{};nanoseconds value{},due{},period{};
             std::shared_ptr<object> clock;
             ::uwvm2::utils::container::std_map<handle,member> members;
+            sparse_members snapshot_members{};
+            std::size_t snapshot_count{};
         };
         mutable std::mutex mutex;
         std::condition_variable condition;
         ::uwvm2::utils::container::std_map<handle,std::shared_ptr<object>> objects;
+        static constexpr std::size_t retained_guard_changes=16;
+        std::array<handle,retained_guard_changes> guard_changes{};
+        std::uint64_t readiness_revision{1};
+        std::uint64_t full_invalidation_revision{1};
         bool retired{};
 
         static handle allocate() noexcept
         {
             return allocate_identity();
         }
-        void notify() noexcept { condition.notify_all(); }
-        std::shared_ptr<object> find(handle id,kind type,std::string_view grant) const
+        void notify(handle newly_ready_guard=0) noexcept
         {
+            // The registry mutex orders mutations, history writes and scans.
+            // A zero revision leaves caching disabled after counter wrap.
+            if(readiness_revision)
+            {
+                ++readiness_revision;
+                if(newly_ready_guard)
+                    guard_changes[readiness_revision%retained_guard_changes]=newly_ready_guard;
+                else
+                    full_invalidation_revision=readiness_revision;
+            }
+            condition.notify_all();
+        }
+        // Borrow under mutex. Blocking waits and stored dependencies copy the
+        // owner before releasing the lock.
+        std::shared_ptr<object> const& find(handle id,kind type,std::string_view grant) const
+        {
+            static std::shared_ptr<object> const missing;
             auto found=objects.find(id);
-            if(retired||found==objects.end()||found->second->retired||found->second->type!=type||found->second->grant!=grant)return {};
+            if(retired||found==objects.end()||found->second->retired||found->second->type!=type||found->second->grant!=grant)return missing;
             return found->second;
         }
         error create(kind type,std::string_view grant,std::uint64_t limit,std::shared_ptr<object>& output)
@@ -148,16 +173,148 @@ namespace uwvm2::imported::ros::resources
             auto maximum=std::chrono::steady_clock::time_point::max();
             return now>maximum-delta?maximum:now+delta;
         }
-        static std::uint64_t events(member const& entry) noexcept
+        static std::uint64_t events(member const& entry,bool& uses_host_time) noexcept
         {
             auto const& value=*entry.source;
             if(value.retired)return entry.mask&closed;
             std::uint64_t result{};
             if(value.type==kind::guard&&value.sequence!=value.taken)result|=readable;
             if(value.type==kind::clock&&value.sequence!=entry.seen)result|=changed;
-            if(value.type==kind::timer&&value.armed&&value.clock&&!value.clock->retired)
-            { auto current=sample(*value.clock);if(current.started&&current.now>=value.due)result|=expired; }
+            if(value.type==kind::timer&&(entry.mask&expired)&&value.armed&&value.clock&&!value.clock->retired)
+            {
+                auto current=sample(*value.clock);
+                if(current.started)
+                {
+                    uses_host_time|=current.source!=clock_kind::ros;
+                    if(current.now>=value.due) result|=expired;
+                }
+            }
             return result&entry.mask;
+        }
+        struct readiness_scan
+        {
+            std::size_t count{};
+            bool uses_host_time{};
+        };
+
+        // While this revision is valid, all new ready sources are in the guard
+        // history. A take or acknowledgement can only remove readiness. Any
+        // mutation that can erase a member invalidates these borrowed pointers.
+        bool refresh_sparse_snapshot(object& set) const noexcept
+        {
+            auto revision=set.snapshot_revision;
+            if(revision<full_invalidation_revision) return false;
+            auto changes=readiness_revision-revision;
+            if(changes>retained_guard_changes||changes>set.members.size()/4) return false;
+            sparse_members refreshed;
+            std::size_t count{};
+            bool uses_host_time{};
+            for(std::size_t i{};i<set.snapshot_count;++i)
+            {
+                auto* entry=set.snapshot_members[i];
+                if(events(*entry,uses_host_time)) refreshed[count++]=entry;
+            }
+            while(revision!=readiness_revision)
+            {
+                auto id=guard_changes[++revision%retained_guard_changes];
+                auto found=set.members.find(id);
+                if(found==set.members.end()||!(found->second.mask&readable)||
+                   found->second.source->sequence==found->second.source->taken) continue;
+                auto end=refreshed.begin()+count;
+                auto at=std::lower_bound(refreshed.begin(),end,id,
+                    [](member const* entry,handle source) noexcept {return entry->source->id<source;});
+                if(at!=end&&*at==&found->second) continue;
+                if(count==sparse_capacity) return false;
+                std::copy_backward(at,end,end+1);
+                *at=&found->second;
+                ++count;
+            }
+            std::copy_n(refreshed.begin(),count,set.snapshot_members.begin());
+            set.snapshot_count=count;
+            set.snapshot_revision=readiness_revision;
+            return true;
+        }
+
+        template<typename Append>
+        readiness_scan scan_ready(object& set,std::size_t capacity,Append const& append)
+        {
+            readiness_scan result;
+            if(readiness_revision&&set.snapshot_revision&&
+               (set.snapshot_revision==readiness_revision||refresh_sparse_snapshot(set)))
+            {
+                auto limit=std::min(capacity,set.snapshot_count);
+                for(std::size_t i{};i<set.snapshot_count;++i)
+                {
+                    auto const& entry=*set.snapshot_members[i];
+                    auto mask=events(entry,result.uses_host_time);
+                    if(!mask) continue;
+                    if(result.count<limit)
+                        append(result.count,ready_record{entry.source->id,entry.token,mask,entry.source->sequence},limit);
+                    ++result.count;
+                }
+                return result;
+            }
+            // Clear the old revision before changing its members. An append
+            // can throw while writing the caller's temporary output.
+            set.snapshot_revision=0;
+            auto limit=std::min(capacity,set.members.size());
+            for(auto const& [source,entry]:set.members)
+            {
+                auto mask=events(entry,result.uses_host_time);
+                if(!mask) continue;
+                if(result.count<sparse_capacity) set.snapshot_members[result.count]=&entry;
+                if(result.count<limit)
+                    append(result.count,ready_record{source,entry.token,mask,entry.source->sequence},limit);
+                ++result.count;
+            }
+            // Steady/system timers can mature without a registry notification.
+            if(result.count<=sparse_capacity&&!result.uses_host_time)
+            {
+                set.snapshot_count=result.count;
+                set.snapshot_revision=readiness_revision;
+            }
+            return result;
+        }
+
+        template<typename Append>
+        error wait_for_ready(std::string_view grant,handle id,std::chrono::steady_clock::time_point deadline,
+                             std::size_t capacity,std::size_t& required,Append const& append,
+                             ::uwvm2::utils::container::function_ref<bool()> const& cancelled)
+        {
+            std::unique_lock lock{mutex};
+            auto set=find(id,kind::wait_set,grant);
+            if(!set) return error::bad_handle;
+            while(true)
+            {
+                // Rechecking a caller can acquire authority and retire the set.
+                bool stop{};
+                if(cancelled){lock.unlock();stop=cancelled();lock.lock();}
+                if(stop||retired||set->retired) return error::cancelled;
+                auto observed=scan_ready(*set,capacity,append);
+                if(observed.count)
+                {
+                    required=observed.count;
+                    return required>capacity?error::too_large:error::success;
+                }
+                auto now=std::chrono::steady_clock::now();
+                if(now>=deadline) return error::timeout;
+                auto until=deadline;
+                if(cancelled) until=std::min(until,step(now,std::chrono::milliseconds(10)));
+                if(observed.uses_host_time)
+                    for(auto const& [source,entry]:set->members)
+                    {
+                        auto const& value=*entry.source;
+                        if(value.retired||value.type!=kind::timer||!value.armed||!(entry.mask&expired)) continue;
+                        auto clock=sample(*value.clock);
+                        if(!clock.started||clock.source==clock_kind::ros) continue;
+                        if(clock.now>=value.due){until=now;break;}
+                        auto difference=static_cast<std::uint64_t>(value.due)-static_cast<std::uint64_t>(clock.now);
+                        // Bound the step to observe wall-clock jumps and avoid overflow.
+                        auto delta=std::chrono::nanoseconds(std::min<std::uint64_t>(difference,10000000));
+                        until=std::min(until,step(now,delta));
+                    }
+                condition.wait_until(lock,until);
+            }
         }
         void close_object(std::shared_ptr<object> const& value) noexcept
         {
@@ -184,9 +341,15 @@ namespace uwvm2::imported::ros::resources
         /// @brief Increment one owned guard and wake waiters; counter overflow refuses the trigger.
         error guard_trigger(std::string_view grant,handle id)
         {
-            std::lock_guard lock{mutex};auto value=find(id,kind::guard,grant);if(!value)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& value=find(id,kind::guard,grant);if(!value)return error::bad_handle;
             if(value->sequence==UINT64_MAX)return error::too_large;
-            ++value->sequence;notify();return error::success;
+            auto became_readable=value->sequence==value->taken;
+            ++value->sequence;
+            // Repeated triggers still advance the sequence and wake waiters.
+            // Only a transition to readable can invalidate an empty result.
+            if(became_readable) notify(id);
+            else condition.notify_all();
+            return error::success;
         }
         /** @brief Deliver accumulated triggers, committing consumption after output succeeds.
          * @details The trusted sink runs once under the registry lock. False
@@ -195,7 +358,7 @@ namespace uwvm2::imported::ros::resources
          */
         template<typename Sink> error guard_deliver(std::string_view grant,handle id,Sink&& sink)
         {
-            std::lock_guard lock{mutex};auto value=find(id,kind::guard,grant);if(!value)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& value=find(id,kind::guard,grant);if(!value)return error::bad_handle;
             if(value->sequence==value->taken)return error::again;
             if(!sink(value->sequence-value->taken))return error::invalid;
             value->taken=value->sequence;return error::success;
@@ -220,7 +383,7 @@ namespace uwvm2::imported::ros::resources
         /// @brief Sample an owned clock without acknowledging its update sequence.
         error clock_read(std::string_view grant,handle id,clock_sample& result) const
         {
-            std::lock_guard lock{mutex};auto value=find(id,kind::clock,grant);if(!value)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& value=find(id,kind::clock,grant);if(!value)return error::bad_handle;
             result=sample(*value);return error::success;
         }
         /** @brief Update an explicitly authorized ROS clock, never the host clock.
@@ -232,7 +395,7 @@ namespace uwvm2::imported::ros::resources
          */
         error clock_update(std::string_view grant,handle id,nanoseconds now,bool started)
         {
-            std::lock_guard lock{mutex};auto value=find(id,kind::clock,grant);if(!value)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& value=find(id,kind::clock,grant);if(!value)return error::bad_handle;
             if(value->clock_source!=clock_kind::ros)return error::denied;
             if(value->sequence==UINT64_MAX||value->epoch==UINT64_MAX)return error::too_large;
             bool jump=value->started!=started||(started&&value->started&&now<value->value);
@@ -266,7 +429,7 @@ namespace uwvm2::imported::ros::resources
         error timer_reset(std::string_view grant,handle id,nanoseconds due,nanoseconds period)
         {
             if(period<0)return error::invalid;
-            std::lock_guard lock{mutex};auto value=find(id,kind::timer,grant);if(!value)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& value=find(id,kind::timer,grant);if(!value)return error::bad_handle;
             if(!value->clock||value->clock->retired)return error::cancelled;
             if(value->sequence==UINT64_MAX)return error::too_large;
             value->due=due;value->period=period;value->armed=true;++value->sequence;notify();return error::success;
@@ -274,7 +437,7 @@ namespace uwvm2::imported::ros::resources
         /// @brief Disarm one timer without destroying its identity or granting any clock access.
         error timer_cancel(std::string_view grant,handle id)
         {
-            std::lock_guard lock{mutex};auto value=find(id,kind::timer,grant);if(!value)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& value=find(id,kind::timer,grant);if(!value)return error::bad_handle;
             value->armed=false;notify();return error::success;
         }
         /** @brief Deliver one coalesced timer occurrence transactionally.
@@ -285,7 +448,7 @@ namespace uwvm2::imported::ros::resources
          */
         template<typename Sink> error timer_deliver(std::string_view grant,handle id,Sink&& sink)
         {
-            std::lock_guard lock{mutex};auto value=find(id,kind::timer,grant);if(!value)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& value=find(id,kind::timer,grant);if(!value)return error::bad_handle;
             auto now=sample(*value->clock);
             if(!value->armed||!now.started||now.now<value->due)return error::again;
             auto count=std::uint64_t{1};
@@ -329,7 +492,7 @@ namespace uwvm2::imported::ros::resources
                            std::uint64_t mask,std::uint64_t token,std::uint64_t member_limit)
         {
             if(!mask||(mask&~interests))return error::invalid;
-            std::lock_guard lock{mutex};auto set=find(id,kind::wait_set,grant);if(!set)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& set=find(id,kind::wait_set,grant);if(!set)return error::bad_handle;
             auto found=objects.find(source);
             if(found==objects.end()||found->second->grant!=source_grant||found->second->retired)return error::bad_handle;
             auto value=found->second;
@@ -342,7 +505,7 @@ namespace uwvm2::imported::ros::resources
         /// @brief Detach a source and release its tombstone membership without consuming the source.
         error wait_set_remove(std::string_view grant,handle id,handle source)
         {
-            std::lock_guard lock{mutex};auto set=find(id,kind::wait_set,grant);if(!set)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& set=find(id,kind::wait_set,grant);if(!set)return error::bad_handle;
             if(!set->members.erase(source))return error::bad_handle;
             notify();return error::success;
         }
@@ -353,7 +516,7 @@ namespace uwvm2::imported::ros::resources
          */
         error wait_set_acknowledge(std::string_view grant,handle id,handle source,std::uint64_t sequence)
         {
-            std::lock_guard lock{mutex};auto set=find(id,kind::wait_set,grant);if(!set)return error::bad_handle;
+            std::lock_guard lock{mutex};auto const& set=find(id,kind::wait_set,grant);if(!set)return error::bad_handle;
             auto entry=set->members.find(source);if(entry==set->members.end())return error::bad_handle;
             if(entry->second.source->type!=kind::clock||sequence<entry->second.seen||sequence>entry->second.source->sequence)return error::invalid;
             entry->second.seen=sequence;return error::success;
@@ -372,50 +535,41 @@ namespace uwvm2::imported::ros::resources
                    std::size_t capacity,::uwvm2::utils::container::std_vector<ready_record>& result,std::size_t& required,
                    ::uwvm2::utils::container::function_ref<bool()> const& cancelled={})
         {
-            std::unique_lock lock{mutex};auto set=find(id,kind::wait_set,grant);if(!set)return error::bad_handle;
-            while(true)
+            ::uwvm2::utils::container::std_vector<ready_record> output;
+            auto append=[&](std::size_t index,ready_record value,std::size_t limit)
             {
-                // Admission callbacks run outside this registry lock. They may
-                // acquire the capability registry and trigger trusted retirement.
-                bool stop{};
-                if(cancelled){lock.unlock();stop=cancelled();lock.lock();}
-                if(stop||retired||set->retired)return error::cancelled;
-                std::size_t needed{};
-                ::uwvm2::utils::container::std_vector<ready_record> output;
-                for(auto const& [source,entry]:set->members)
-                {
-                    if(auto mask=events(entry))
-                    {
-                        ++needed;
-                        // Time may advance while scanning a system/steady
-                        // source. A single scan bounds both result size and
-                        // allocation before publishing any observation.
-                        if(needed==1&&capacity)output.reserve(std::min(capacity,set->members.size()));
-                        if(needed<=capacity)output.push_back({source,entry.token,mask,entry.source->sequence});
-                    }
-                }
-                if(needed>capacity){required=needed;return error::too_large;}
-                if(needed){required=needed;result=std::move(output);return error::success;}
-                auto now=std::chrono::steady_clock::now();if(now>=deadline)return error::timeout;
-                auto until=deadline;
-                // The bounded wake checks trusted cancellation even when the
-                // management source is outside this portable registry.
-                if(cancelled)until=std::min(until,step(now,std::chrono::milliseconds(10)));
-                for(auto const& [source,entry]:set->members)
-                {
-                    auto const& value=*entry.source;
-                    if(value.retired||value.type!=kind::timer||!value.armed||!(entry.mask&expired))continue;
-                    auto clock=sample(*value.clock);
-                    if(!clock.started||clock.source==clock_kind::ros)continue;
-                    if(clock.now>=value.due){until=now;break;}
-                    auto difference=static_cast<std::uint64_t>(value.due)-static_cast<std::uint64_t>(clock.now);
-                    // Bounded stepping handles system clock jumps without
-                    // overflowing chrono time_point arithmetic.
-                    auto delta=std::chrono::nanoseconds(std::min<std::uint64_t>(difference,10000000));
-                    until=std::min(until,step(now,delta));
-                }
-                condition.wait_until(lock,until);
-            }
+                if(!index) output.reserve(limit);
+                output.push_back(value);
+            };
+            auto status=wait_for_ready(grant,id,deadline,capacity,required,append,cancelled);
+            if(status==error::success) result=std::move(output);
+            return status;
+        }
+
+        /// @brief Wait for readiness and measure capacity before re-admission.
+        error wait_ready(std::string_view grant,handle id,std::chrono::steady_clock::time_point deadline,
+                         std::size_t capacity,std::size_t& required,
+                         ::uwvm2::utils::container::function_ref<bool()> const& cancelled)
+        {
+            return wait_for_ready(grant,id,deadline,capacity,required,
+                                  [](std::size_t,ready_record,std::size_t) noexcept {},cancelled);
+        }
+
+        /** @brief Collect one nonblocking snapshot into caller-owned scratch.
+         * @details The append function runs under mutex and only modifies the
+         * scratch prefix. The caller may publish it after success. A short
+         * span reports the full required count with no readiness consumption.
+         */
+        template<typename Append>
+        error poll(std::string_view grant,handle id,std::size_t capacity,std::size_t& required,Append const& append)
+        {
+            std::lock_guard lock{mutex};
+            auto const& set=find(id,kind::wait_set,grant);
+            if(!set) return error::bad_handle;
+            auto observed=scan_ready(*set,capacity,append);
+            if(!observed.count) return error::timeout;
+            required=observed.count;
+            return required>capacity?error::too_large:error::success;
         }
         /** @brief Retire an owned resource and release its registry capacity.
          * @details Wait memberships may retain a metadata tombstone and report

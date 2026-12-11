@@ -42,6 +42,10 @@ static_assert(!threads::threaded_llvm_limits{.relocations=131072u}.valid(6710886
 static_assert(threads::threaded_llvm_limits{.relocations=131072u}.valid(67108864u));
 static_assert(!threads::threaded_llvm_limits{.relocations=SIZE_MAX}.valid(SIZE_MAX));
 static_assert(threads::threaded_llvm_ir_limits::maximum_blocks==262144u);
+static_assert(threads::threaded_llvm_module_limits{8388608u,2097152u}.valid(536870912u));
+static_assert(!threads::threaded_llvm_module_limits{8388608u,2097152u}.valid(536870911u));
+static_assert(!threads::threaded_llvm_module_limits{4194304u,2097152u}.valid(268435455u));
+static_assert(!threads::threaded_llvm_module_limits{16777217u,4194304u}.valid(SIZE_MAX));
 static_assert(!::std::is_default_constructible_v<::uwvm2::uwvm::runtime::initializer::ThreadedChildWorld>);
 static_assert(!::std::is_default_constructible_v<::uwvm2::runtime::compiler::uwvm_int::threaded::engine>);
 // Strong table references check registration and actual global callback identity.
@@ -86,6 +90,10 @@ int main()
     threads::threaded_llvm_ir_limits instruction_only{};
     assert(!detail::wasi_threads_parse_code_budget(u8"128:1:2",code,instruction_only));
     assert(code==4096u && instruction_only.instructions==1048576u);
+    assert(detail::wasi_threads_parse_code_budget(u8"536870912:8388608:2097152",code,ir));
+    assert(code==536870912u && ir.instructions==8388608u && ir.blocks==2097152u);
+    assert(!detail::wasi_threads_parse_code_budget(u8"536870911:8388608:2097152",code,ir));
+    assert(code==536870912u && ir.instructions==8388608u && ir.blocks==2097152u);
     threads::threaded_llvm_limits full{};
     constexpr ::uwvm2::utils::container::u8string_view legacy_budgets[]{
         u8"536870912",u8"536870912:4194304",u8"536870912:4194304:1048576"};

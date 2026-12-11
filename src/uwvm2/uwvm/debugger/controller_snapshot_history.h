@@ -28,7 +28,7 @@ bool snapshot_history_follow_runtime_{true};
             if(!wasi::decode(archive.disclosure,record,value) || value.recording!=label)
                 throw checkpoint::error::invalid_shape;
         }
-        else if(record.kind==format::component::ros1 || record.kind==format::component::ros2)
+        else if(record.kind==format::component::ros1 || record.kind==format::component::ros2 || record.kind==format::component::rosv2)
         {
             ros::environment value{};
             if(!ros::decode(archive.disclosure,record,value) || value.recording!=label)

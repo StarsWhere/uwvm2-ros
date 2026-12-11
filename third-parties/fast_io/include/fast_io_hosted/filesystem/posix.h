@@ -1,6 +1,9 @@
 ﻿#pragma once
 #include <dirent.h>
 #include <errno.h>
+#if defined(__wasi__)
+#include <fcntl.h>
+#endif
 
 namespace fast_io
 {
@@ -87,6 +90,21 @@ inline DIR *sys_fdopendir(int fd) noexcept
 #endif
 }
 
+inline int sys_dup_dir_fd(int fd)
+{
+#if defined(__wasi__)
+	// WASI has no dup(). Give fdopendir/closedir their own directory descriptor.
+	int newfd{::openat(fd, ".", O_RDONLY | O_DIRECTORY)};
+	if (newfd == -1)
+	{
+		throw_posix_error();
+	}
+	return newfd;
+#else
+	return sys_dup(fd);
+#endif
+}
+
 inline DIR *sys_dup_dir(DIR *dirp)
 {
 	if (dirp == nullptr)
@@ -104,7 +122,7 @@ inline DIR *sys_dup_dir(DIR *dirp)
 	{
 		throw_posix_error();
 	}
-	auto newfd{details::sys_dup(fd)};
+	auto newfd{details::sys_dup_dir_fd(fd)};
 	auto newdir{details::sys_fdopendir(newfd)};
 	if (newdir == nullptr)
 	{
@@ -333,7 +351,7 @@ struct posix_directory_iterator
 
 struct posix_directory_generator
 {
-	posix_directory_file dir_fl;
+	mutable posix_directory_file dir_fl;
 };
 
 inline posix_directory_entry operator*(posix_directory_iterator pdit) noexcept
@@ -369,10 +387,37 @@ inline posix_directory_iterator &operator++(posix_directory_iterator &pdit)
 	return pdit;
 }
 
+namespace details
+{
+/**
+ * @brief Restarts a single-pass directory range, including on libcs with an opaque DIR and no rewinddir.
+ * @details Rebuilding the DIR discards buffered entries. Its duplicate refers to the same open file
+ * description, so this also works after the original directory has been renamed or unlinked.
+ */
+template <typename Owner>
+inline DIR *rewind_directory(Owner &owner)
+{
+	auto dir{owner.dirp};
+	if constexpr (requires { rewinddir(dir); })
+	{
+		rewinddir(dir);
+	}
+	else
+	{
+		posix_directory_file fresh{sys_dup_dir(dir)};
+		if (::lseek(dirp_to_fd(fresh.dirp), 0, SEEK_SET) == -1) [[unlikely]]
+		{
+			throw_posix_error();
+		}
+		owner = static_cast<posix_directory_file &&>(fresh);
+	}
+	return owner.dirp;
+}
+} // namespace details
+
 inline posix_directory_iterator begin(posix_directory_generator const &pdg)
 {
-	auto dirp{pdg.dir_fl.dirp};
-	::fast_io::noexcept_call(::rewinddir, dirp);
+	auto dirp{details::rewind_directory(pdg.dir_fl)};
 	posix_directory_iterator pdit{dirp};
 	++pdit;
 	return pdit;
@@ -402,7 +447,7 @@ inline constexpr bool operator!=(posix_directory_iterator const &b, ::std::defau
 
 inline posix_directory_generator current(posix_at_entry pate)
 {
-	return {.dir_fl = posix_directory_file(posix_file(details::sys_dup(pate.fd)))};
+	return {.dir_fl = posix_directory_file(posix_file(details::sys_dup_dir_fd(pate.fd)))};
 }
 
 template <typename StackType>
@@ -427,7 +472,7 @@ template <typename StackType>
 struct basic_posix_recursive_directory_generator
 {
 	using stack_type = StackType;
-	posix_directory_file dir_fl;
+	mutable posix_directory_file dir_fl;
 };
 
 using posix_recursive_directory_generator = basic_posix_recursive_directory_generator<
@@ -492,7 +537,7 @@ operator++(basic_posix_recursive_directory_iterator<StackType> &prdit)
 			prdit.stack.emplace_back(::fast_io::posix_file(
 				::fast_io::posix_fs_dirent{
 					details::dirp_to_fd(prdit.stack.empty() ? prdit.dirp : prdit.stack.back().dirp), name},
-				::fast_io::open_mode::directory));
+				::fast_io::open_mode::in | ::fast_io::open_mode::directory));
 		}
 		if (prdit.entry) [[likely]]
 		{
@@ -529,8 +574,7 @@ template <typename StackType>
 inline basic_posix_recursive_directory_iterator<StackType>
 begin(basic_posix_recursive_directory_generator<StackType> const &pdg)
 {
-	auto dirp{pdg.dir_fl.dirp};
-	::fast_io::noexcept_call(::rewinddir, dirp);
+	auto dirp{details::rewind_directory(pdg.dir_fl)};
 	basic_posix_recursive_directory_iterator<StackType> pdit{dirp};
 	++pdit;
 	return pdit;
@@ -577,7 +621,7 @@ inline bool operator!=(basic_posix_recursive_directory_iterator<StackType> const
 
 inline posix_recursive_directory_generator recursive(posix_at_entry pate)
 {
-	return {.dir_fl = posix_directory_file(posix_file(details::sys_dup(pate.fd)))};
+	return {.dir_fl = posix_directory_file(posix_file(details::sys_dup_dir_fd(pate.fd)))};
 }
 
 inline auto native_extension(posix_directory_entry ent) noexcept

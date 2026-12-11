@@ -15,6 +15,7 @@
 #include "RegisterCoalescer.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -337,7 +338,10 @@ class RegisterCoalescer : private LiveRangeEdit::Delegate {
   /// In that case, Dst2 and Dst will not be able to be both coalesced
   /// with Src. Since Dst2 exposes more coalescing opportunities than
   /// Dst, we can drop \p Copy.
-  bool applyTerminalRule(const MachineInstr &Copy) const;
+  using BlockCopyMap =
+      SmallDenseMap<Register, SmallVector<const MachineInstr *, 2>, 4>;
+  bool applyTerminalRule(const MachineInstr &Copy,
+                         const BlockCopyMap &BlockCopies) const;
 
   /// Wrapper method for \see LiveIntervals::shrinkToUses.
   /// This method does the proper fixing of the live-ranges when the afore
@@ -4123,7 +4127,8 @@ static bool isTerminalReg(Register DstReg, const MachineInstr &Copy,
   return true;
 }
 
-bool RegisterCoalescer::applyTerminalRule(const MachineInstr &Copy) const {
+bool RegisterCoalescer::applyTerminalRule(
+    const MachineInstr &Copy, const BlockCopyMap &BlockCopies) const {
   assert(Copy.isCopyLike());
   if (!UseTerminalRule)
     return false;
@@ -4136,21 +4141,25 @@ bool RegisterCoalescer::applyTerminalRule(const MachineInstr &Copy) const {
       // If SrcReg is a physical register, the copy won't be coalesced.
       // Ignoring it may have other side effect (like missing
       // rematerialization). So keep it.
-      SrcReg.isPhysical() || !isTerminalReg(DstReg, Copy, MRI))
+      SrcReg.isPhysical())
+    return false;
+  auto It = BlockCopies.find(SrcReg);
+  if (It == BlockCopies.end() || It->second.size() < 2 ||
+      !isTerminalReg(DstReg, Copy, MRI))
     return false;
 
   // DstReg is a terminal node. Check if it interferes with any other
   // copy involving SrcReg.
-  const MachineBasicBlock *OrigBB = Copy.getParent();
   const LiveInterval &DstLI = LIS->getInterval(DstReg);
-  for (const MachineInstr &MI : MRI->reg_nodbg_instructions(SrcReg)) {
+  for (const MachineInstr *Candidate : It->second) {
+    const MachineInstr &MI = *Candidate;
     // Technically we should check if the weight of the new copy is
     // interesting compared to the other one and update the weight
     // of the copies accordingly. However, this would only work if
     // we would gather all the copies first then coalesce, whereas
     // right now we interleave both actions.
     // For now, just consider the copies that are in the same block.
-    if (&MI == &Copy || !MI.isCopyLike() || MI.getParent() != OrigBB)
+    if (&MI == &Copy)
       continue;
     Register OtherSrcReg, OtherReg;
     unsigned OtherSrcSubReg = 0, OtherSubReg = 0;
@@ -4178,6 +4187,23 @@ void RegisterCoalescer::copyCoalesceInMBB(MachineBasicBlock *MBB) {
   // Collect all copy-like instructions in MBB. Don't start coalescing anything
   // yet, it might invalidate the iterator.
   const unsigned PrevSize = WorkList.size();
+  // The terminal rule considers other copies in this block only. Build its
+  // candidate lists before any join can mutate register uses. Include bundled
+  // instructions and implicit register operands, as the MRI iterator does.
+  BlockCopyMap BlockCopies;
+  if (UseTerminalRule) {
+    for (const MachineInstr &MI : MBB->instrs()) {
+      if (!MI.isCopyLike())
+        continue;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || MO.isDebug() || !MO.getReg().isVirtual())
+          continue;
+        auto &Copies = BlockCopies[MO.getReg()];
+        if (Copies.empty() || Copies.back() != &MI)
+          Copies.push_back(&MI);
+      }
+    }
+  }
   if (JoinGlobalCopies) {
     SmallVector<MachineInstr *, 2> LocalTerminals;
     SmallVector<MachineInstr *, 2> GlobalTerminals;
@@ -4186,7 +4212,7 @@ void RegisterCoalescer::copyCoalesceInMBB(MachineBasicBlock *MBB) {
     for (MachineInstr &MI : *MBB) {
       if (!MI.isCopyLike())
         continue;
-      bool ApplyTerminalRule = applyTerminalRule(MI);
+      bool ApplyTerminalRule = applyTerminalRule(MI, BlockCopies);
       if (isLocalCopy(&MI, LIS)) {
         if (ApplyTerminalRule)
           LocalTerminals.push_back(&MI);
@@ -4208,7 +4234,7 @@ void RegisterCoalescer::copyCoalesceInMBB(MachineBasicBlock *MBB) {
     // forward.
     for (MachineInstr &MII : *MBB)
       if (MII.isCopyLike()) {
-        if (applyTerminalRule(MII))
+        if (applyTerminalRule(MII, BlockCopies))
           Terminals.push_back(&MII);
         else
           WorkList.push_back(&MII);

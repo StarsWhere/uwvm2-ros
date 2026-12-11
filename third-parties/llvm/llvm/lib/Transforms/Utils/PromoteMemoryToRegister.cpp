@@ -768,6 +768,69 @@ static bool promoteSingleBlockAlloca(
   return true;
 }
 
+namespace {
+
+/// Cache direct dominance frontiers across the allocas in one large function.
+/// Promotion changes instructions and PHIs but keeps the CFG and DT intact.
+/// Cap the stored pairs since a graph's full frontier can be quadratic.
+class SharedPhiFrontiers {
+  DenseMap<BasicBlock *, SmallVector<BasicBlock *, 2>> Frontiers;
+  bool Complete = false;
+
+public:
+  void build(Function &F, DominatorTree &DT) {
+    size_t Remaining = std::min<size_t>(F.size(), 8192) * 8;
+    for (BasicBlock &Join : F) {
+      auto *Node = DT.getNode(&Join);
+      if (!Node || pred_empty(&Join) || Join.getSinglePredecessor())
+        continue;
+
+      // A predecessor contributes Join to every frontier from that
+      // predecessor up to, but excluding, Join's immediate dominator.
+      for (BasicBlock *Pred : predecessors(&Join)) {
+        for (auto *P = DT.getNode(Pred); P && P != Node->getIDom();
+             P = P->getIDom()) {
+          auto &Targets = Frontiers[P->getBlock()];
+          // A previous predecessor already covered the rest of this path.
+          if (!Targets.empty() && Targets.back() == &Join)
+            break;
+          if (Remaining == 0) {
+            Frontiers.clear();
+            return;
+          }
+          --Remaining;
+          Targets.push_back(&Join);
+        }
+      }
+    }
+    Complete = true;
+  }
+
+  bool calculate(const SmallPtrSetImpl<BasicBlock *> &Defs,
+                 const SmallPtrSetImpl<BasicBlock *> &LiveIn,
+                 SmallVectorImpl<BasicBlock *> &PhiBlocks) const {
+    if (!Complete)
+      return false;
+    SmallVector<BasicBlock *, 32> Pending(Defs.begin(), Defs.end());
+    SmallPtrSet<BasicBlock *, 32> Placed;
+    while (!Pending.empty()) {
+      auto It = Frontiers.find(Pending.pop_back_val());
+      if (It == Frontiers.end())
+        continue;
+      for (BasicBlock *Join : It->second) {
+        if (LiveIn.contains(Join) && Placed.insert(Join).second) {
+          PhiBlocks.push_back(Join);
+          if (!Defs.contains(Join))
+            Pending.push_back(Join);
+        }
+      }
+    }
+    return true;
+  }
+};
+
+} // end anonymous namespace
+
 void PromoteMem2Reg::run() {
   Function &F = *DT.getRoot()->getParent();
 
@@ -778,6 +841,8 @@ void PromoteMem2Reg::run() {
   AllocaInfo Info;
   LargeBlockInfo LBI;
   ForwardIDFCalculator IDF(DT);
+  SharedPhiFrontiers SharedFrontiers;
+  unsigned FrontierQueries = 0;
 
   NoSignedZeros = F.getFnAttribute("no-signed-zeros-fp-math").getValueAsBool();
 
@@ -856,7 +921,22 @@ void PromoteMem2Reg::run() {
     IDF.setLiveInBlocks(LiveInBlocks);
     IDF.setDefiningBlocks(DefBlocks);
     SmallVector<BasicBlock *, 32> PHIBlocks;
-    IDF.calculate(PHIBlocks);
+    // Wait for actual nontrivial promotions before indexing the function.
+    if (FrontierQueries < 8 && ++FrontierQueries == 8 && F.size() >= 256)
+      SharedFrontiers.build(F, DT);
+    if (!SharedFrontiers.calculate(DefBlocks, LiveInBlocks, PHIBlocks))
+      IDF.calculate(PHIBlocks);
+#ifndef NDEBUG
+    else {
+      SmallVector<BasicBlock *, 32> Reference;
+      IDF.calculate(Reference);
+      SmallPtrSet<BasicBlock *, 32> Expected(Reference.begin(), Reference.end());
+      assert(PHIBlocks.size() == Expected.size() &&
+             llvm::all_of(PHIBlocks, [&](BasicBlock *B) {
+               return Expected.contains(B);
+             }) && "cached and generic pruned dominance frontiers disagree");
+    }
+#endif
     llvm::sort(PHIBlocks, [](BasicBlock *A, BasicBlock *B) {
       return A->getNumber() < B->getNumber();
     });

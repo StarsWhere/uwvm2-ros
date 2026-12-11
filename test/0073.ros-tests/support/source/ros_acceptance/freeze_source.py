@@ -16,7 +16,9 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode=True
 DIRECTORIES=("src","ros-tests","test","sdk","examples","xmake",
@@ -28,15 +30,36 @@ FILES=("README.md","LICENSE.md","xmake.lua","third-parties/fast_io/license.txt",
        "documents/ros/original-task-audit-20261013-evidence/original-task.txt")
 EXCLUDED=frozenset((".git","__pycache__","node_modules","target",".cache",".pytest_cache"))
 LIMIT=64*1024**2
+NATIVE_GATEWAY_REVISION = "36344458c0ead59e3a5827dd99478b0afb602d2f"
+NATIVE_INPUTS = ("gateways", "src", "tests", "sdk/include", "sdk/rmw_wasm/include", "sdk/tools",
+                 "sdk/custom-types", "third-parties/fast_io/include", "third-parties/bizwen/include",
+                 "third-parties/boost_unordered/include")
 
 
-def copy_file(origin,destination):
+def tracked_inputs(root, revision, paths):
+    entries = subprocess.check_output(["git", "ls-tree", "-rz", revision, "--", *paths], cwd=root)
+    if not entries:
+        raise ValueError("no tracked source at revision " + revision)
+    for entry in entries.rstrip(b"\0").split(b"\0"):
+        metadata, name = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError("expected regular Git source: " + os.fsdecode(name))
+        yield os.fsdecode(name), (oid.decode("ascii"), mode == b"100755")
+
+
+def copy_file(origin,destination,git_entry=None):
     """Check unchanged bytes/inode/time through an opened no-follow FD."""
     fd=os.open(origin,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
     try:
         before=os.fstat(fd)
         if not stat.S_ISREG(before.st_mode) or not 0<=before.st_size<=LIMIT:
             raise ValueError("freeze input must be bounded regular file: "+str(origin))
+        blob = None
+        if git_entry:
+            blob = hashlib.sha1(f"blob {before.st_size}\0".encode(), usedforsecurity=False)
+            if bool(before.st_mode & 0o111) != git_entry[1]:
+                raise ValueError("executable mode differs from Git: " + str(origin))
         destination.parent.mkdir(parents=True,exist_ok=True)
         hasher=hashlib.sha256();used=0
         with destination.open("xb") as output:
@@ -46,12 +69,16 @@ def copy_file(origin,destination):
                 used+=len(data)
                 if used>LIMIT:raise ValueError("freeze input exceeds bound")
                 output.write(data);hasher.update(data)
+                if blob is not None:
+                    blob.update(data)
             output.flush();os.fsync(output.fileno())
         after=os.fstat(fd);now=origin.stat(follow_symlinks=False)
         fields=("st_dev","st_ino","st_size","st_mtime_ns","st_ctime_ns")
         if used!=before.st_size or any(getattr(before,key)!=getattr(after,key) or
                                      getattr(before,key)!=getattr(now,key) for key in fields):
             raise ValueError("freeze input changed: "+str(origin))
+        if blob is not None and blob.hexdigest() != git_entry[0]:
+            raise ValueError("file content differs from Git: " + str(origin))
         destination.chmod(0o500 if before.st_mode&0o111 else 0o400)
         return {"sha256":hasher.hexdigest(),"bytes":used},tuple(getattr(before,key) for key in fields)
     finally:os.close(fd)
@@ -61,12 +88,16 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source",type=Path,required=True)
     parser.add_argument("--out",type=Path,required=True)
+    parser.add_argument("--distro-gateway",type=Path,
+                        help="Historical native Gateway checkout for the native distribution matrix")
     parser.add_argument("--extra",action="append",default=[],metavar="RELATIVE=ABSOLUTE",
                         help="Explicit generated tree/receipt appended only in the new SourceB freeze")
     args=parser.parse_args();source=args.source.resolve(strict=True);out=args.out.resolve()
     if out.exists() or out==source or source.is_relative_to(out) or out.is_relative_to(source):
         parser.error("fresh output outside input source required")
-    selected={}
+    selected = {}
+    git_entries = {}
+    revisions = {}
     def tree(prefix,root):
         if root.is_symlink():raise ValueError("freeze source root symlink requires explicit resolution: "+str(root))
         if not root.is_dir():raise ValueError("required freeze directory absent: "+str(root))
@@ -78,17 +109,26 @@ def main():
                 name=str(Path(prefix)/relative)
                 if name in selected:raise ValueError("overlapping source input: "+name)
                 selected[name]=path
-    for name in DIRECTORIES:tree(name,source/name)
-    # Current authored ROS guides/tables are build material. The nested dated
-    # evidence archives are preserved in the worktree and are intentionally
-    # separate from this code freeze, avoiding gigabytes of historical products.
-    for path in sorted((source/"documents/ros").iterdir()):
-        if path.is_file() and path.suffix in (".md",".json",".txt"):
-            if path.is_symlink():raise ValueError("ROS material symlink requires explicit resolution")
-            selected[str(path.relative_to(source))]=path
-    for name in FILES:
-        if not (source/name).is_file():raise ValueError("required source input absent: "+name)
-        selected[name]=source/name
+    if args.distro_gateway:
+        gateway = args.distro_gateway.resolve(strict=True)
+        if args.extra or out.is_relative_to(gateway) or gateway.is_relative_to(out):
+            parser.error("native matrix requires its two Git inputs and an independent output")
+        vm_revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+        revisions = {"vm_tools": vm_revision, "native_gateway": NATIVE_GATEWAY_REVISION}
+        for root, revision, paths in ((source, vm_revision, ("tools/ros_distro",)),
+                                      (gateway, NATIVE_GATEWAY_REVISION, NATIVE_INPUTS)):
+            for name, entry in tracked_inputs(root, revision, paths):
+                selected[name] = root / name
+                git_entries[name] = entry
+    else:
+        for name in DIRECTORIES:tree(name,source/name)
+        for path in sorted((source/"documents/ros").iterdir()):
+            if path.is_file() and path.suffix in (".md",".json",".txt"):
+                if path.is_symlink():raise ValueError("ROS material symlink requires explicit resolution")
+                selected[str(path.relative_to(source))]=path
+        for name in FILES:
+            if not (source/name).is_file():raise ValueError("required source input absent: "+name)
+            selected[name]=source/name
     extras=[]
     for value in args.extra:
         name,separator,path=value.partition("=");relative=Path(name);origin=Path(path)
@@ -100,20 +140,36 @@ def main():
             if name in selected:raise ValueError("extra shadows maintained source: "+name)
             selected[name]=origin
         extras.append({"relative":name,"origin":str(origin)})
-    out.mkdir(mode=0o700,parents=True);destination=out/"source";destination.mkdir(mode=0o700)
-    manifest={};births={}
-    for name,path in sorted(selected.items()):manifest[name],births[name]=copy_file(path,destination/name)
-    fields=("st_dev","st_ino","st_size","st_mtime_ns","st_ctime_ns")
-    for name,path in selected.items():
-        now=path.stat(follow_symlinks=False)
-        if tuple(getattr(now,key) for key in fields)!=births[name]:raise ValueError("author modified source during freeze: "+name)
-    body=json.dumps(manifest,indent=2)+"\n";(out/"source-manifest.json").write_text(body)
-    (out/"freeze.json").write_text(json.dumps({"kind":"ros-complete-source-freeze","source":str(source),
-        "destination":str(destination),"files":len(manifest),"bytes":sum(row["bytes"] for row in manifest.values()),
-        "source_manifest_sha256":hashlib.sha256(body.encode()).hexdigest(),"extras":extras,
-        "concurrent_input_changes":False,"tests_executed":False},indent=2)+"\n")
-    for path in sorted((path for path in destination.rglob("*") if path.is_dir()),key=lambda path:len(path.parts),reverse=True):path.chmod(0o500)
-    destination.chmod(0o500)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".ros-freeze-", dir=out.parent) as temporary:
+        packet = Path(temporary) / "snapshot"
+        destination = packet / "source"
+        packet.mkdir(mode=0o700)
+        destination.mkdir(mode=0o700)
+        manifest, births = {}, {}
+        for name, path in sorted(selected.items()):
+            manifest[name], births[name] = copy_file(path, destination / name, git_entries.get(name))
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        for name, path in selected.items():
+            now = path.stat(follow_symlinks=False)
+            if tuple(getattr(now, key) for key in fields) != births[name]:
+                raise ValueError("author modified source during freeze: " + name)
+        body = json.dumps(manifest, indent=2) + "\n"
+        (packet / "source-manifest.json").write_text(body)
+        receipt = {"kind": "ros-complete-source-freeze", "source": str(source), "destination": str(out / "source"),
+                   "files": len(manifest), "bytes": sum(row["bytes"] for row in manifest.values()),
+                   "source_manifest_sha256": hashlib.sha256(body.encode()).hexdigest(), "extras": extras,
+                   "concurrent_input_changes": False, "tests_executed": False}
+        if revisions:
+            receipt["source_revisions"] = revisions
+        (packet / "freeze.json").write_text(json.dumps(receipt, indent=2) + "\n")
+        for path in destination.rglob("*"):
+            if path.is_dir():
+                path.chmod(0o500)
+        destination.chmod(0o500)
+        if out.exists():
+            raise FileExistsError(out)
+        packet.rename(out)
     print(json.dumps({"status":"FROZEN_SOURCE_ONLY","files":len(manifest),"bytes":sum(row["bytes"] for row in manifest.values())}))
     return 0
 if __name__=="__main__":raise SystemExit(main())

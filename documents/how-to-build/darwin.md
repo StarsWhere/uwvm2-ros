@@ -310,6 +310,11 @@ not replace the SDK declarations `ros1_version` or `ros2_version`.
 
 ### Guest applications and runtime permissions
 
+Use a supported Linux builder for the selected SDK v2 package. See its
+[installation instructions and host requirements](https://github.com/UlteSoft/uwvm2-ros-sdk-v2).
+
+The following settings apply to archived ROSv1 examples.
+
 Each installed SDK example owns an `xmake.lua`. Its `set_language` and
 `set_ros_platform` declarations select actual source code, while
 `set_arch("wasm32")`/`set_arch("wasm64")` and `set_plat("wasm-wasip1")`

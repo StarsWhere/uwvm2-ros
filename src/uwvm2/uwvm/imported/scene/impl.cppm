@@ -5,6 +5,7 @@
  * APIs and publishes lifecycle/debug hooks. Old ROS providers remain separate.
  */
 module;
+#include <uwvm2/imported/ros/scene/platform_agibot_cdr.h>
 // Match the model's global allocator/callback attachment across exporters.
 #include <uwvm2/utils/container/standard.h>
 #include <uwvm2/utils/container/shared.h>
@@ -123,9 +124,7 @@ import uwvm2.runtime;
 import uwvm2.utils.container;
 import uwvm2.utils.control;
 import uwvm2.utils.thread;
-#if defined(UWVM_VERSION_DEV)
 import uwvm2.utils.debug.host_calls;
-#endif
 import uwvm2.uwvm.wasm.type;
 import uwvm2.uwvm.wasm.storage;
 #if defined(UWVM_IMPORT_WASI_WASIP1) && !defined(UWVM_DISABLE_LOCAL_IMPORTED_WASIP1)
@@ -142,5 +141,6 @@ export {
 #include "permission_observer.h"
 #include "module_observer.h"
 #include "vm_observer.h"
+#include "checkpoint_bridge.h"
 #include "host.h"
 }

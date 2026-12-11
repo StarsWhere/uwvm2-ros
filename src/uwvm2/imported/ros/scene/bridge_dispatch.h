@@ -322,6 +322,17 @@ namespace uwvm2::imported::ros::scene
         }
         error preflight(caller who,operation action,handle cap,std::size_t extent)
         {if(extent>4096) { return error::too_large; }std::shared_ptr<binding> row;return select(who,action,cap,row);}
+        void rebind_principals(std::span<std::pair<caller,caller> const> mapping) noexcept
+        {
+            std::lock_guard cfg{configuration_};
+            for(auto& row:bindings_)
+            {
+                std::lock_guard lock{row->mutex};
+                if(row->owner.instance)
+                    for(auto const& [from,to]:mapping)
+                        if(row->owner.instance==from.instance&&row->owner.generation==from.generation){row->owner=to;break;}
+            }
+        }
         /** @brief Four canonical bridge operations; immutable endpoints and independent stop sequence. */
         error invoke(caller who,operation action,handle cap,bytes input,std::size_t capacity,std::size_t& required,sink deliver,cancellation cancelled={})noexcept
         {

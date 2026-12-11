@@ -1021,7 +1021,8 @@ case static_cast<wasm_byte>(wasm1p1_code::simd_prefix):
             stacktop_flush_all_to_operand_stack(bytecode);
             namespace mtopt = ::uwvm2::runtime::compiler::uwvm_int::optable;
             namespace wide = mtopt::details::memory64_simd;
-            emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_simd_dispatch_from_tuple<CompileOption>(interpreter_tuple,options.execute_memtag));
+            bool const mem_checks{options.use_module_memory_policy ? curr_module.memory_checks_tags(current_memory_index) : options.execute_memtag};
+            emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_simd_dispatch_from_tuple<CompileOption>(interpreter_tuple,mem_checks));
             emit_imm_to(bytecode,resolved_memory.memory_p);
             auto select{[&]<typename Address>() constexpr
             {
@@ -2890,16 +2891,80 @@ case static_cast<wasm_byte>(::uwvm2::extension::memtag::opcode_prefix):
         resolve_memory_storage();
         auto const& shadow{resolved_memory.memory_p->memtag_shadow};
         bool const maintain_tags{shadow.enabled()};
-#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
-        flush_conbine_pending();
-#endif
         // An owner without tags only needs the data effects of zeroing and
         // ADM subtraction. The other instructions are ordinary stack edits.
         if(!maintain_tags && !is_polymorphic && !descriptor->zeroes_memory && descriptor->operation != mt::opcode::sub)
         {
             bool const constant_result{!descriptor->operand_count || descriptor->operation == mt::opcode::extract};
             auto const drops{descriptor->operand_count - (constant_result ? 0u : descriptor->result_count)};
-            for(unsigned i{}; i != drops; ++i) { emit_drop_typed_to_no_fill(bytecode, type); }
+            unsigned remaining_drops{drops};
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+            if(!constant_result)
+            {
+                if(remaining_drops == 0u) { break; }
+                if(current_memory_address64 && conbine_pending.kind == conbine_pending_kind::local_get_const_i64)
+                {
+                    if(remaining_drops >= 2u)
+                    {
+                        conbine_pending.kind = conbine_pending_kind::none;
+                        conbine_pending.brif_cmp = conbine_brif_cmp_kind::none;
+                        remaining_drops -= 2u;
+                    }
+                    else
+                    {
+                        conbine_pending.kind = conbine_pending_kind::local_get;
+                        conbine_pending.vt = curr_operand_stack_value_type::i64;
+                        conbine_pending.brif_cmp = conbine_brif_cmp_kind::none;
+                        break;
+                    }
+                }
+                else if((current_memory_address64 && conbine_pending.kind == conbine_pending_kind::const_i64) ||
+                        (conbine_pending.kind == conbine_pending_kind::local_get && conbine_pending.vt == type))
+                {
+                    conbine_pending.kind = conbine_pending_kind::none;
+                    conbine_pending.brif_cmp = conbine_brif_cmp_kind::none;
+                    --remaining_drops;
+                }
+                else if(conbine_pending.kind != conbine_pending_kind::none)
+                {
+                    flush_conbine_pending();
+                }
+                if(remaining_drops == 0u) { break; }
+            }
+            else
+            {
+                if(remaining_drops == 1u &&
+                   ((current_memory_address64 && conbine_pending.kind == conbine_pending_kind::const_i64) ||
+                    (!current_memory_address64 && conbine_pending.kind == conbine_pending_kind::const_i32) ||
+                    (conbine_pending.kind == conbine_pending_kind::local_get && conbine_pending.vt == type)))
+                {
+                    conbine_pending.kind = conbine_pending_kind::none;
+                    conbine_pending.brif_cmp = conbine_brif_cmp_kind::none;
+                    --remaining_drops;
+                }
+                else if(conbine_pending.kind != conbine_pending_kind::none)
+                {
+                    flush_conbine_pending();
+                }
+                if(remaining_drops == 0u && runtime_uwvm_int_opcode_conbination_enabled &&
+                   conbine_pending.kind == conbine_pending_kind::none)
+                {
+                    auto const cval{descriptor->operation == mt::opcode::startbit ? (current_memory_address64 ? 64u : 32u) : 0u};
+                    if(current_memory_address64)
+                    {
+                        conbine_pending.kind = conbine_pending_kind::const_i64;
+                        conbine_pending.imm_i64 = static_cast<wasm_i64>(cval);
+                    }
+                    else
+                    {
+                        conbine_pending.kind = conbine_pending_kind::const_i32;
+                        conbine_pending.imm_i32 = static_cast<wasm_i32>(cval);
+                    }
+                    break;
+                }
+            }
+#endif
+            for(unsigned i{}; i != remaining_drops; ++i) { emit_drop_typed_to_no_fill(bytecode, type); }
             if(constant_result)
             {
                 namespace translate = mtopt::translate;
@@ -2918,25 +2983,382 @@ case static_cast<wasm_byte>(::uwvm2::extension::memtag::opcode_prefix):
                 if constexpr(stacktop_enabled) { stacktop_commit_push1_typed_if_reachable(type); }
             }
             if constexpr(stacktop_enabled)
-            { if(drops || constant_result) { stacktop_fill_to_canonical(bytecode); } }
+            { if(remaining_drops || constant_result) { stacktop_fill_to_canonical(bytecode); } }
             break;
         }
-        stacktop_flush_all_to_operand_stack(bytecode);
-        emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_dispatch_from_tuple<CompileOption>(
-            interpreter_tuple,options.execute_memtag && maintain_tags));
-        emit_imm_to(bytecode,resolved_memory.memory_p);
-        auto select{[&]<typename Address>() constexpr
+        // Direct stack-top-cached ADM16 subtraction even when tag maintenance is disabled.
+        if(!maintain_tags && !is_polymorphic && descriptor->operation == mt::opcode::sub &&
+           current_memory_address64 && shadow.ignored_bits() == 16u)
         {
-            using mtopt::memtag_details::instruction;
-            using action = mtopt::memtag_details::action_t;
-            if(shadow.shared())
-            { return maintain_tags ? action{instruction<true,Address,true>} : action{instruction<false,Address,true,true>}; }
-            return maintain_tags ? action{instruction<true,Address,false>} : action{instruction<false,Address,false,true>};
-        }};
-        auto const action{current_memory_address64 ? select.template operator()<::std::uint64_t>() :
-                                                    select.template operator()<::std::uint32_t>()};
-        emit_imm_to(bytecode,action);
-        emit_imm_to(bytecode,static_cast<::std::uint64_t>(subopcode));
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+            flush_conbine_pending();
+#endif
+            emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_binary_cached_from_tuple<mt::opcode::sub, false, CompileOption>(
+                curr_stacktop, interpreter_tuple));
+            stacktop_after_pop_n_if_reachable(bytecode, 1uz);
+            break;
+        }
+        // Inline constant queries (status, tagbits, startbit) even when tags are enabled:
+        // avoids flushing the stack-top register ring or invoking a dispatch handler.
+        if(maintain_tags && !is_polymorphic && descriptor->operand_count == 0u && descriptor->result_count == 1u)
+        {
+            namespace translate = mtopt::translate;
+            auto const geom{shadow.geometry()};
+            ::std::uint64_t value{};
+            if(descriptor->operation == mt::opcode::status)
+            { value = static_cast<::std::uint64_t>(shadow.hardware_selected() ? mt::runtime_status::arm_mte : mt::runtime_status::software_full); }
+            else if(descriptor->operation == mt::opcode::tagbits) { value = geom.tag_bits; }
+            else if(descriptor->operation == mt::opcode::startbit) { value = geom.start_bit; }
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+            if(runtime_uwvm_int_opcode_conbination_enabled && conbine_pending.kind == conbine_pending_kind::none)
+            {
+                if(current_memory_address64)
+                {
+                    conbine_pending.kind = conbine_pending_kind::const_i64;
+                    conbine_pending.imm_i64 = static_cast<wasm_i64>(value);
+                }
+                else
+                {
+                    conbine_pending.kind = conbine_pending_kind::const_i32;
+                    conbine_pending.imm_i32 = static_cast<wasm_i32>(value);
+                }
+                break;
+            }
+            flush_conbine_pending();
+#endif
+            if constexpr(stacktop_enabled) { stacktop_prepare_push1_if_reachable(bytecode, type); }
+            if(current_memory_address64)
+            {
+                emit_opfunc_to(bytecode, translate::get_uwvmint_i64_const_fptr_from_tuple<CompileOption>(curr_stacktop, interpreter_tuple));
+                emit_imm_to(bytecode, static_cast<wasm_i64>(value));
+            }
+            else
+            {
+                emit_opfunc_to(bytecode, translate::get_uwvmint_i32_const_fptr_from_tuple<CompileOption>(curr_stacktop, interpreter_tuple));
+                emit_imm_to(bytecode, static_cast<wasm_i32>(value));
+            }
+            if constexpr(stacktop_enabled)
+            {
+                stacktop_commit_push1_typed_if_reachable(type);
+                stacktop_fill_to_canonical(bytecode);
+            }
+            break;
+        }
+        // Stack-top-cached direct ADM16 memtag handlers (zero stack-top ring flush, zero indirect call).
+        bool const sw_tag60{!shadow.hardware_selected() && shadow.tag_start_bit() == 60u};
+        bool const hw_tag56{shadow.hardware_selected() && shadow.tag_start_bit() == 56u};
+        if(maintain_tags && !is_polymorphic && current_memory_address64 && shadow.ignored_bits() == 16u && (sw_tag60 || hw_tag56))
+        {
+            auto const with_tag_start{[&](auto&& fn) constexpr
+            {
+#if defined(__linux__) && defined(__aarch64__)
+                if(hw_tag56) { return fn.template operator()<56u>(); }
+#endif
+                return fn.template operator()<60u>();
+            }};
+            auto const emit_unary_pure{[&]<mt::opcode Op>() constexpr
+            {
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                flush_conbine_pending();
+#endif
+                with_tag_start([&]<unsigned TagStart>() constexpr
+                {
+                    emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_unary_cached_from_tuple<Op, CompileOption, TagStart>(
+                        curr_stacktop, interpreter_tuple));
+                });
+            }};
+            auto const emit_binary_pure{[&]<mt::opcode Op>() constexpr
+            {
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                flush_conbine_pending();
+#endif
+                with_tag_start([&]<unsigned TagStart>() constexpr
+                {
+                    emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_binary_cached_from_tuple<Op, false, CompileOption, TagStart>(
+                        curr_stacktop, interpreter_tuple));
+                });
+                stacktop_after_pop_n_if_reachable(bytecode, 1uz);
+            }};
+            bool handled_cached{true};
+            switch(descriptor->operation)
+            {
+                case mt::opcode::extract: emit_unary_pure.template operator()<mt::opcode::extract>(); break;
+                case mt::opcode::untag: emit_unary_pure.template operator()<mt::opcode::untag>(); break;
+                case mt::opcode::insert: emit_binary_pure.template operator()<mt::opcode::insert>(); break;
+                case mt::opcode::copy: emit_binary_pure.template operator()<mt::opcode::copy>(); break;
+                case mt::opcode::sub: emit_binary_pure.template operator()<mt::opcode::sub>(); break;
+                default: handled_cached = false; break;
+            }
+            if(handled_cached) { break; }
+#if defined(UWVM_SUPPORT_MMAP)
+            if(!shadow.shared() && shadow.stable_address() && shadow.tag_data() &&
+               resolved_memory.memory_p->memory_begin && resolved_memory.memory_p->memory_length_p &&
+               (!hw_tag56 || shadow.hardware_base() == resolved_memory.memory_p->memory_begin))
+            {
+                auto const min_bytes{resolved_memory.declared_minimum_bytes <= shadow.prepared_memory_bytes()
+                    ? static_cast<::std::uint64_t>(resolved_memory.declared_minimum_bytes) : ::std::uint64_t{0u}};
+                auto const emit_raw_store_cached{[&]<mt::opcode Op>() constexpr
+                {
+# ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                    flush_conbine_pending();
+# endif
+                    with_tag_start([&]<unsigned TagStart>() constexpr
+                    {
+                        emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_binary_cached_from_tuple<Op, false, CompileOption, TagStart>(
+                            curr_stacktop, interpreter_tuple));
+                    });
+                    emit_imm_to(bytecode, resolved_memory.memory_p);
+                    emit_imm_to(bytecode, min_bytes);
+                    constexpr bool is_void{Op == mt::opcode::store || Op == mt::opcode::storez};
+                    stacktop_after_pop_n_if_reachable(bytecode, is_void ? 2uz : 1uz);
+                }};
+                auto const emit_alloc_cached{[&]<mt::opcode Op>() constexpr
+                {
+                    [[maybe_unused]] bool use_bmi2{false};
+# if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
+                    if constexpr(Op != mt::opcode::activate && Op != mt::opcode::release)
+                    { use_bmi2 = !hw_tag56 && mt::software_x86::host_features.bmi2_popcnt; }
+# endif
+                    auto const emit_imm_fn{[&]<bool OneGranule>() constexpr
+                    {
+# if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
+                        if constexpr(Op != mt::opcode::activate && Op != mt::opcode::release)
+                        {
+                            if(use_bmi2)
+                            {
+                                emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_alloc_imm_cached_from_tuple<Op, OneGranule, true, CompileOption>(
+                                    curr_stacktop, interpreter_tuple));
+                                return;
+                            }
+                        }
+# endif
+                        with_tag_start([&]<unsigned TagStart>() constexpr
+                        {
+                            emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_alloc_imm_cached_from_tuple<Op, OneGranule, false, CompileOption, TagStart>(
+                                curr_stacktop, interpreter_tuple));
+                        });
+                    }};
+# ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                    if(conbine_pending.kind == conbine_pending_kind::const_i64 ||
+                       conbine_pending.kind == conbine_pending_kind::local_get_const_i64)
+                    {
+                        bool const has_local{conbine_pending.kind == conbine_pending_kind::local_get_const_i64};
+                        auto const off1{conbine_pending.off1};
+                        auto const imm_len{static_cast<::std::uint64_t>(conbine_pending.imm_i64)};
+                        conbine_pending.kind = conbine_pending_kind::none;
+                        conbine_pending.brif_cmp = conbine_brif_cmp_kind::none;
+                        if(has_local) { emit_local_get_typed_to(bytecode, curr_operand_stack_value_type::i64, off1); }
+                        if(imm_len == mt::granule_size)
+                        {
+                            emit_imm_fn.template operator()<true>();
+                            emit_imm_to(bytecode, resolved_memory.memory_p);
+                            emit_imm_to(bytecode, min_bytes);
+                        }
+                        else
+                        {
+                            emit_imm_fn.template operator()<false>();
+                            emit_imm_to(bytecode, resolved_memory.memory_p);
+                            emit_imm_to(bytecode, min_bytes);
+                            emit_imm_to(bytecode, imm_len);
+                        }
+                        return;
+                    }
+                    flush_conbine_pending();
+# endif
+# if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
+                    if constexpr(Op != mt::opcode::activate && Op != mt::opcode::release)
+                    {
+                        if(use_bmi2)
+                        {
+                            emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_binary_cached_from_tuple<Op, true, CompileOption>(
+                                curr_stacktop, interpreter_tuple));
+                            emit_imm_to(bytecode, resolved_memory.memory_p);
+                            emit_imm_to(bytecode, min_bytes);
+                            stacktop_after_pop_n_if_reachable(bytecode, 1uz);
+                            return;
+                        }
+                    }
+# endif
+                    with_tag_start([&]<unsigned TagStart>() constexpr
+                    {
+                        emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_binary_cached_from_tuple<Op, false, CompileOption, TagStart>(
+                            curr_stacktop, interpreter_tuple));
+                    });
+                    emit_imm_to(bytecode, resolved_memory.memory_p);
+                    emit_imm_to(bytecode, min_bytes);
+                    stacktop_after_pop_n_if_reachable(bytecode, 1uz);
+                }};
+                handled_cached = true;
+                switch(descriptor->operation)
+                {
+                    case mt::opcode::load:
+                    {
+# ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                        if(conbine_pending.kind == conbine_pending_kind::const_i64 &&
+                           !mt::pure_asynchronous_requested() && !mt::logging_requested())
+                        {
+                            auto const raw_u{static_cast<::std::uint64_t>(conbine_pending.imm_i64)};
+                            auto const addr{raw_u & shadow.address_mask()};
+                            if(addr < min_bytes && shadow.allocation_directory().is_permanent_active_granule(addr >> 4u))
+                            {
+                                auto const* const tags{static_cast<::std::uint8_t const*>(shadow.tag_data())};
+                                auto const tag{static_cast<::std::uint64_t>(tags[static_cast<::std::size_t>(addr >> 4u)] & 15u)};
+                                auto const tstart{shadow.tag_start_bit()};
+                                conbine_pending.imm_i64 = static_cast<wasm_i64>((raw_u & ~(UINT64_C(15) << tstart)) | (tag << tstart));
+                                break;
+                            }
+                        }
+                        flush_conbine_pending();
+# endif
+                        with_tag_start([&]<unsigned TagStart>() constexpr
+                        {
+                            emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_unary_cached_from_tuple<mt::opcode::load, CompileOption, TagStart>(
+                                curr_stacktop, interpreter_tuple));
+                        });
+                        emit_imm_to(bytecode, resolved_memory.memory_p);
+                        emit_imm_to(bytecode, min_bytes);
+                        break;
+                    }
+                    case mt::opcode::random:
+                    {
+# ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                        flush_conbine_pending();
+# endif
+                        with_tag_start([&]<unsigned TagStart>() constexpr
+                        {
+                            emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_adm16_unary_cached_from_tuple<mt::opcode::random, CompileOption, TagStart>(
+                                curr_stacktop, interpreter_tuple));
+                        });
+                        emit_imm_to(bytecode, resolved_memory.memory_p);
+                        break;
+                    }
+                    case mt::opcode::store: emit_raw_store_cached.template operator()<mt::opcode::store>(); break;
+                    case mt::opcode::storez: emit_raw_store_cached.template operator()<mt::opcode::storez>(); break;
+                    case mt::opcode::untagstore: emit_raw_store_cached.template operator()<mt::opcode::untagstore>(); break;
+                    case mt::opcode::untagstorez: emit_raw_store_cached.template operator()<mt::opcode::untagstorez>(); break;
+                    case mt::opcode::claim: emit_alloc_cached.template operator()<mt::opcode::claim>(); break;
+                    case mt::opcode::claimz: emit_alloc_cached.template operator()<mt::opcode::claimz>(); break;
+                    case mt::opcode::reserve: emit_alloc_cached.template operator()<mt::opcode::reserve>(); break;
+                    case mt::opcode::activate: emit_alloc_cached.template operator()<mt::opcode::activate>(); break;
+                    case mt::opcode::release: emit_alloc_cached.template operator()<mt::opcode::release>(); break;
+                    default: handled_cached = false; break;
+                }
+                if(handled_cached) { break; }
+            }
+#endif
+        }
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+        flush_conbine_pending();
+#endif
+        stacktop_flush_all_to_operand_stack(bytecode);
+        bool const mem_checks{options.use_module_memory_policy ? curr_module.memory_checks_tags(current_memory_index) : options.execute_memtag};
+        using action_fn = mtopt::memtag_details::action_t;
+        action_fn fast_action{};
+        ::std::uint64_t fast_imm{static_cast<::std::uint64_t>(subopcode)};
+        if(maintain_tags && current_memory_address64 && shadow.ignored_bits() == 16u && (sw_tag60 || hw_tag56))
+        {
+            auto const with_tag_start_fn{[&](auto&& fn) constexpr
+            {
+#if defined(__linux__) && defined(__aarch64__)
+                if(hw_tag56) { return fn.template operator()<56u>(); }
+#endif
+                return fn.template operator()<60u>();
+            }};
+            with_tag_start_fn([&]<unsigned TagStart>() constexpr
+            {
+                switch(descriptor->operation)
+                {
+                    case mt::opcode::extract: fast_action = mtopt::memtag_details::instruction_adm16_pure<mt::opcode::extract, TagStart>; break;
+                    case mt::opcode::insert: fast_action = mtopt::memtag_details::instruction_adm16_pure<mt::opcode::insert, TagStart>; break;
+                    case mt::opcode::copy: fast_action = mtopt::memtag_details::instruction_adm16_pure<mt::opcode::copy, TagStart>; break;
+                    case mt::opcode::untag: fast_action = mtopt::memtag_details::instruction_adm16_pure<mt::opcode::untag, TagStart>; break;
+                    case mt::opcode::sub: fast_action = mtopt::memtag_details::instruction_adm16_pure<mt::opcode::sub, TagStart>; break;
+                    case mt::opcode::hint: fast_action = mtopt::memtag_details::instruction_adm16_pure<mt::opcode::hint, TagStart>; break;
+                    default: break;
+                }
+            });
+#if defined(UWVM_SUPPORT_MMAP)
+            if(!fast_action && !shadow.shared() && shadow.stable_address() &&
+               shadow.tag_data() && resolved_memory.memory_p->memory_begin && resolved_memory.memory_p->memory_length_p &&
+               (!hw_tag56 || shadow.hardware_base() == resolved_memory.memory_p->memory_begin))
+            {
+                auto const min_bytes{resolved_memory.declared_minimum_bytes <= shadow.prepared_memory_bytes()
+                    ? static_cast<::std::uint64_t>(resolved_memory.declared_minimum_bytes) : ::std::uint64_t{0u}};
+                auto select_alloc = [&]<mt::opcode Op>() noexcept -> action_fn
+                {
+# if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
+                    if constexpr(Op != mt::opcode::activate && Op != mt::opcode::release)
+                    {
+                        if(!hw_tag56 && mt::software_x86::host_features.bmi2_popcnt)
+                        { return mtopt::memtag_details::instruction_adm16_alloc_bmi2<Op>; }
+                    }
+# endif
+                    return with_tag_start_fn([&]<unsigned TagStart>() noexcept -> action_fn
+                    { return mtopt::memtag_details::instruction_adm16_alloc<Op, TagStart>; });
+                };
+                with_tag_start_fn([&]<unsigned TagStart>() constexpr
+                {
+                    switch(descriptor->operation)
+                    {
+                        case mt::opcode::load: fast_action = mtopt::memtag_details::instruction_adm16_load<TagStart>; fast_imm = min_bytes; break;
+                        case mt::opcode::random: fast_action = mtopt::memtag_details::instruction_adm16_random<TagStart>; break;
+                        case mt::opcode::store: fast_action = mtopt::memtag_details::instruction_adm16_raw_store<mt::opcode::store, TagStart>; fast_imm = min_bytes; break;
+                        case mt::opcode::storez: fast_action = mtopt::memtag_details::instruction_adm16_raw_store<mt::opcode::storez, TagStart>; fast_imm = min_bytes; break;
+                        case mt::opcode::untagstore: fast_action = mtopt::memtag_details::instruction_adm16_raw_store<mt::opcode::untagstore, TagStart>; fast_imm = min_bytes; break;
+                        case mt::opcode::untagstorez: fast_action = mtopt::memtag_details::instruction_adm16_raw_store<mt::opcode::untagstorez, TagStart>; fast_imm = min_bytes; break;
+                        case mt::opcode::claim: fast_action = select_alloc.template operator()<mt::opcode::claim>(); fast_imm = min_bytes; break;
+                        case mt::opcode::claimz: fast_action = select_alloc.template operator()<mt::opcode::claimz>(); fast_imm = min_bytes; break;
+                        case mt::opcode::reserve: fast_action = select_alloc.template operator()<mt::opcode::reserve>(); fast_imm = min_bytes; break;
+                        case mt::opcode::activate: fast_action = select_alloc.template operator()<mt::opcode::activate>(); fast_imm = min_bytes; break;
+                        case mt::opcode::release: fast_action = select_alloc.template operator()<mt::opcode::release>(); fast_imm = min_bytes; break;
+                        default: break;
+                    }
+                });
+            }
+#endif
+        }
+        if(!fast_action && maintain_tags && shadow.shared() && mt::is_allocation_operation(descriptor->operation))
+        {
+            auto select_sh = [&]<typename Address>() noexcept -> action_fn
+            {
+                switch(descriptor->operation)
+                {
+                    case mt::opcode::claim: return mtopt::memtag_details::instruction_shared_alloc<mt::opcode::claim, Address>;
+                    case mt::opcode::claimz: return mtopt::memtag_details::instruction_shared_alloc<mt::opcode::claimz, Address>;
+                    case mt::opcode::reserve: return mtopt::memtag_details::instruction_shared_alloc<mt::opcode::reserve, Address>;
+                    case mt::opcode::activate: return mtopt::memtag_details::instruction_shared_alloc<mt::opcode::activate, Address>;
+                    case mt::opcode::release: return mtopt::memtag_details::instruction_shared_alloc<mt::opcode::release, Address>;
+                    default: return nullptr;
+                }
+            };
+            fast_action = current_memory_address64 ? select_sh.template operator()<::std::uint64_t>()
+                                                   : select_sh.template operator()<::std::uint32_t>();
+        }
+        if(fast_action != nullptr)
+        {
+            emit_opfunc_to(bytecode, mtopt::translate::get_uwvmint_memtag_fast_dispatch_from_tuple<CompileOption>(interpreter_tuple));
+            emit_imm_to(bytecode, resolved_memory.memory_p);
+            emit_imm_to(bytecode, fast_action);
+            emit_imm_to(bytecode, fast_imm);
+        }
+        else
+        {
+            emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_dispatch_from_tuple<CompileOption>(
+                interpreter_tuple,mem_checks && maintain_tags));
+            emit_imm_to(bytecode,resolved_memory.memory_p);
+            auto select{[&]<typename Address>() constexpr
+            {
+                using mtopt::memtag_details::instruction;
+                using action = mtopt::memtag_details::action_t;
+                if(shadow.shared())
+                { return maintain_tags ? action{instruction<true,Address,true>} : action{instruction<false,Address,true,true>}; }
+                return maintain_tags ? action{instruction<true,Address,false>} : action{instruction<false,Address,false,true>};
+            }};
+            auto const action{current_memory_address64 ? select.template operator()<::std::uint64_t>() :
+                                                        select.template operator()<::std::uint32_t>()};
+            emit_imm_to(bytecode,action);
+            emit_imm_to(bytecode,static_cast<::std::uint64_t>(subopcode));
+        }
         if(descriptor->result_count!=0u)
         { stacktop_after_pop_n_push1_memory_typed_if_reachable(bytecode,descriptor->operand_count,type); }
         else { stacktop_after_pop_n_if_reachable(bytecode,descriptor->operand_count); }
@@ -3094,7 +3516,8 @@ case static_cast<wasm_byte>(::uwvm2::extension::memtag::opcode_prefix):
             if(resolved_memory.memory_p->memtag_shadow.ignored_bits())
             {
                 namespace mtopt=::uwvm2::runtime::compiler::uwvm_int::optable;
-                emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_bulk_dispatch_from_tuple<CompileOption>(interpreter_tuple,options.execute_memtag));
+                bool const mem_checks{options.use_module_memory_policy ? curr_module.memory_checks_tags(current_memory_index) : options.execute_memtag};
+                emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_bulk_dispatch_from_tuple<CompileOption>(interpreter_tuple,mem_checks));
                 emit_imm_to(bytecode,resolved_memory.memory_p);
                 emit_imm_to(bytecode,static_cast<void const*>(data_ptr));
                 auto select{[&]<typename Address>() constexpr
@@ -3171,7 +3594,10 @@ case static_cast<wasm_byte>(::uwvm2::extension::memtag::opcode_prefix):
             if(resolved_memory.memory_p->memtag_shadow.ignored_bits() || source_memory->memtag_shadow.ignored_bits())
             {
                 namespace mtopt=::uwvm2::runtime::compiler::uwvm_int::optable;
-                emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_bulk_dispatch_from_tuple<CompileOption>(interpreter_tuple,options.execute_memtag));
+                bool const copy_checks{options.use_module_memory_policy ?
+                    (curr_module.memory_checks_tags(dst_memory_index) || curr_module.memory_checks_tags(src_memory_index)) :
+                    options.execute_memtag};
+                emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_bulk_dispatch_from_tuple<CompileOption>(interpreter_tuple,copy_checks));
                 emit_imm_to(bytecode,resolved_memory.memory_p);
                 emit_imm_to(bytecode,static_cast<void const*>(source_memory));
                 mtopt::memtag_details::bulk_action_t action{};
@@ -3221,7 +3647,8 @@ case static_cast<wasm_byte>(::uwvm2::extension::memtag::opcode_prefix):
             if(resolved_memory.memory_p->memtag_shadow.ignored_bits())
             {
                 namespace mtopt=::uwvm2::runtime::compiler::uwvm_int::optable;
-                emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_bulk_dispatch_from_tuple<CompileOption>(interpreter_tuple,options.execute_memtag));
+                bool const mem_checks{options.use_module_memory_policy ? curr_module.memory_checks_tags(current_memory_index) : options.execute_memtag};
+                emit_opfunc_to(bytecode,mtopt::translate::get_uwvmint_memtag_bulk_dispatch_from_tuple<CompileOption>(interpreter_tuple,mem_checks));
                 emit_imm_to(bytecode,resolved_memory.memory_p);
                 emit_imm_to(bytecode,static_cast<void const*>(nullptr));
                 auto select{[&]<typename Address>() constexpr

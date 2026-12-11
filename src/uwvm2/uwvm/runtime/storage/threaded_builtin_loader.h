@@ -14,7 +14,7 @@
 #endif
 
 #if !defined(UWVM_MODULE) || !defined(UWVM_IMPORT_ROSV2)
-namespace uwvm2::uwvm::imported::scene { struct local_imported_module_t; }
+namespace uwvm2::uwvm::imported::scene { struct local_imported_module_t; struct agibot_imported_module_t; struct agilex_imported_module_t; struct booster_imported_module_t; struct boston_dynamics_imported_module_t; struct clearpath_imported_module_t; struct deep_robotics_imported_module_t; struct dobot_imported_module_t; struct doosan_imported_module_t; struct elephant_imported_module_t; struct fanuc_imported_module_t; struct flexiv_imported_module_t; struct fourier_imported_module_t; struct franka_imported_module_t; struct hello_robot_imported_module_t; struct kinova_imported_module_t; struct kuka_imported_module_t; struct abb_ext_imported_module_t; struct leju_ext_imported_module_t; struct limx_ext_imported_module_t; struct nvidia_ext_imported_module_t; struct nvidia_groot_ext_imported_module_t; struct nvidia_isaac_ros_ext_imported_module_t; struct nvidia_isaac_sim_ext_imported_module_t; struct pal_ext_imported_module_t; struct realman_ext_imported_module_t; struct robotis_ext_imported_module_t; struct ros_ext_imported_module_t; struct ros1_ext_imported_module_t; struct ros2_ext_imported_module_t; struct trossen_ext_imported_module_t; struct ubtech_ext_imported_module_t; struct ufactory_ext_imported_module_t; struct unitree_ext_imported_module_t; struct universal_robots_ext_imported_module_t; struct wasi_ext_imported_module_t; struct yaskawa_ext_imported_module_t; }
 #endif
 
 #ifndef UWVM_MODULE
@@ -58,7 +58,7 @@ namespace uwvm2::uwvm::runtime::full
             ::std::size_t ordinal;
             threaded_builtin_kind kind;
         };
-        inline static ::std::array<entry, 16u> entries_{};
+        inline static ::std::array<entry, 64u> entries_{};
         inline static ::std::size_t count_{};
         template<typename T>
         static constexpr bool is_threads = ::std::same_as<::std::remove_cvref_t<T>,
@@ -66,6 +66,42 @@ namespace uwvm2::uwvm::runtime::full
         template<typename T>
         static constexpr bool is_ros =
             ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::local_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::agilex_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::booster_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::boston_dynamics_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::clearpath_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::deep_robotics_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::dobot_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::doosan_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::elephant_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::fanuc_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::flexiv_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::fourier_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::franka_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::hello_robot_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::kinova_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::kuka_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::agibot_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::abb_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::leju_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::limx_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::nvidia_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::nvidia_groot_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::nvidia_isaac_ros_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::nvidia_isaac_sim_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::pal_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::realman_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::robotis_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::ros_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::ros1_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::ros2_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::trossen_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::ubtech_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::ufactory_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::unitree_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::universal_robots_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::wasi_ext_imported_module_t> ||
+            ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::scene::yaskawa_ext_imported_module_t> ||
             ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::ros::ros1_local_imported_module_t> ||
             ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::ros::ros1_client_local_imported_module_t> ||
             ::std::same_as<::std::remove_cvref_t<T>, ::uwvm2::uwvm::imported::ros::ros2_local_imported_module_t> ||

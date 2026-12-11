@@ -134,9 +134,11 @@ check(fragments[0].part === "Bytes 0–1024 of 1030 (end exclusive)" && fragment
 check(Buffer.from(fragments.map(row => row.exact).map(s => Buffer.from(s, "base64")).reduce((all, bytes) => Buffer.concat([all, bytes]), Buffer.alloc(0))).length === 1030, "policy exact bytes preserve every fragment");
 
 // --- the webview scripts parse and only use their documented globals
-for (const file of ["media/ui.js", "media/inspector.js", "media/update.js", "media/icons.js", "wasm_view_webview.js"]) {
+for (const file of ["media/ui.js", "media/inspector.js", "media/update.js", "media/icons.js", "wasm_view_webview.js", "asm_view_webview.js"]) {
   new vm.Script(fs.readFileSync(path.join(DEBUG, file), "utf8"), {filename: file}); checks++;
 }
+const asmCss = fs.readFileSync(path.join(DEBUG, "asm_view.css"), "utf8");
+check(!/#[0-9a-f]{3,6}\b/i.test(asmCss.replace(/var\((?:[^()]|\([^()]*\))*\)/g, "")), "asm_view.css uses theme tokens only");
 const icons = {}; vm.runInNewContext(fs.readFileSync(path.join(DEBUG, "media/icons.js"), "utf8"), {globalThis: icons});
 for (const name of ["database", "refresh", "record", "debug-stackframe", "chevron-right", "law", "radio-tower"]) check(icons.UWVM_ICONS[name], "icon " + name);
 check(Object.values(icons.UWVM_ICONS).every(svg => !/<script|on[a-z]+=|href/i.test(svg)), "icon geometry contains no script or links");
@@ -163,7 +165,7 @@ check(result.rows[4].tokens[0].navigation.line === result.rows[1].line, "br 0 ta
 // --- package.json: every command used by the UI is contributed
 const manifest = JSON.parse(fs.readFileSync(path.join(DEBUG, "package.json"), "utf8"));
 const commands = new Set(manifest.contributes.commands.map(c => c.command));
-for (const source of ["debug_tools.js", "inspection_ui.js", "update_ui.js", "wasm_view.js", "extension.js"])
+for (const source of ["debug_tools.js", "inspection_ui.js", "update_ui.js", "wasm_view.js", "asm_view.js", "quick_launch.js", "extension.js"])
   for (const match of fs.readFileSync(path.join(DEBUG, source), "utf8").matchAll(/registerCommand\(\s*"(uwvm\.[A-Za-z]+)"\s*,/g))
     check(commands.has(match[1]), "contributed command " + match[1]);
 check(manifest.contributes.viewsWelcome.some(w => w.view === "uwvm.tools"), "the UWVM view explains what to do without a session");

@@ -30,10 +30,41 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def active_64gib_cgroup():
+    rel = Path('/proc/self/cgroup').read_text().strip()
+    assert rel.startswith('0::/'), f'unexpected cgroup v2 entry: {rel}'
+    cur = Path('/sys/fs/cgroup') / rel[4:]
+    base = Path('/sys/fs/cgroup')
+    while cur != base and cur.is_relative_to(base):
+        mmax = cur / 'memory.max'
+        smax = cur / 'memory.swap.max'
+        if mmax.is_file() and smax.is_file():
+            if mmax.read_text().strip() == '68719476736' and smax.read_text().strip() == '0':
+                return cur
+        cur = cur.parent
+    raise AssertionError(f'process not inside a 64 GiB zero-swap cgroup (wrosvendor.slice or gate): {rel}')
+
+
+def no_ramdisk(path):
+    target = Path(path).resolve()
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    best_mount, best_fstype = '', ''
+    for line in Path('/proc/mounts').read_text().splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mnt = parts[1].encode('utf-8').decode('unicode_escape')
+        mp = Path(mnt)
+        if (target == mp or target.is_relative_to(mp)) and len(mnt) >= len(best_mount):
+            best_mount, best_fstype = mnt, parts[2]
+    assert best_fstype not in {'tmpfs', 'ramfs', 'devtmpfs'}, f'ramdisk forbidden for {path} ({best_fstype} on {best_mount})'
+
+
 def guard():
-    assert Path('/proc/self/cgroup').read_text().strip() == '0::/'+str(GATE.relative_to('/sys/fs/cgroup'))
-    assert (GATE/'memory.max').read_text().strip() == '68719476736'
-    assert (GATE/'memory.swap.max').read_text().strip() == '0'
+    global GATE
+    GATE = active_64gib_cgroup()
+    return GATE
 
 
 def shape(text, extension):
@@ -78,10 +109,13 @@ def shape(text, extension):
 
 
 def valid_output(out):
-    """Keep qualification artifacts inside a project scratch directory."""
+    """Keep qualification artifacts inside a project disk scratch directory (never ramdisk)."""
+    no_ramdisk(out)
     return any(out != base and out.is_relative_to(base) for base in (
         (ROOT / '.tmp').resolve(), (ROOT.parent / 'uwvm2-ros-sdk/.tmp').resolve(),
-        (ROOT.parent / 'uwvm2-ros-sdk-v2/.tmp').resolve()))
+        (ROOT.parent / 'uwvm2-ros-sdk-v2/.tmp').resolve(),
+        (ROOT.parent / 'uwvm2-ros-sdk-v2-new/.tmp').resolve(),
+        (ROOT.parent / 'wros-deployer/.tmp').resolve()))
 
 
 def main():

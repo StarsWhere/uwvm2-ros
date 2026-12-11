@@ -247,7 +247,8 @@ extern "C++"
                 options.curr_wasm_id = actual_module_id;
                 options.compiler_registry = ::std::addressof(data->owner_.source()->registry());
                 options.compilation_mode = compile::llvm_jit_compilation_mode::full;
-                options.execute_memtag = runtime_module.memory_policy.check_tags();
+                options.execute_memtag = runtime_module.effective_module_checks_tags();
+                options.use_module_memory_policy = true;
                 options.emit_debug_safe_points = true; options.checkpoint_profile = data->profile_;
                 options.debug_safe_point_granularity = granularity;
                 options.debug_full_patchable_typed_target_base_address = count == 0u ? 0u :
@@ -346,7 +347,7 @@ extern "C++"
                             true, options.compilation_mode, options.debug_safe_point_granularity,
                             options.debug_full_patchable_typed_target_base_address, count,
                             ::std::addressof(local.debug_safe_point_bits), true, nullptr,
-                            data->generations_[index], ::std::addressof(work), nullptr, nullptr, options.execute_memtag);
+                            data->generations_[index], ::std::addressof(work), nullptr, nullptr, options.execute_memtag, true);
                         // [finished emitter state] no remaining registry borrow
                         // [safe] clear cold metadata before returning owned DATA.
                         local.compiler_registry = nullptr;

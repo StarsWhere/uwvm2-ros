@@ -25,8 +25,11 @@ import run_debug_source_step_cli as source_cli
 
 
 def sha(path: Path) -> str:
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def require(value, message, detail=None):
@@ -447,8 +450,10 @@ def source_case(server, wasm, source, sequences, markers, kind):
 
 def physical_frame(client, thread):
     frames = client.request("stackTrace", {"threadId": thread})["body"]["stackFrames"]
-    physical = [row for row in frames if row["name"].startswith("#0 ") or
-                row["name"].startswith("Native JIT instruction")]
+    # These fixtures have one current instruction owner. Its display name may be
+    # the Wasm function name, including while stopped at a native instruction.
+    physical = [row for row in frames if row.get("instructionPointerReference", "").startswith(
+        ("uwvm-native-code:", "uwvm-native-stop:", "wasm:")) and row.get("presentationHint") != "label"]
     require(len(physical) == 1, "one actual selected physical frame", frames)
     return physical[0]
 
@@ -523,12 +528,21 @@ def native_case(server, wasm, *, function_imports=()):
             executed.append(one.groups())
         native.request("disassemble", {"memoryReference": reference, "instructionCount": 1}, success=False)
         trap = physical_frame(native, thread)
-        require(trap.get("instructionPointerReference", "").startswith("uwvm-native-stop:") and "source" not in trap,
-                "actual native trap reused source/Wasm position", trap)
+        assembly = trap.get("source", {})
+        require(trap.get("instructionPointerReference") == f"uwvm-native-stop:{trap['id']}"
+                and assembly.get("sourceReference") == trap["id"] and "path" not in assembly
+                and assembly.get("origin") == "Current owned LLVM JIT instruction"
+                and assembly.get("name", "").endswith(f"-stop-{current['stop']}.asm"),
+                "native trap did not identify its current virtual assembly document", trap)
         scopes = native.request("scopes", {"frameId": trap["id"]})["body"]["scopes"]
-        require(len(scopes) == 1 and scopes[0]["name"] == "Registers",
-                "native trap must expose only its authenticated register scope", scopes)
-        registers = native.request("variables", {"variablesReference": scopes[0]["variablesReference"]})["body"]["variables"]
+        by_name = {scope["name"]: scope["variablesReference"] for scope in scopes}
+        require(len(scopes) == 2 and set(by_name) == {"Registers", "Frame details"},
+                "native trap returned unexpected scopes", scopes)
+        details = native.request("variables", {"variablesReference": by_name["Frame details"]})["body"]["variables"]
+        require({field["name"] for field in details} == {"thread", "module", "function"} and
+                all(field.get("variablesReference") == 0 and "memoryReference" not in field and "evaluateName" not in field
+                    for field in details), "native frame details must be terminal identity fields", details)
+        registers = native.request("variables", {"variablesReference": by_name["Registers"]})["body"]["variables"]
         require(registers and all(row.get("variablesReference") == 0 and "memoryReference" not in row
                                   for row in registers), "native register display gained memory access", registers)
         require(all(row["value"] == "unavailable" for row in registers

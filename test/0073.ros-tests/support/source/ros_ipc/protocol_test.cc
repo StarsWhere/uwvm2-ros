@@ -9,8 +9,10 @@ int main()
     auto bytes=encode_header(f); frame decoded; std::uint32_t length{};
     assert(bytes.size()==48&&decode_header(bytes.data(),bytes.size(),decoded,length)&&length==3&&decoded.session_id==42);
     for(auto pos:{0,4,6,8,9}) { auto bad=bytes; bad[pos]=255; assert(!decode_header(bad.data(),bad.size(),decoded,length)); }
-    auto oversized=bytes; for(unsigned i=36;i<40;++i) { oversized[i]=255; } assert(!decode_header(oversized.data(),oversized.size(),decoded,length));
-    request r{"topic.publish","out",{0,1,2}},r2; std::vector<std::uint8_t> data;
+    auto maximum=bytes; for(unsigned i=36;i<40;++i) { maximum[i]=255; }
+    assert(decode_header(maximum.data(),maximum.size(),decoded,length)&&length==UINT32_MAX&&decoded.payload.empty());
+    assert(!decode_header(bytes.data(),bytes.size()-1,decoded,length));
+    request r{"topic.publish","out",{0,1,2}},r2; decltype(r.data) data;
     assert(encode_request(r,data)&&decode_request(data,r2)&&r2.operation==r.operation&&r2.data==r.data);
     data.push_back(0); assert(!decode_request(data,r2));
     assert(!encode_request({"topic.publish","../attack",{}},data));
@@ -25,7 +27,7 @@ int main()
     start=std::chrono::steady_clock::now();assert(!read_frame(fds[1],decoded,after(1000),cancellation[0])&&errno==ECANCELED);
     assert(std::chrono::steady_clock::now()-start<std::chrono::milliseconds(100));::close(cancellation[0]);::close(cancellation[1]);::close(fds[0]); ::close(fds[1]);
     assert(random_session()!=0&&random_session()!=0);
-    std::cout<<"PASS Linux SO_PEERCRED, framing, oversized/truncated payload, timeout, worker-lifetime cancellation\n";
+    std::cout<<"PASS Linux SO_PEERCRED, framing, full wire length, truncated header, timeout, worker-lifetime cancellation\n";
 #else
     client c; assert(c.connect("/tmp/unused",1,0,1000)==95);
     std::cout<<"PASS portable codec; BLOCKED Linux transport (non-Linux host)\n";

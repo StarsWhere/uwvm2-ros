@@ -20,7 +20,7 @@ MAGIC = b"UWSNAP1\0"
 COMMIT = b"UWSEND1\0"
 KINDS = {1: "diagnostic", 2: "wasm-state", 3: "wasm-module", 4: "effective-code",
          5: "debug-source", 6: "wasip1", 7: "ros1", 8: "ros2", 9: "events", 10: "wasm-inspection",
-         11: "retained-native"}
+         11: "retained-native", 12: "rosv2"}
 SCENE_OBSERVATION_SCHEMA = 0x52534331
 CAPTURE = ("complete", "partial", "redacted", "unavailable")
 ARCH = ("unknown", "x86_64", "i686", "aarch64", "arm", "armhf")
@@ -66,7 +66,7 @@ class Snapshot:
                 result["diagnostic"] = diagnostic(row.payload)
             elif row.kind == 6 and row.capture != 3:
                 result.setdefault("wasip1", []).append(wasip1(row.payload))
-            elif row.kind in (7, 8) and row.capture != 3:
+            elif row.kind in (7, 8, 12) and row.capture != 3:
                 result.setdefault("ros", []).append(ros(row.payload))
             elif row.kind == 9 and row.schema == 0x54484a38:
                 result["threadHistory"] = threaded_history(row.payload, self.records)
@@ -112,7 +112,7 @@ def ros(data):
     require(len(data) >= 41 and bytes(data[:8]) == b"UWROS1\0\0", "invalid ROS environment header")
     require(struct.unpack_from("<II", data, 8) == (1, 0), "unsupported ROS environment version")
     label, backend = bytes(data[16:32]), data[32]
-    require(any(label) and backend in (1, 2), "invalid ROS environment identity")
+    require(any(label) and backend in (1, 2, 3), "invalid ROS environment identity")
     at = 33
 
     def width(kind):
@@ -520,7 +520,7 @@ def threaded_history(data, records, page=None):
         require(saved.disclosure == "full", "historical environment disclosure mismatch")
         environments = []
         for record in saved.records:
-            require(record.kind in (6, 7, 8), "unexpected historical component")
+            require(record.kind in (6, 7, 8, 12), "unexpected historical component")
             value = wasip1(record.payload) if record.kind == 6 else ros(record.payload)
             require(value["recording"] == recording.hex(), "historical recording identity mismatch")
             if record.kind == 6:
@@ -594,10 +594,10 @@ def decode(data: bytes) -> Snapshot:
             require(record.schema == 1 and record.capture == 0, "unsupported WASIp1 snapshot record")
             state = wasip1(record.payload)
             require(int(state["module"]) == record.identifier, "WASIp1 record identity mismatch")
-        elif record.kind in (7, 8):
+        elif record.kind in (7, 8, 12):
             require(record.schema == 2 and record.capture == 1 and record.identifier == 0, "unsupported ROS snapshot record")
             state = ros(record.payload)
-            require(state["backend"] == record.kind - 6, "ROS backend mismatch")
+            require(state["backend"] == (3 if record.kind == 12 else record.kind - 6), "ROS backend mismatch")
         elif record.kind == 3:
             require(record.schema == 1 and record.capture == 0 and record.payload[:8] == b"\0asm\1\0\0\0", "invalid static Wasm module")
         elif record.kind == 4:

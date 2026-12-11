@@ -239,6 +239,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
             return ::uwvm2::imported::wasi::wasip1::abi::errno_wasm64_t::enotcapable;
         }
 
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+        if(curr_fd.wasi_fd.ptr && curr_fd.wasi_fd.ptr->checkpoint_stdio_index >= 0 &&
+           ((curr_fd.wasi_fd.ptr->checkpoint_stdio_index < 3 &&
+             !env.grants_stdio(static_cast<unsigned>(curr_fd.wasi_fd.ptr->checkpoint_stdio_index))) ||
+            !env.permits(::uwvm2::imported::wasi::wasip1::environment::permission_t::stdio_metadata)))
+        { return ::uwvm2::imported::wasi::wasip1::abi::errno_wasm64_t::enotcapable; }
+#endif
+
         // check memory bounds for output
         if(!::uwvm2::imported::wasi::wasip1::func::check_wasip1_memory_bounds_wasm64(memory, stat_ptrsz, size_of_wasi_filestat_wasm64_t))
             { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }

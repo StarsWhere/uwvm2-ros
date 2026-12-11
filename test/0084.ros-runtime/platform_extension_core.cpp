@@ -1,5 +1,8 @@
 /** @file @brief Cross-ABI child ownership, namespace and retirement checks. */
 #include <uwvm2/imported/ros/scene/platform_extension_policy.h>
+#include <algorithm>
+#include <array>
+#include <string_view>
 #include <cassert>
 #include <cstdio>
 namespace s=uwvm2::imported::ros::scene;
@@ -34,11 +37,13 @@ int main()
     assert(driver_children.bind(module,driver_grant)==s::error::success&&!driver_children.allows("drive"));
     assert(driver_children.contract_matches("drive","device.open")&&!driver_children.contract_matches("drive","parameter.exists"));
     assert(driver_children.select(module,true)==s::error::success&&driver_children.seal()==s::error::success&&driver_children.allows("drive"));
-    for(auto platform:s::platform_extensions::foundation_platforms)
+    // Local codecs can seal without a device. Every driver operation still needs a bound grant.
+    constexpr auto vm_codecs = s::platform_extensions::all_platforms;
+    for(auto platform:s::platform_extensions::all_platforms)
     {
         uwvm2::utils::container::std_string name{s::platform_extensions::module_prefix};name+=platform;name+=".v1";
         s::platform_extensions::policy basic;
-        assert(s::platform_extensions::foundation_module(name)&&!basic.enabled(name));
+        assert((s::platform_extensions::foundation_module(name)||s::platform_extensions::local_codec_module(name))&&!basic.enabled(name));
         assert(basic.bind(name,driver_grant)==s::error::success&&!basic.allows("drive"));
         assert(basic.contract_matches("drive","device.submit")&&!basic.contract_matches("drive","parameter.exists"));
         assert(basic.select(name,true)==s::error::success&&basic.seal()==s::error::success&&basic.allows("drive"));
@@ -49,7 +54,10 @@ int main()
         assert(disabled.select(name,false)==s::error::success&&disabled.bind(name,driver_grant)==s::error::success);
         assert(disabled.seal()==s::error::success&&!disabled.allows("drive"));
         s::platform_extensions::policy unbound;
-        assert(unbound.select(name,true)==s::error::success&&unbound.seal()==s::error::invalid);
+        assert(unbound.select(name,true)==s::error::success);
+        bool const has_local_codec{std::find(vm_codecs.begin(),vm_codecs.end(),platform)!=vm_codecs.end()};
+        assert(unbound.seal()==(has_local_codec?s::error::success:s::error::invalid));
+        assert(unbound.resolve(name,"device.submit","drive",operation)==s::error::denied);
     }
     assert(!s::platform_extensions::foundation_module("uwvm_ros_v2.platform_extension.unitree.v01"));
     assert(!s::platform_extensions::foundation_module("uwvm_ros_v2.platform_extension.unitree.v2"));

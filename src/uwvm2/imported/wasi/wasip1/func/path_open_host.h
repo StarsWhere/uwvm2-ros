@@ -174,45 +174,75 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
         // host input identity before any guest can enter this function.
         auto const open_guest_native_file{[](auto const& directory, auto const& name, ::fast_io::open_mode mode)
         {
-# if defined(__linux__) || defined(__FreeBSD__) || (defined(__APPLE__) && defined(__MACH__))
-            if(::uwvm2::utils::control::console_input_sealed()) [[unlikely]]
+# if defined(UWVM_ROS_ZERO_HOST_DEFAULTS) && defined(__linux__)
+            if((mode & ::fast_io::open_mode::creat) == ::fast_io::open_mode::none)
             {
-                auto const flags{path_open_explicit_posix_flags(mode)};
-                // name is a validated owning host path component, including its
-                // terminal zero; this view cannot outlive the synchronous call.
-                // Darwin must use the same pre-truncation descriptor identity check:
-                // guest path_open cannot reopen or overwrite the host's debug input.
-                auto const opened{::uwvm2::utils::control::open_guest_path_sealed_host_api(
-                    directory.native_handle(), reinterpret_cast<char const*>(name.c_str()), flags, 436u)};
-                if(opened.descriptor == -1) [[unlikely]] { ::fast_io::throw_posix_error(opened.error); }
-                // Exclusive fd ownership transfers to native_file exactly once.
-                return ::fast_io::native_file{opened.descriptor};
+                struct ::stat pre_st{};
+                if(::fstatat(directory.native_handle(), reinterpret_cast<char const*>(name.c_str()), ::std::addressof(pre_st), AT_SYMLINK_NOFOLLOW) == 0 &&
+                   !S_ISREG(pre_st.st_mode) && !S_ISDIR(pre_st.st_mode))
+                {
+                    ::fast_io::throw_posix_error(EPERM);
+                }
             }
+# endif
+            auto open_unverified{[&]()
+            {
+# if defined(__linux__) || defined(__FreeBSD__) || (defined(__APPLE__) && defined(__MACH__))
+                if(::uwvm2::utils::control::console_input_sealed()) [[unlikely]]
+                {
+                    auto const flags{path_open_explicit_posix_flags(mode)};
+                    // name is a validated owning host path component, including its
+                    // terminal zero; this view cannot outlive the synchronous call.
+                    // Darwin must use the same pre-truncation descriptor identity check:
+                    // guest path_open cannot reopen or overwrite the host's debug input.
+                    auto const opened{::uwvm2::utils::control::open_guest_path_sealed_host_api(
+                        directory.native_handle(), reinterpret_cast<char const*>(name.c_str()), flags, 436u)};
+                    if(opened.descriptor == -1) [[unlikely]] { ::fast_io::throw_posix_error(opened.error); }
+                    // Exclusive fd ownership transfers to native_file exactly once.
+                    return ::fast_io::native_file{opened.descriptor};
+                }
 # endif
 # if defined(_WIN32) && !defined(__CYGWIN__)
-            if(::uwvm2::utils::control::console_input_sealed()) [[unlikely]]
-            {
-                // A retained debugger descriptor must not lock the filename.
-                // Windows needs delete sharing for rename/unlink while open;
-                // live path observations still query this same kernel handle.
-                auto opened{::fast_io::native_file{at(directory), name, mode | ::fast_io::open_mode::shared_delete}};
-                // The protected Windows command input is a pipe or console
-                // buffer, never a disk file. Inspect the actual opened kernel
-                // object so reparse points and device aliases cannot bypass
-                // a lexical path check; no guest handle has been published.
-                if(::uwvm2::utils::control::inspect_guest_native_handle_host_api(opened.native_handle()) !=
-                   ::uwvm2::utils::control::sealed_input_decision::allow)
+                if(::uwvm2::utils::control::console_input_sealed()) [[unlikely]]
                 {
+                    // A retained debugger descriptor must not lock the filename.
+                    // Windows needs delete sharing for rename/unlink while open;
+                    // live path observations still query this same kernel handle.
+                    auto opened{::fast_io::native_file{at(directory), name, mode | ::fast_io::open_mode::shared_delete}};
+                    // The protected Windows command input is a pipe or console
+                    // buffer, never a disk file. Inspect the actual opened kernel
+                    // object so reparse points and device aliases cannot bypass
+                    // a lexical path check; no guest handle has been published.
+                    if(::uwvm2::utils::control::inspect_guest_native_handle_host_api(opened.native_handle()) !=
+                       ::uwvm2::utils::control::sealed_input_decision::allow)
+                    {
 #  ifdef UWVM_CPP_EXCEPTIONS
-                    throw ::fast_io::error{::fast_io::win32_domain_value, 5uz /*ERROR_ACCESS_DENIED*/};
+                        throw ::fast_io::error{::fast_io::win32_domain_value, 5uz /*ERROR_ACCESS_DENIED*/};
 #  else
-                    ::fast_io::fast_terminate();
+                        ::fast_io::fast_terminate();
 #  endif
+                    }
+                    return opened;
                 }
-                return opened;
-            }
 # endif
-            return ::fast_io::native_file{at(directory), name, mode};
+                return ::fast_io::native_file{at(directory), name, mode};
+            }};
+            auto opened{open_unverified()};
+# if defined(UWVM_ROS_ZERO_HOST_DEFAULTS) && defined(__linux__)
+            struct ::stat st{};
+            if(::uwvm2::imported::wasi::wasip1::func::posix::fstat(opened.native_handle(), ::std::addressof(st)) < 0)
+            { ::fast_io::throw_posix_error(errno); }
+            if(!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
+            { ::fast_io::throw_posix_error(EPERM); }
+            struct ::statfs filesystem{};
+            if(::fstatfs(opened.native_handle(), ::std::addressof(filesystem)) != 0)
+            { ::fast_io::throw_posix_error(errno); }
+            auto const magic{static_cast<::std::uint64_t>(filesystem.f_type)};
+            if(magic==0x9fa0u || magic==0x62656572u || magic==0x64626720u || magic==0x74726163u ||
+               magic==0x73636673u || magic==0xcafe4a11u || magic==0x27e0ebu || magic==0x63677270u)
+            { ::fast_io::throw_posix_error(EPERM); }
+# endif
+            return opened;
         }};
 
         if((curr_fd.rights_base & ::uwvm2::imported::wasi::wasip1::abi::rights_t::right_path_open) !=
@@ -563,19 +593,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
 
                         if(path_stack.empty())
                         {
-# ifdef UWVM_CPP_EXCEPTIONS
-                            try
-# endif
-                            {
-                                // readlinkat is symlink_nofollow
-                                symlink_symbol = ::fast_io::native_readlinkat<char8_t>(at(curr_fd_native_file), next_name);
-                                is_symlink = true;
-                            }
-# ifdef UWVM_CPP_EXCEPTIONS
-                            catch(::fast_io::error e)
-                            {
-                            }
-# endif
+                                is_symlink = ::uwvm2::imported::wasi::wasip1::func::try_read_symlink_at(curr_fd_native_file, next_name, symlink_symbol);
 
                             if(is_symlink)
                             {
@@ -889,19 +907,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
                         }
                         else
                         {
-# ifdef UWVM_CPP_EXCEPTIONS
-                            try
-# endif
-                            {
-                                // readlinkat is symlink_nofollow
-                                symlink_symbol = ::fast_io::native_readlinkat<char8_t>(at(path_stack.back_unchecked().file), next_name);
-                                is_symlink = true;
-                            }
-# ifdef UWVM_CPP_EXCEPTIONS
-                            catch(::fast_io::error e)
-                            {
-                            }
-# endif
+                                is_symlink = ::uwvm2::imported::wasi::wasip1::func::try_read_symlink_at(path_stack.back_unchecked().file, next_name, symlink_symbol);
 
                             if(is_symlink)
                             {
@@ -1254,19 +1260,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
 
                         if(path_stack.empty())
                         {
-# ifdef UWVM_CPP_EXCEPTIONS
-                            try
-# endif
-                            {
-                                // readlinkat is symlink_nofollow
-                                symlink_symbol = ::fast_io::native_readlinkat<char8_t>(at(curr_fd_native_file), next_name);
-                                is_symlink = true;
-                            }
-# ifdef UWVM_CPP_EXCEPTIONS
-                            catch(::fast_io::error e)
-                            {
-                            }
-# endif
+                                is_symlink = ::uwvm2::imported::wasi::wasip1::func::try_read_symlink_at(curr_fd_native_file, next_name, symlink_symbol);
 
                             if(is_symlink)
                             {
@@ -1343,19 +1337,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
                         }
                         else
                         {
-# ifdef UWVM_CPP_EXCEPTIONS
-                            try
-# endif
-                            {
-                                // readlinkat is symlink_nofollow
-                                symlink_symbol = ::fast_io::native_readlinkat<char8_t>(at(path_stack.back_unchecked().file), next_name);
-                                is_symlink = true;
-                            }
-# ifdef UWVM_CPP_EXCEPTIONS
-                            catch(::fast_io::error e)
-                            {
-                            }
-# endif
+                                is_symlink = ::uwvm2::imported::wasi::wasip1::func::try_read_symlink_at(path_stack.back_unchecked().file, next_name, symlink_symbol);
 
                             if(is_symlink)
                             {

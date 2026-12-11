@@ -381,6 +381,48 @@
         "icon": "$(symbol-method)"
       },
       {
+        "command": "uwvm.openAssembly",
+        "title": "Open Assembly Instructions",
+        "category": "UWVM",
+        "icon": "$(chip)"
+      },
+      {
+        "command": "uwvm.openTriView",
+        "title": "Open Tri-Level Split (Source · Wasm · Assembly)",
+        "category": "UWVM",
+        "icon": "$(split-horizontal)"
+      },
+      {
+        "command": "uwvm.launchWasm",
+        "title": "Quick Debug Wasm File\u2026",
+        "category": "UWVM",
+        "icon": "$(play)"
+      },
+      {
+        "command": "uwvm.openTerminalTui",
+        "title": "Open Terminal TUI Debugger\u2026",
+        "category": "UWVM",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "uwvm.toggleRecording",
+        "title": "Start / Save Execution Recording\u2026",
+        "category": "UWVM",
+        "icon": "$(record)"
+      },
+      {
+        "command": "uwvm.stepBack",
+        "title": "Step Back",
+        "category": "UWVM",
+        "icon": "$(debug-step-back)"
+      },
+      {
+        "command": "uwvm.reverseContinue",
+        "title": "Reverse Continue",
+        "category": "UWVM",
+        "icon": "$(debug-reverse-continue)"
+      },
+      {
         "command": "uwvm.switchFromSource",
         "title": "Step level: S \u00b7 Source (click to change)",
         "icon": {
@@ -448,9 +490,24 @@
     "menus": {
       "debug/toolBar": [
         {
+          "command": "uwvm.openRegisters",
+          "when": "debugType == uwvm-llvm-full",
+          "group": "navigation@99"
+        },
+        {
           "command": "uwvm.openMemory",
           "when": "debugType == uwvm-llvm-full",
           "group": "navigation@100"
+        },
+        {
+          "command": "uwvm.openAssembly",
+          "when": "debugType == uwvm-llvm-full",
+          "group": "navigation@102"
+        },
+        {
+          "command": "uwvm.toggleRecording",
+          "when": "debugType == uwvm-llvm-full && uwvm.permission == full",
+          "group": "navigation@103"
         },
         {
           "command": "uwvm.switchFromSource",
@@ -672,7 +729,7 @@
     "viewsWelcome": [
       {
         "view": "uwvm.tools",
-        "contents": "No UWVM session is attached.\n[Run and Debug](command:workbench.view.debug)\nChoose a UWVM configuration and press F5. Inspector windows open from this view once the guest pauses.\n[Submit Hot Update\u2026](command:uwvm.submitSignedUpdate)",
+        "contents": "No UWVM session is attached.\n[Quick Debug Wasm File\u2026](command:uwvm.launchWasm)\n[Open Terminal TUI Debugger\u2026](command:uwvm.openTerminalTui)\nOr choose a UWVM configuration in [Run and Debug](command:workbench.view.debug) and press F5.\n[Submit Hot Update\u2026](command:uwvm.submitSignedUpdate)",
         "when": "!uwvm.active"
       }
     ]

@@ -425,14 +425,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
 
                     if constexpr(::uwvm2::imported::wasi::wasip1::abi::is_default_wasi_iovec_wasm64_data_layout())
                     {
-                        ::uwvm2::imported::wasi::wasip1::abi::wasi_iovec_wasm64_t tmp_iovec;  // no initialize
+                        ::uwvm2::imported::wasi::wasip1::abi::wasi_iovec_wasm64_t tmp_iovec{};
 
-                        // iovs_len has been checked.
-                        ::uwvm2::imported::wasi::wasip1::memory::read_all_from_memory_wasm64_unchecked_unlocked(
-                            memory,
-                            iovs_curr,
-                            reinterpret_cast<::std::byte*>(::std::addressof(tmp_iovec)),
-                            reinterpret_cast<::std::byte*>(::std::addressof(tmp_iovec)) + sizeof(::uwvm2::imported::wasi::wasip1::abi::wasi_iovec_wasm64_t));
+                        if(!::uwvm2::imported::wasi::wasip1::memory::copy_guest_bytes_unlocked<false>(
+                               memory,
+                               iovs_curr,
+                               ::std::addressof(tmp_iovec),
+                               sizeof(::uwvm2::imported::wasi::wasip1::abi::wasi_iovec_wasm64_t)))
+                        {
+                            return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault;
+                        }
                         iovs_curr += ::uwvm2::imported::wasi::wasip1::abi::size_of_wasi_iovec_wasm64_t;
 
                         wasm_base = tmp_iovec.buf;
@@ -811,13 +813,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
 
                     if constexpr(::uwvm2::imported::wasi::wasip1::abi::is_default_wasi_iovec_wasm64_data_layout())
                     {
-                        ::uwvm2::imported::wasi::wasip1::abi::wasi_iovec_wasm64_t tmp_iovec;  // no initialize
+                        ::uwvm2::imported::wasi::wasip1::abi::wasi_iovec_wasm64_t tmp_iovec{};
 
-                        ::uwvm2::imported::wasi::wasip1::memory::read_all_from_memory_wasm64_unchecked_unlocked(
-                            memory,
-                            iovs_curr,
-                            reinterpret_cast<::std::byte*>(::std::addressof(tmp_iovec)),
-                            reinterpret_cast<::std::byte*>(::std::addressof(tmp_iovec)) + sizeof(::uwvm2::imported::wasi::wasip1::abi::wasi_iovec_wasm64_t));
+                        if(!::uwvm2::imported::wasi::wasip1::memory::copy_guest_bytes_unlocked<false>(
+                               memory,
+                               iovs_curr,
+                               ::std::addressof(tmp_iovec),
+                               sizeof(::uwvm2::imported::wasi::wasip1::abi::wasi_iovec_wasm64_t)))
+                        {
+                            return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault;
+                        }
                         iovs_curr += ::uwvm2::imported::wasi::wasip1::abi::size_of_wasi_iovec_wasm64_t;
 
                         wasm_base = tmp_iovec.buf;

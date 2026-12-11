@@ -25,7 +25,7 @@
             namespace mt=::uwvm2::extension::memtag;
             namespace emit=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
             auto const& mod=*module_;
-            if(mt::asynchronous_requested() || mt::hardware_checked_access_requested() || mt::logging_requested() ||
+            if(mt::deferred_asynchronous_requested() || mt::hardware_checked_access_requested() || mt::logging_requested() ||
                mod.imported_memory_vec_storage.size()!=1u || !mod.local_defined_memory_vec_storage.empty() ||
                !mod.imported_global_vec_storage.empty() || !mod.imported_table_vec_storage.empty() ||
                !mod.imported_tag_vec_storage.empty() || !mod.local_defined_tag_vec_storage.empty() ||
@@ -55,6 +55,9 @@
                 if(!original || !file || !peer || !world_->feature_parameter(i) || peer->module_name!=file->module_name)return false;
                 word(world_->source_module_id(i));word(address(original));word(address(file));word(address(world_->feature_parameter(i)));
                 word(world_->initialization_module_at(i));word(static_cast<unsigned>(peer->memory_policy.backend));word(static_cast<unsigned>(peer->memory_policy.mode));
+                auto const peer_mems{peer->imported_memory_vec_storage.size()+peer->local_defined_memory_vec_storage.size()};
+                word(peer_mems);
+                for(::std::size_t pm{};pm<peer_mems;++pm){word(static_cast<unsigned>(peer->memory_requested_mode(pm)));word(peer->memory_checks_tags(pm));}
                 string(emit::get_llvm_string_ref(peer->module_name));
                 auto policy=[&](auto choice){word(choice?1u+static_cast<unsigned>(*choice):0u);};
                 policy(peer->translation.llvm_policy);policy(peer->translation.llvm_full_policy);

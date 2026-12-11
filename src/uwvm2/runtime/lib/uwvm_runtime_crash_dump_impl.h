@@ -408,9 +408,14 @@ extern "C++"
                     }
                     unsigned ros_required{};
                     for(auto const& object:complete.graph->objects)
+                    {
                         if(object.kind==::uwvm2::uwvm::debugger::checkpoint::object_kind::host_resource && object.flags==3u &&
                            object.words[0u]==::uwvm2::uwvm::debugger::checkpoint::builtin_ros_v1_binding_kind)
                             ros_required|=object.words[1u]<=2u?1u:2u;
+                        else if(object.kind==::uwvm2::uwvm::debugger::checkpoint::object_kind::host_resource && object.flags==3u &&
+                                object.words[0u]==::uwvm2::uwvm::debugger::checkpoint::builtin_ros_v2_binding_kind)
+                            ros_required|=4u;
+                    }
                     unsigned ros_captured{};
                     ros_streams.resize(complete.ros_environments.size());
                     for(::std::size_t n{};n<complete.ros_environments.size();++n)
@@ -418,7 +423,7 @@ extern "C++"
                         auto const& environment=complete.ros_environments[n];
                         if(!environment || environment->recording!=complete.graph->recording_id || !ros_streams[n].bind(environment))
                             return {.status=error::inconsistent_capture};
-                        auto bit=environment->backend==1?1u:2u;
+                        auto bit=environment->backend==1?1u:(environment->backend==2?2u:4u);
                         if(ros_captured&bit)return {.status=error::inconsistent_capture};
                         ros_captured|=bit;static_records.push_back(ros_streams[n].record());
                     }

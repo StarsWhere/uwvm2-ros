@@ -217,13 +217,26 @@ def render(catalogue, design, robot):
     return document, '\n'.join(header)
 
 
+def active_64gib_cgroup():
+    rel = Path('/proc/self/cgroup').read_text().strip()
+    require(rel.startswith('0::/'), 'existing cgroup required')
+    cur = Path('/sys/fs/cgroup') / rel[4:]
+    base = Path('/sys/fs/cgroup')
+    while cur != base and cur.is_relative_to(base):
+        mmax, smax = cur / 'memory.max', cur / 'memory.swap.max'
+        if mmax.is_file() and smax.is_file() and mmax.read_text().strip() == '68719476736' and smax.read_text().strip() == '0':
+            return cur
+        cur = cur.parent
+    raise ValueError('existing 64 GiB zero-swap cgroup required (wrosvendor.slice)')
+
+
 def main():
+    global GROUP
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--generate', action='store_true')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
-    require(Path('/proc/self/cgroup').read_text().strip() == '0::/' + str(GROUP.relative_to('/sys/fs/cgroup')), 'existing cgroup required')
-    require((GROUP/'memory.max').read_text().strip() == '68719476736' and (GROUP/'memory.swap.max').read_text().strip() == '0', 'gate limits changed')
+    GROUP = active_64gib_cgroup()
     inputs = [load(ROOT/name) for name in INPUTS]
     report = audit(*inputs)
     content = render(*inputs)
@@ -235,7 +248,8 @@ def main():
             require(path.is_file() and path.read_text() == text, 'generated design drift: ' + name)
     if args.output:
         output = args.output.resolve()
-        require(output.is_relative_to((ROOT.parent/'uwvm2-ros-sdk/.tmp').resolve()) and not output.exists(), 'fresh SDK .tmp receipt required')
+        valid_bases = ((ROOT/'.tmp').resolve(), (ROOT.parent/'uwvm2-ros-sdk/.tmp').resolve(), (ROOT.parent/'uwvm2-ros-sdk-v2-new/.tmp').resolve())
+        require(any(output.is_relative_to(b) for b in valid_bases) and not output.exists(), 'fresh .tmp receipt required')
         report.update(complete=True, cgroup=str(GROUP), inode=GROUP.stat().st_ino, memory_max=68719476736, swap_max=0,
             inputs={name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in [*INPUTS, DOCUMENT, HEADER, 'tools/ros_scene/check_operation_design.py']})
         output.parent.mkdir(parents=True, exist_ok=True)

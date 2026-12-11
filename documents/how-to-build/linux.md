@@ -179,10 +179,10 @@ Registry and native-provider headers must be generated from the same reviewed
 interface definitions and identities. Compiling a vendor selection alone does
 not prove that its native driver, controller, model or firmware is supported.
 
-### Build the independent native Gateways
+### Build the historical ROSv1 native Gateways
 
-Native Gateway sources are maintained in the separate
-[SDK repository](https://github.com/UlteSoft/uwvm2-ros-sdk). Clone it with
+These Gateway commands use the
+[archived SDK v1 repository](https://github.com/UlteSoft/uwvm2-ros-sdk). Clone it with
 Git LFS and set `UWVM_ROS_SDK_ROOT` to that checkout before these commands.
 
 Use separate shells and build directories for different ROS distributions.
@@ -268,6 +268,11 @@ This checks only Runtime startup. Native ROS communication, custom codecs and
 Gateway behavior require their own executed peers and explicit deployment.
 
 ### Guest builds, deployment and diagnostics
+
+For ROSv2 guests, select a language and platform with the current installer,
+then build and run the installed example. [SDK v2 installation and examples](https://github.com/UlteSoft/uwvm2-ros-sdk-v2)
+
+The following commands apply to archived ROSv1 guests.
 
 Build each Guest from its SDK example directory with `xmake`. The SDK uses
 `set_language`, `set_ros_platform`, `ros1_version`/`ros2_version`, `set_arch` and

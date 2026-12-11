@@ -11,6 +11,9 @@ differ from the official release:
 
 | File | Reason |
 | --- | --- |
+| `llvm/lib/Transforms/Utils/PromoteMemoryToRegister.cpp` | Reuse a bounded index of direct dominance frontiers when many locals in a large function need PHI placement. Each local still uses its own live-in blocks. |
+| `llvm/lib/CodeGen/RegisterCoalescer.cpp` | During copy collection, index the virtual registers used by copies in each machine basic block. The terminal rule uses those candidates for its interference test. |
+| `llvm/lib/CodeGen/LiveInterval.cpp` | Skip sorted register-mask and stack-coloring slots that precede the next live segment during an intersection query. |
 | `llvm/lib/Target/ARM/ARMISelLowering.cpp` | Revision 14 aligns guaranteed-tail callee-pop counts to the actual target stack alignment, matching incoming/outgoing ARMv7 EABI argument areas. Unreleased ARM TailCC unwind repair also marks functions making non-tail guaranteed-TCO stack calls so they use FP-backed dynamic call frames. |
 | `llvm/lib/Target/ARM/ARMFrameLowering.cpp` | Revision 14 prevents shrink wrapping from skipping incoming callee-popped argument restoration on an early return; unreleased ARM repairs also restore reserved caller SP before spill reloads and use FP-backed dynamic call frames (with shrink wrapping disabled and epilogue SP-from-FP restoration) for normal guaranteed-TCO stack calls. |
 | `llvm/lib/Target/ARM/ARMMachineFunctionInfo.h` | Unreleased ARM TailCC unwind repair tracks whether a function makes non-tail guaranteed-TCO calls with callee-popped stack arguments. |

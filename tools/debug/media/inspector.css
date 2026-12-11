@@ -114,6 +114,16 @@
 .recording-state.off { color: var(--vscode-editorInfo-foreground, #3794ff); background: transparent; }
 .recording-state.on { color: var(--vscode-debugIcon-breakpointForeground, #e51400); background: transparent; }
 
+/* Registers diff & safepoint context strip */
+.reg-context {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  padding: 5px 12px; border-bottom: 1px solid var(--border);
+  background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+}
+.reg-changed td { background: var(--vscode-diffEditor-insertedLineBackground, rgba(155, 185, 85, .14)); }
+.reg-diff-dot { color: var(--vscode-editorWarning-foreground); font-weight: 700; }
+.reg-prev { color: var(--muted); font-size: 11px; margin-left: 6px; }
+
 /* ---------------------------------------------------------- diagnostics */
 /* One task at a time, with readable forms and local disclosure of details.
    Theme colours belong to VS Code; spacing and hierarchy belong to this view. */

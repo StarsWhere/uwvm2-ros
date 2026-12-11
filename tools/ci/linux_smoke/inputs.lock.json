@@ -4,31 +4,45 @@
     "maximum_bytes": 104857600,
     "sha256": "d8e983d3f4c25052319c6afb897a0d1b6e628198a30cfad148263891c1fed7b5",
     "source": "https://mirrors.edge.kernel.org/pub/tools/llvm/files/sha256sums.asc",
-    "url": "https://mirrors.edge.kernel.org/pub/tools/llvm/files/llvm-23.1.4-x86_64.tar.xz",
+    "url": "https://cdn.kernel.org/pub/tools/llvm/files/llvm-23.1.4-x86_64.tar.xz",
+    "mirrors": ["https://mirrors.edge.kernel.org/pub/tools/llvm/files/llvm-23.1.4-x86_64.tar.xz"],
     "version": "23.1.4"
   },
   "format": "uwvm-linux-smoke-inputs-v1",
   "product_qualification": false,
   "required_suites": [
-    "security",
+    "scene-authority",
+    "sdk-v2-wire",
     "ipc",
     "ipc-handshake",
     "ipc-client-deadline"
   ],
-  "sdk_commit": "708313f7f22eb05302eec2d7a66422f7af23e952",
-  "sdk_fixture_scope": "Two actual public native-gateway headers used by the security fixture; not a complete SDK or ROS runtime deployment",
+  "sdk_commit": "788231fd2cfb85e45692ad0f60253115a8ca0470",
+  "sdk_fixture_scope": "Public SDK v2 C headers for guest ABI and bidirectional wire checks",
   "sdk_fixtures": [
     {
-      "bytes": 34194,
-      "path": "src/gateway/common/config.h",
-      "sha256": "56174584cadceb7298e8572f8285c50e316daa3b80716e32a30f15c9c872b47c",
-      "url": "https://raw.githubusercontent.com/UlteSoft/uwvm2-ros-sdk/708313f7f22eb05302eec2d7a66422f7af23e952/src/gateway/common/config.h"
+      "bytes": 2725,
+      "path": "include/u2rosv2/universal/c/uwrosv2/base.h",
+      "sha256": "b44eb30b87463a9dd6db2aab749360190e5b1a04f2d87d3188721cd230fdee83",
+      "url": "https://raw.githubusercontent.com/UlteSoft/uwvm2-ros-sdk-v2/788231fd2cfb85e45692ad0f60253115a8ca0470/include/u2rosv2/universal/c/uwrosv2/base.h"
     },
     {
-      "bytes": 12225,
-      "path": "src/gateway/common/native_io.h",
-      "sha256": "bec319ccc0dbe6abc7fb9bf7b0df6758ed211b0f893998c52fa7e91856308dca",
-      "url": "https://raw.githubusercontent.com/UlteSoft/uwvm2-ros-sdk/708313f7f22eb05302eec2d7a66422f7af23e952/src/gateway/common/native_io.h"
+      "bytes": 3362,
+      "path": "include/u2rosv2/universal/c/uwrosv2/wire.h",
+      "sha256": "27e36322263dba3f980fdefbab416dd1e6f086a04d50d71176e128eeedf418dc",
+      "url": "https://raw.githubusercontent.com/UlteSoft/uwvm2-ros-sdk-v2/788231fd2cfb85e45692ad0f60253115a8ca0470/include/u2rosv2/universal/c/uwrosv2/wire.h"
+    },
+    {
+      "bytes": 483,
+      "path": "include/u2rosv2/universal/c/uwrosv2/status.h",
+      "sha256": "79ee7ec34b711de4310cf40f60ae18f38356fb41e8be7641175043a6f4b2a380",
+      "url": "https://raw.githubusercontent.com/UlteSoft/uwvm2-ros-sdk-v2/788231fd2cfb85e45692ad0f60253115a8ca0470/include/u2rosv2/universal/c/uwrosv2/status.h"
+    },
+    {
+      "bytes": 7361,
+      "path": "include/u2rosv2/universal/c/uwrosv2/capability.h",
+      "sha256": "ddf122a789870abef6aaa6b91810e9cc8dcc3d1ee6bf48224daefdf33bdb225c",
+      "url": "https://raw.githubusercontent.com/UlteSoft/uwvm2-ros-sdk-v2/788231fd2cfb85e45692ad0f60253115a8ca0470/include/u2rosv2/universal/c/uwrosv2/capability.h"
     }
   ]
 }

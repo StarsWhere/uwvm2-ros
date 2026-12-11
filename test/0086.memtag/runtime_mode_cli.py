@@ -134,8 +134,12 @@ def main():
             cases.append(("hardware-order-"+mode+"-"+action,["--runtime-memtag-action",action]+(["err"] if action=="silent-log" else [])+["--runtime-memtag-mode",mode,"--wasm-policy-global", "runtime.memtag-backend","arm-mte"],expected))
     launches = [(name, flags, expected, fixture) for name, flags, expected in cases]
     no_tags = ["--wasm-policy-global", "runtime.memtag", "no"]
-    owner_no = ["--wasm-policy-memory", "owner", "0", "runtime.memtag", "no"]
-    owner_on = [*owner_no[:-1], "on"]
+    def memory_mode(module, index, mode):
+        return ["--wasm-policy-memory", module, str(index), "runtime.memtag", mode]
+
+    owner_no = memory_mode("owner", 0, "no")
+    alias_no = memory_mode("alias", 0, "no")
+    importer_no = memory_mode("main", 0, "no")
     owner = args.out / "owner.wasm"
     owner.write_bytes(linking.owner())
     alias = args.out / "alias.wasm"
@@ -150,44 +154,41 @@ def main():
               "--wasm-preload-library", str(alias), "alias"]
     launches.extend([
         ("linked-no-tags", linked + no_tags, 0, peer),
-        ("linked-owner-memory-no", linked + owner_no, 0, peer),
-        ("linked-owner-single-no", linked + ["--wasm-policy-single", "owner", "runtime.memtag", "no"], 0, peer),
-        ("linked-owner-group-no", linked + ["--wasm-policy-group", "owners", "runtime.memtag", "no",
+        ("linked-memory-no", linked + owner_no + alias_no + importer_no, 0, peer),
+        ("linked-owner-single-no", linked + alias_no + importer_no +
+            ["--wasm-policy-single", "owner", "runtime.memtag", "no"], 0, peer),
+        ("linked-owner-group-no", linked + alias_no + importer_no + ["--wasm-policy-group", "owners", "runtime.memtag", "no",
             "--wasm-policy-group-add-module", "owners", "owner"], 0, peer),
-        ("linked-importer-no-leaves-owner-checked",
-            linked + ["--wasm-policy-single", "main", "runtime.memtag", "no"], 122, peer),
-        ("linked-reexporter-no-leaves-owner-checked",
-            linked + ["--wasm-policy-single", "alias", "runtime.memtag", "no"], 122, peer),
-        ("linked-owner-on-overrides-global-no", linked + no_tags + owner_on, 122, peer),
-        ("linked-owner-single-on-overrides-group-no", linked + ["--wasm-policy-group", "owners", "runtime.memtag", "no",
-            "--wasm-policy-group-add-module", "owners", "owner", "--wasm-policy-single", "owner", "runtime.memtag", "on"], 122, peer),
-        ("conflict-global-no-and-checked", linked + no_tags + ["--wasm-policy-global", "runtime.memtag", "checked"], 127, peer),
-        ("conflict-global-unchecked-and-no", linked + ["--wasm-policy-global", "runtime.memtag", "unchecked"] + no_tags, 127, peer),
-        ("conflict-single-no-and-checked", linked + ["--wasm-policy-single", "owner", "runtime.memtag", "no",
-            "--wasm-policy-single", "owner", "runtime.memtag", "checked"], 127, peer),
-        ("conflict-group-no-and-unchecked", linked + ["--wasm-policy-group", "owners", "runtime.memtag", "no",
+        ("conflict-importer-no-leaves-owner-checked", linked + importer_no, 127, peer),
+        ("conflict-reexporter-no-leaves-owner-checked", linked + alias_no, 127, peer),
+        ("linked-memory-checked-overrides-global-no", linked + no_tags + memory_mode("owner", 0, "checked") +
+            memory_mode("alias", 0, "checked") + memory_mode("main", 0, "checked"), 122, peer),
+        ("duplicate-global-no-and-checked", linked + no_tags + ["--wasm-policy-global", "runtime.memtag", "checked"], 126, peer),
+        ("duplicate-global-unchecked-and-no", linked + ["--wasm-policy-global", "runtime.memtag", "unchecked"] + no_tags, 126, peer),
+        ("duplicate-single-no-and-checked", linked + ["--wasm-policy-single", "owner", "runtime.memtag", "no",
+            "--wasm-policy-single", "owner", "runtime.memtag", "checked"], 126, peer),
+        ("duplicate-group-no-and-unchecked", linked + ["--wasm-policy-group", "owners", "runtime.memtag", "no",
             "--wasm-policy-group", "owners", "runtime.memtag", "unchecked",
-            "--wasm-policy-group-add-module", "owners", "owner"], 127, peer),
-        ("conflict-checked-definition", linked + owner_no + ["--wasm-policy-single", "owner", "runtime.memtag", "checked"], 127, peer),
+            "--wasm-policy-group-add-module", "owners", "owner"], 126, peer),
+        ("conflict-checked-definition", linked + alias_no + importer_no +
+            ["--wasm-policy-single", "owner", "runtime.memtag", "checked"], 127, peer),
         ("conflict-unchecked-import-through-alias",
-            linked + ["--wasm-policy-single", "main", "runtime.memtag", "unchecked"] + owner_no, 127, unchecked_peer),
-        ("conflict-checked-reexport", linked + owner_no + ["--wasm-policy-single", "alias", "runtime.memtag", "checked"], 127, peer),
-        ("conflict-unchecked-group-on-aliased-memory", linked + owner_no +
+            linked + owner_no + alias_no + ["--wasm-policy-single", "main", "runtime.memtag", "unchecked"], 127, unchecked_peer),
+        ("conflict-checked-reexport", linked + owner_no + importer_no +
+            ["--wasm-policy-single", "alias", "runtime.memtag", "checked"], 127, peer),
+        ("conflict-unchecked-group-on-aliased-memory", linked + owner_no + alias_no +
             ["--wasm-policy-group", "guests", "runtime.memtag", "unchecked",
              "--wasm-policy-group-add-module", "guests", "main"], 127, unchecked_peer),
-        ("import-is-not-a-local-memory-definition", linked +
-            ["--wasm-policy-memory", "alias", "0", "runtime.memtag", "no"], 126, peer),
         ("ordinary-memory-has-no-tag-policy", linked +
-            ["--wasm-policy-memory", "main", "0", "runtime.memtag", "no"], 126, peer),
-        ("unknown-local-memory-index", linked +
-            ["--wasm-policy-memory", "owner", "1", "runtime.memtag", "no"], 126, peer),
-        ("duplicate-owner-storage-setting", linked + owner_no + owner_on, 126, peer),
-        ("owner-policy-cannot-select-module-checks", linked +
-            ["--wasm-policy-memory", "owner", "0", "runtime.memtag", "checked"], 126, peer),
+            memory_mode("main", 1, "no"), 126, peer),
+        ("unknown-memory-index", linked + memory_mode("owner", 1, "no"), 126, peer),
+        ("duplicate-owner-mode", linked + owner_no + memory_mode("owner", 0, "checked"), 126, peer),
+        ("invalid-memory-mode-on", linked + memory_mode("owner", 0, "on"), 126, peer),
+        ("one-module-cannot-use-group-and-single", linked + ["--wasm-policy-group", "guests", "runtime.memtag", "checked",
+            "--wasm-policy-group-add-module", "guests", "main", "--wasm-policy-single", "main", "runtime.memtag", "unchecked"], 126, peer),
         ("one-module-cannot-join-two-groups", ["--wasm-policy-group-add-module", "one", "main",
             "--wasm-policy-group-add-module", "two", "main"], 126, fixture),
-        ("linked-checked-owner-unchecked-importer", linked + ["--wasm-policy-group", "guests", "runtime.memtag", "checked",
-            "--wasm-policy-group-add-module", "guests", "main", "--wasm-policy-single", "main", "runtime.memtag", "unchecked"], 0, unchecked_peer),
+        ("linked-checked-owner-unchecked-importer", linked + memory_mode("main", 0, "unchecked"), 0, unchecked_peer),
     ])
     for wide in (False, True):
         for shared in (False, True):
@@ -201,12 +202,12 @@ def main():
                      "--wasm-policy-global", "runtime.memtag-backend", "software",
                      "--wasm-preload-library", str(guests["owner"]), "owner",
                      "--wasm-preload-library", str(guests["alias"]), "alias"]
+            first_off = owner_no + alias_no + importer_no + memory_mode("main", 1, "no")
             launches.extend([
-                (f"{label}-same-caller", flags + owner_no, 0, guests["same-caller"]),
-                (f"{label}-live-memory-still-checked", flags + owner_no, 122, guests["checked-live"]),
-                (f"{label}-split-callers", flags + no_tags +
-                 ["--wasm-policy-memory", "owner", "1", "runtime.memtag", "on",
-                  "--wasm-preload-library", str(guests["live"]), "live",
+                (f"{label}-same-caller", flags + first_off, 0, guests["same-caller"]),
+                (f"{label}-live-memory-still-checked", flags + first_off, 122, guests["checked-live"]),
+                (f"{label}-split-callers", flags + no_tags + memory_mode("owner", 1, "checked") +
+                 ["--wasm-preload-library", str(guests["live"]), "live",
                   "--wasm-policy-single", "live", "runtime.memtag", "unchecked"], 0, guests["split-callers"]),
             ])
     for ignored in (4, 7, 8):
@@ -239,8 +240,8 @@ def main():
     help_text=(help_result.stdout+help_result.stderr).decode(errors="replace")
     controls=set(re.findall(r"--(?:runtime-[a-z-]*memtag[a-z-]*|wasm-feature-disable-memtag-extension)",help_text))
     wanted={"--runtime-memtag-mode","--runtime-memtag-action"}
-    scopes=("--wasm-policy-global", "--wasm-policy-group", "--wasm-policy-single", "--wasm-policy-memory-backend",
-            "--wasm-policy-memory")
+    scopes=("--wasm-policy-global", "--wasm-policy-global-add-module", "--wasm-policy-group", "--wasm-policy-single",
+            "--wasm-policy-memory-backend", "--wasm-policy-memory")
     rows.append(dict(name="memtag-help-controls",passed=help_result.returncode==0 and controls==wanted
                      and all(re.search(re.escape(scope) + r"(?![a-z-])", help_text) for scope in scopes),controls=sorted(controls)))
     report = dict(binary_sha256=hashlib.sha256(args.vm.read_bytes()).hexdigest(),

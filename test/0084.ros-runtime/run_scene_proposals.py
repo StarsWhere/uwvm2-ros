@@ -212,7 +212,7 @@ def main():
         (out/(name+'.stdout')).write_bytes(done.stdout);(out/(name+'.stderr')).write_bytes(done.stderr);errors=done.stderr.decode(errors='replace')
         passed=(done.returncode==0)==success;violations=[json.loads(line)for line in errors.splitlines()if line.startswith('{"schema":"uwvm.memtag.violation.')]
         if crash:
-            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(28 if width==32 else 56))
+            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(width-4))
             passed=done.returncode==-signal.SIGILL and all(t in errors for t in ['[crash] memory-protection','Exit status: 122',f'Memory index: {memory}',f'Pointer: {pointer}','Pointer tag: 5','Allocation tag: 3'])
         if aliases:passed=passed and len(violations)>=12 and all(v['pointer_tag']==0 and v['allocation_tag']==3 and v['pointer']in[128,512,2048]for v in violations)
         pending=[]

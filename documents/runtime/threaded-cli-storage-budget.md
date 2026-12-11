@@ -56,6 +56,12 @@ native-function correspondence retain the conservative maximum-frame/depth
 envelope. Both proofs remain subject to the usable bytes in the actual native
 stack mapping. No frame-pointer heuristic or instruction-based unwind is used.
 
+On ARM Linux EHABI builds with the repaired TailCC backend, the machine-frame
+check also admits fixed-size outgoing call areas in frame-pointer-backed
+functions. It charges the largest outgoing area observed by LLVM, rounded to
+the eight-byte AAPCS boundary, in addition to the authenticated fixed prologue
+size and its alignment slack.
+
 A native stack quota rejection reports the proven frame-byte requirement, usable
 allowance, guard bytes and smallest representable 64-KiB-aligned CLI mapping
 that covers those frames and guards. Increasing the native-stack argument does not
@@ -78,7 +84,10 @@ each module before control insertion, after insertion, after optimization and
 after rewriting control target loads. A plain code byte argument uses
 1,048,576 instructions and 262,144 blocks. `CODE:INSTRUCTIONS` selects an
 instruction limit from 1 through 4,194,304 and keeps the 262,144-block limit.
-`CODE:INSTRUCTIONS:BLOCKS` also selects a block limit from 1 through 1,048,576.
+The three-field form permits up to 16,777,216 instructions and 4,194,304 blocks.
+Requests above 4,194,304 instructions need at least 64 code bytes per requested
+instruction. Requests above 1,048,576 blocks need 128 code bytes per requested
+block. Both checks use the same explicit per-child grant.
 For example, `536870912:4194304:1048576` grants 512 MiB of code storage per
 child, 4,194,304 instructions per module and 1,048,576 blocks per module.
 On refusal the diagnostic reports the counts through the first block that

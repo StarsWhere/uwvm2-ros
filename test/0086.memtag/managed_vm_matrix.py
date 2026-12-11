@@ -214,7 +214,7 @@ def main():
             if mixed_private:
                 command += ['--wasm-policy-global', 'parser.multi-memory', 'on',
                             '--wasm-policy-global', 'runtime.memtag-backend', 'software',
-                            '--wasm-policy-memory', 'main', '0', 'runtime.memtag', 'no']
+                            '--wasm-policy-memory', 'main', '1', 'runtime.memtag', 'no']
             command += ['--run',str(path)]
             result = subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=40)
             output = result.stdout.decode(errors='replace')

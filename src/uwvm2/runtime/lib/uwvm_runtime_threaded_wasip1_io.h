@@ -71,6 +71,17 @@ extern "C++"
                 ::sched_yield();
             }
             if(selected->close_pos!=SIZE_MAX)return {error::ebadf};
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+            if(selected->wasi_fd.ptr!=nullptr)
+            {
+                auto const stdio_idx=selected->wasi_fd.ptr->checkpoint_stdio_index;
+                if(stdio_idx>=0&&stdio_idx<3)
+                {
+                    if(require_stdio_grant&&!actual.env.grants_stdio(static_cast<unsigned>(stdio_idx)))return {error::enotcapable};
+                    if((required&right::right_poll_fd_readwrite)!=right{}&&!actual.env.permits(permission::stdio_readiness))return {error::enotcapable};
+                }
+            }
+#endif
             if((selected->rights_base&required)!=required)return {error::enotcapable};
             if(policy_only) { unlock(); return {error::esuccess}; }
             if(selected->wasi_fd.ptr==nullptr){static_cast<void>(actual.native_failure());return {error::eio};}

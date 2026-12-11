@@ -63,11 +63,14 @@ int main()
     }
     {
         linear::mmap_memory_t full_partial{65536, linear::mmap_memory_status_t::wasm64};
-        full_partial.init_by_page_count(0);
         auto const default_pool{16ull << 40u};
-        CHECK(full_partial.get_acquire_reserved_space_ceil() == default_pool);
-        CHECK(full_partial.reservation_limit_bytes == (default_pool - tail) / 65536u * 65536u);
+        CHECK(full_partial.planned_layout(SIZE_MAX, os_page).reserved == default_pool);
+        full_partial.init_by_page_count(0);
+        auto const mapped{full_partial.get_acquire_reserved_space_ceil()};
+        CHECK(mapped >= floor && mapped <= default_pool);
+        CHECK(full_partial.reservation_limit_bytes == (mapped - tail) / 65536u * 65536u);
         CHECK(!full_partial.require_dynamic_determination_memory_size());
+        CHECK(full_partial.try_grow_silently(1u) && full_partial.get_page_size() == 1u);
     }
     {
         linear::mmap_memory_t memory32{};

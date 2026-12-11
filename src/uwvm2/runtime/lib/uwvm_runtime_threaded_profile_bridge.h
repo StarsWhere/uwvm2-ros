@@ -244,7 +244,8 @@ extern "C++"
             if(!caller || caller_function < caller->imported_function_vec_storage.size() ||
                caller_function - caller->imported_function_vec_storage.size() >= caller->local_defined_function_vec_storage.size())
             { return dispatch_status::rejected; }
-            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{caller->memory_policy.check_tags()};
+            auto const* tag_module{instance.module(module)};
+            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{tag_module == nullptr || tag_module->memory_checks_tags(0uz)};
             imported_leaf leaf{};
             if(!resolve_leaf(instance, module, imported, leaf) || results.size() != leaf.result_bytes || params.size() != leaf.parameter_bytes)
             { return dispatch_status::rejected; }
@@ -426,7 +427,18 @@ extern "C++"
                     ::uwvm2::imported::ros::synchronous_wait_context current_wait{
                         [](void* pointer) noexcept { return static_cast<lease*>(pointer)->cancellation().stop_requested(); }, &actual};
 #endif
+                    static_cast<void>(::uwvm2::runtime::memtag::consume_host_fault());
                     leaf.provider->call_func_index(leaf.index, results.data(), params.data());
+                    if(auto const fault{::uwvm2::runtime::memtag::consume_host_fault()}; fault.pending)
+                    {
+                        print_memtag_fault(fault.memory_index,fault.pointer,fault.granule,fault.pointer_tag,fault.allocation_tag);
+                        namespace crash=::uwvm2::runtime::diagnostic::crash;
+                        crash::memory_detail const detail{fault.memory_index,fault.pointer,fault.granule,fault.pointer_tag,fault.allocation_tag};
+                        crash::report(crash::category::memtag,"host interface memory tag mismatch",0u,caller_module,caller_function,UINT64_MAX,&detail);
+                        crash::pause_process();
+                        actual.request_trap(0x57415303u,caller_module,caller_function,UINT64_MAX);
+                        return dispatch_status::rejected;
+                    }
                     return actual.cancellation().stop_requested() ? dispatch_status::group_stopped : dispatch_status::returned;
 #else
                     return dispatch_status::rejected;
@@ -465,7 +477,7 @@ extern "C++"
         [[nodiscard]] static bool active_host_stop_requested() noexcept
         { auto const call{checked_host()}; return !call || call->actual->cancellation().stop_requested(); }
         [[nodiscard]] static runtime_module_storage_t const* active_host_module() noexcept
-        { auto const value{checked_host()}; return value ? value->instance->module(0u) : nullptr; }
+        { auto const value{checked_host()}; return value ? value->instance->module(value->module) : nullptr; }
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
         [[nodiscard]] static bool observed_caller(ros_caller_identity& out) noexcept
         {
@@ -553,6 +565,8 @@ extern "C++"
             if(!actual) { return false; }
             if(actual->memtag_shadow.ignored_bits())
             {
+                auto const* const mod{call->instance->module(call->module)};
+                ::uwvm2::extension::memtag::scoped_access_checks const mem_checks{mod == nullptr || mod->memory_checks_tags(index)};
                 auto const checked{::uwvm2::runtime::memtag::check_host_access(*actual,offset,bytes)};
                 ::uwvm2::runtime::memtag::record_host_fault(index,offset,checked);
                 if(!checked) { return false; }
@@ -572,6 +586,8 @@ extern "C++"
             if(!actual) { return false; }
             if(actual->memtag_shadow.ignored_bits())
             {
+                auto const* const mod{call->instance->module(call->module)};
+                ::uwvm2::extension::memtag::scoped_access_checks const mem_checks{mod == nullptr || mod->memory_checks_tags(index)};
                 bool completed{true};
                 auto const checked{::uwvm2::runtime::memtag::with_host_access(
                     *actual,offset,bytes,[&](::std::span<::std::byte> data) noexcept

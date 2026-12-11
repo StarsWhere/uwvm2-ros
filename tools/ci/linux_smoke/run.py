@@ -1,4 +1,4 @@
-"""Bounded Linux compiler acquisition and four real ROS unit suites.
+"""Bounded Linux compiler acquisition and native ROS/SDK v2 unit suites.
 
 This is a bootstrap and unit-test lane. It cannot qualify a complete VM,
 generated unwind, ROS interoperability, SDK execution or a release artifact.
@@ -177,14 +177,15 @@ class Commands:
 
 def source_census(source):
     roots = ('src/uwvm2/imported/ros', 'third-parties/fast_io/include',
-             'test/0073.ros-tests/support/source/ros', 'test/0073.ros-tests/support/source/ros_security',
+             'test/0073.ros-tests/support/source/ros', 'test/0084.ros-runtime/authority.cc',
+             'test/0084.ros-runtime/sdk_v2_wire.cc',
              'test/0073.ros-tests/support/source/ros_ipc', 'test/0073.ros-tests/support/source/ros_ipc_client_deadline',
              'tools/ci/linux_smoke', '.github/workflows')
     rows = []
     for name in roots:
         root = source/name
-        require(root.is_dir() and not root.is_symlink(), 'selected source root absent: '+name)
-        for path in sorted(root.rglob('*')):
+        require(root.exists() and not root.is_symlink(), 'selected source root absent: '+name)
+        for path in ([root] if root.is_file() else sorted(root.rglob('*'))):
             require(not path.is_symlink(), 'unexpected source alias: '+str(path))
             if path.is_file():
                 require(path.stat().st_size < 16*1024**2, 'bounded source input exceeded')
@@ -205,8 +206,9 @@ def main():
     args = parser.parse_args()
     source, out, work = args.source.resolve(), args.out.resolve(), args.work.resolve()
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    report = {'format': 'uwvm-linux-compiler-ros-units-v1', 'status': 'FAIL', 'route': args.route,
-        'required_suites': ['security', 'ipc', 'ipc-handshake', 'ipc-client-deadline'], 'executed_suites': [],
+    suite_groups = ('scene-authority', 'sdk-v2-wire', 'ipc')
+    report = {'format': 'uwvm-linux-compiler-ros-units-v2', 'status': 'FAIL', 'route': args.route,
+        'executed_suites': [],
         'product_qualified': False, 'actual_hosted_qualification': False,
         'targets': {name: {'status': 'BLOCKED', 'reason': 'Full product, EH/unwind, ABI, ROS and SDK runtime gates remain unqualified'}
             for name in ('x86_64', 'i686', 'aarch64', 'arm', 'armhf')}}
@@ -239,6 +241,7 @@ def main():
         lock_path = Path(__file__).with_name('inputs.lock.json')
         lock = json.loads(lock_path.read_text())
         require(lock['format'] == 'uwvm-linux-smoke-inputs-v1', 'unknown sealed input contract')
+        report['required_suites'] = lock['required_suites']
         shutil.copy2(lock_path, out/'inputs.lock.json')
         if any((args.frozen_compiler, args.frozen_archive, args.frozen_sdk)):
             require(args.route == 'guarded-manual' and
@@ -280,7 +283,7 @@ def main():
         require(re.search(r'clang version 23\.1\.4\b', (out/'compiler-version.stdout').read_text()),
                 'acquired compiler version differs')
         unit = source/'test/0073.ros-tests/support/source/ros/run_unit.py'
-        commands.run('missing-sdk-refusal', [sys.executable, '-B', unit, '--suite', 'security',
+        commands.run('missing-sdk-refusal', [sys.executable, '-B', unit, '--suite', 'sdk-v2-wire',
             '--sdk-root', work/'absent-sdk', '--out', work/'refusal'], 15, expected=77)
         refused = json.loads((work/'refusal/results.json').read_text())
         require(refused['status'] == 'BLOCKED' and len(refused['suites']) == 1 and
@@ -288,7 +291,7 @@ def main():
                 'missing public fixture must block before compilation')
         report['missing_sdk_refusal'] = refused
         observed = []
-        for suite in ('security', 'ipc'):
+        for suite in suite_groups:
             selected = work/'units'/suite
             row = commands.run(suite+'-units', [sys.executable, '-B', unit, '--suite', suite,
                 '--sdk-root', sdk, '--out', selected, '--require-exec-observation'], 720)
@@ -317,7 +320,7 @@ def main():
                             for actor in row['actors']), 'actual frozen Clang mapping and original FD were not observed')
             observed.extend(result['suites'])
         require([row['suite'] for row in observed] == lock['required_suites'], 'selected unit census differs')
-        report.update(status='PASS_COMPILER_AND_FOUR_ROS_UNIT_SUITES_ONLY', executed_suites=observed,
+        report.update(status='PASS_COMPILER_AND_ROS_UNIT_SUITES_ONLY', executed_suites=observed,
             actual_hosted_qualification=args.route == 'github-hosted')
     except BaseException as error:
         report.update(status='FAIL', error=repr(error), traceback=traceback.format_exc())
@@ -325,7 +328,7 @@ def main():
         if commands is not None:
             report['commands'] = commands.rows
         try:
-            for suite in ('security', 'ipc'):
+            for suite in suite_groups:
                 selected = work/'units'/suite
                 if selected.exists():
                     shutil.copytree(selected, out/(suite+'-units'))
@@ -347,7 +350,7 @@ def main():
         report['finished_ns'] = time.monotonic_ns()
         save(out/'result.json', report)
         print(json.dumps({key: report[key] for key in ('status', 'product_qualified', 'actual_hosted_qualification')}))
-    return 0 if report['status'] == 'PASS_COMPILER_AND_FOUR_ROS_UNIT_SUITES_ONLY' else 1
+    return 0 if report['status'] == 'PASS_COMPILER_AND_ROS_UNIT_SUITES_ONLY' else 1
 
 
 if __name__ == '__main__':

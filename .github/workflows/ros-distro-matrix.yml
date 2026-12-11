@@ -1,4 +1,4 @@
-name: Explicit native ROS distribution matrix
+name: Historical native ROS Gateway distribution matrix
 
 # SDK provisioning is deliberately separate. A missing EOL repository/image
 # does not become a skipped green native build. The runner administrator supplies
@@ -7,8 +7,11 @@ name: Explicit native ROS distribution matrix
 # daemon launch is fail-closed. No package download or tool installation is
 # performed by the native job, and it never changes the existing baseline lane.
 on:
+  push:
+    branches: [main]
+    paths: ['tools/ros_distro/**', 'test/0073.ros-tests/support/source/ros_distro/**', 'test/0073.ros-tests/support/source/ros_acceptance/freeze_source.py', '.github/workflows/ros-distro-matrix.yml']
   pull_request:
-    paths: ['tools/ros_distro/**', 'test/0073.ros-tests/support/source/ros_distro/**', 'gateways/**', '.github/workflows/ros-distro-matrix.yml']
+    paths: ['tools/ros_distro/**', 'test/0073.ros-tests/support/source/ros_distro/**', 'test/0073.ros-tests/support/source/ros_acceptance/freeze_source.py', '.github/workflows/ros-distro-matrix.yml']
   workflow_dispatch:
     inputs:
       profiles:
@@ -32,6 +35,15 @@ jobs:
           persist-credentials: false
       - name: Pure configuration contracts; no native compatibility claim
         run: PYTHONDONTWRITEBYTECODE=1 python3 -B test/0073.ros-tests/support/source/ros_distro/test_profiles.py
+      - name: Check the required runner admission before scheduling native profiles
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RUNNER_ADMISSION: ${{ vars.ROS_X86_64_ADMISSION }}
+        run: |
+          if [[ -z "$RUNNER_ADMISSION" ]]; then
+            echo 'Configure ROS_X86_64_ADMISSION on a registered ros-sdk / ros-cgroup64 runner.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
   actual-native-matrix:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'UlteSoft/uwvm2-ros'
@@ -54,14 +66,33 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          submodules: recursive
-      - name: Freeze all source, including the new tools
+      - name: Check out the native Gateway and its matching sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: UlteSoft/uwvm2-ros
+          ref: 36344458c0ead59e3a5827dd99478b0afb602d2f
+          path: historical-native-gateway
+          persist-credentials: false
+          sparse-checkout: |
+            gateways
+            src
+            tests
+            sdk/include
+            sdk/rmw_wasm/include
+            sdk/tools
+            sdk/custom-types
+            third-parties/fast_io/include
+            third-parties/bizwen/include
+            third-parties/boost_unordered/include
+      - name: Freeze the current distribution tools and pinned native Gateway inputs
         run: |
-          python3 -B test/0073.ros-tests/support/source/ros_acceptance/freeze_source.py --source "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/ros-distro-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --extra "tools/ros_distro=$GITHUB_WORKSPACE/tools/ros_distro"
+          python3 -B test/0073.ros-tests/support/source/ros_acceptance/freeze_source.py \
+            --source "$GITHUB_WORKSPACE" --distro-gateway "$GITHUB_WORKSPACE/historical-native-gateway" \
+            --out "$RUNNER_TEMP/ros-distro-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
       - name: Actual Gateway build and native SDK topic per selected distribution
         run: |
           FROZEN="$RUNNER_TEMP/ros-distro-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          python3 -B test/0080.product-qualification/guarded.py --source "$FROZEN/source" --admission "$RUNNER_ADMISSION" --out "$RUNNER_TEMP/ros-distro-resources-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json" -- \
+          python3 -B test/0080.product-qualification/guarded.py --source "$GITHUB_WORKSPACE" --admission "$RUNNER_ADMISSION" --out "$RUNNER_TEMP/ros-distro-resources-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json" -- \
             python3 -B "$FROZEN/source/tools/ros_distro/matrix.py" --source "$FROZEN/source" --source-manifest "$FROZEN/source-manifest.json" --profiles "$PROFILE_LIST" --out "$RUNNER_TEMP/ros-distro-results-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --minimum-distributions 2 --require-behavior
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

@@ -84,7 +84,11 @@ int main()
         std::array<std::uint8_t,3> body{4,5,6};f.response(1,body);assert(f.transport.receive(id)==error::ok);
         a::result result;std::array<std::uint8_t,2> short_copy;assert(f.transport.copy(id,short_copy,result)==error::too_large);
         std::array<std::uint8_t,256> output;assert(f.transport.copy(id,output,result)==error::ok&&result.status==error::ok&&result.observed==s::communication::effect::locally_accepted&&result.bytes==3&&std::equal(body.begin(),body.end(),output.begin()));
-        assert(f.transport.copy(id,output,result)==error::ok&&f.transport.acknowledge(id)==error::ok);
+        assert(f.transport.collect(id,short_copy,result)==error::too_large);
+        assert(f.transport.inspect().state==a::phase::ready);
+        output.fill(0);
+        assert(f.transport.collect(id,output,result)==error::ok&&result.bytes==3&&std::equal(body.begin(),body.end(),output.begin()));
+        assert(f.transport.inspect().state==a::phase::idle&&f.transport.collect(id,output,result)==error::again);
         auto next=f.stage();assert(next.request==id.request+1&&f.transport.copy(id,output,result)==error::stale);
         held=f.rights.admit();assert(f.transport.send(next,held)==error::ok);held.release();f.response(2);assert(f.transport.receive(next)==error::ok);
         f.transport.request_stop();assert(f.transport.copy(next,output,result)==error::ok&&result.wire_sequence==2&&result.status==error::ok);
@@ -134,6 +138,9 @@ int main()
         fixture f;auto id=f.stage();auto held=f.rights.admit(true);assert(f.transport.send(id,held)==error::ok);held.release();
         f.stopped=true;f.response(1);assert(f.transport.receive(id)==error::cancelled);
         assert(f.transport.inspect().receipt.observed==s::communication::effect::unknown);
+        a::result receipt;
+        assert(f.transport.collect(id,{},receipt)==error::ok&&receipt.status==error::cancelled);
+        assert(f.transport.inspect().state==a::phase::failed&&f.transport.collect(id,{},receipt)==error::ok);
     }
     {
         fixture f{16384,{},s::communication::now()-1};a::ticket id;

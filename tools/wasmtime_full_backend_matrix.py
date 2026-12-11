@@ -128,14 +128,47 @@ def canonical_trap(text: str) -> str | None:
 
     patterns = (
         ("unreachable", ("unreachable",)),
-        ("memory-oob", ("out of bounds memory", "memory out of bounds", "out-of-bounds memory")),
+        (
+            "memory-oob",
+            (
+                "out of bounds memory",
+                "memory out of bounds",
+                "out-of-bounds memory",
+                "memory access out of bounds",
+            ),
+        ),
         ("divide-by-zero", ("divide by zero", "division by zero", "divided by zero")),
         ("integer-overflow", ("integer overflow",)),
         ("invalid-conversion", ("invalid conversion", "invalid float-to-int")),
         ("indirect-null", ("uninitialized element", "null function", "uninitialized table")),
-        ("indirect-oob", ("out of bounds table", "undefined element", "table index is out of bounds")),
-        ("indirect-type", ("indirect call type mismatch", "function signature mismatch")),
+        (
+            "indirect-oob",
+            (
+                "out of bounds table",
+                "undefined element",
+                "table index is out of bounds",
+                "table index out of bounds",
+                "table access out of bounds",
+            ),
+        ),
+        (
+            "indirect-type",
+            (
+                "indirect call type mismatch",
+                "function signature mismatch",
+                "call_indirect: signature mismatch",
+            ),
+        ),
         ("stack-overflow", ("call stack exhausted", "stack overflow")),
+        ("array-oob", ("out of bounds array access", "array access out of bounds")),
+        ("null-ref", ("null reference",)),
+        ("cast-failure", ("reference cast failed", "cast failure")),
+        ("unaligned-atomic", ("unaligned atomic",)),
+        ("atomic-wait-non-shared", ("atomic wait on non-shared memory",)),
+        (
+            "uncaught-exception",
+            ("uncaught wasm exception", "uncatched wasm exception", "thrown wasm exception"),
+        ),
     )
     for name, needles in patterns:
         if any(needle in plain for needle in needles):

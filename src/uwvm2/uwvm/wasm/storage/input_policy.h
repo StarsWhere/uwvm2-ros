@@ -182,7 +182,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::input
         bool needs_name() const noexcept
         {
             return parameters.resolve_module_policy && rename.empty() &&
-                (!input_options::singles.empty() || !input_options::membership.empty());
+                (!input_options::singles.empty() || !input_options::membership.empty() || !input_options::global_modules.empty());
         }
         ::std::size_t limit_for(input_name name) const noexcept
         {

@@ -44,7 +44,7 @@ struct fixture
     {
         assert(broker.permissions.expose("capability.open",s::exposure::allow)==s::error::success);
         for(auto const& operation:contract::operations)
-            assert(broker.permissions.expose(std::string(operation.name),s::exposure::allow)==s::error::success);
+            assert(broker.permissions.expose(::uwvm2::utils::container::std_string(operation.name),s::exposure::allow)==s::error::success);
         std::array kinds{s::purpose::guard,s::purpose::ros_clock,s::purpose::timer,s::purpose::wait};
         std::array<std::string,4> names{"guard","clock","timer","wait"};
         for(std::size_t n{};n!=names.size();++n)

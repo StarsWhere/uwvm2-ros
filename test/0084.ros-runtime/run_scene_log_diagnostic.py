@@ -156,7 +156,7 @@ def main():
         (out/(name+'.stdout')).write_bytes(r.stdout);(out/(name+'.stderr')).write_bytes(r.stderr)
         passed=(r.returncode==0)==success
         if crash:
-            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(28 if width==32 else 56))
+            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(width-4))
             passed=r.returncode==-signal.SIGILL and all(t in errors for t in ['[crash] memory-protection','Exit status: 122',f'Memory index: {memory}',f'Pointer: {pointer}','Pointer tag: 5','Allocation tag: 3'])
         violations=[]
         if aliases:

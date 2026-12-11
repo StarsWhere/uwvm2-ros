@@ -15,7 +15,9 @@
 #include "driver_channel.h"
 #include "erased_buffer.h"
 #ifndef UWVM_MODULE
+#include <cstring>
 #include <fast_io_crypto.h>
+#include <mutex>
 #endif
 
 namespace uwvm2::imported::ros::scene::attachment_tls
@@ -69,22 +71,33 @@ namespace uwvm2::imported::ros::scene::attachment_tls
 #endif
     }
 #if defined(UWVM_ROS_HAS_ATTACHMENT_TLS)
-    class session
+    namespace detail
     {
-        /** @brief End private-context thread registrations before a serialized caller hands off the session.
-         * @details OpenSSL deregisters only the destroying thread when a private library context is freed.
-         * Preparation, traffic and teardown may run on distinct, still-live threads. Each use releases
-         * its registrations on the same thread while the context is valid. An idle socket poll never
-         * enters OpenSSL and requires no cleanup. The process-wide default context is left alone.
-         */
-        struct thread_registration
+        struct tls_openssl_state
         {
-            OSSL_LIB_CTX* context{};
-            ~thread_registration() { if(context) OPENSSL_thread_stop_ex(context); }
+            OSSL_LIB_CTX* library{};
+            OSSL_PROVIDER* provider{};
+            bool ready{};
         };
 
+        [[nodiscard]] inline tls_openssl_state const& shared_tls_openssl() noexcept
+        {
+            static ::std::once_flag once{};
+            // Intentionally immortal for process lifetime so worker threads never tear down
+            // live OSSL_LIB_CTX state or pay per-packet OPENSSL_thread_stop_ex overhead.
+            static tls_openssl_state state{};
+            ::std::call_once(once, []() noexcept {
+                state.library = OSSL_LIB_CTX_new();
+                if(state.library) { state.provider = OSSL_PROVIDER_load(state.library, "default"); }
+                state.ready = (state.library != nullptr && state.provider != nullptr);
+            });
+            return state;
+        }
+    }
+
+    class session
+    {
         OSSL_LIB_CTX* library_{};
-        OSSL_PROVIDER* provider_{};
         SSL_CTX* context_{};
         SSL* ssl_{};
         BIO* network_{};
@@ -129,10 +142,10 @@ namespace uwvm2::imported::ros::scene::attachment_tls
             auto status=local.send_tls_packet(cipher_.view().first(pending_));
             if(status==error::again)return status;
             if(status!=error::success)return fail();
-            erase_bytes(cipher_.writable().first(pending_));pending_=0;
+            pending_=0;
             return error::success;
         }
-        error ingest(drivers::channel& local,bool handshake,thread_registration& use) noexcept
+        error ingest(drivers::channel& local,bool handshake) noexcept
         {
             std::size_t size{},written{};
             auto status=local.receive(cipher_.writable(),size);
@@ -143,11 +156,10 @@ namespace uwvm2::imported::ros::scene::attachment_tls
                 if(++flights_>32||size>65536-handshake_bytes_)return fail();
                 handshake_bytes_+=size;
             }
-            use.context=library_;
             if(BIO_write_ex(network_,cipher_.view().data(),size,&written)!=1||written!=size)return fail();
-            erase_bytes(cipher_.writable().first(size));return error::success;
+            return error::success;
         }
-        error advance(drivers::channel& local,thread_registration& use) noexcept
+        error advance(drivers::channel& local) noexcept
         {
             if(failed_)return error::denied;
             if(finished_&&!pending_)return error::success;
@@ -158,10 +170,9 @@ namespace uwvm2::imported::ros::scene::attachment_tls
             }
             if(want_input_)
             {
-                auto status=ingest(local,true,use);if(status!=error::success)return status;
+                auto status=ingest(local,true);if(status!=error::success)return status;
                 want_input_=false;
             }
-            use.context=library_;
             ERR_clear_error();
             int completed=SSL_do_handshake(ssl_);
             if(completed==1)
@@ -186,8 +197,6 @@ namespace uwvm2::imported::ros::scene::attachment_tls
         ~session()
         {
             SSL_free(ssl_);BIO_free(network_);EVP_PKEY_free(peer_key_);SSL_CTX_free(context_);
-            if(provider_)OSSL_PROVIDER_unload(provider_);
-            OSSL_LIB_CTX_free(library_);
         }
         /** @brief Configure the exact peer before disclosure. This performs no channel I/O. */
         error prepare(int identity_fd,protocol_label name,std::size_t maximum,bool server)
@@ -196,10 +205,9 @@ namespace uwvm2::imported::ros::scene::attachment_tls
             auto status=check_identity(identity_fd);if(status!=error::success)return status;
             struct key_buffer{std::array<std::uint8_t,64> data{};~key_buffer(){erase_bytes(data);}} keys;
             if(::pread(identity_fd,keys.data.data(),64,0)!=64)return error::io;
-            library_=OSSL_LIB_CTX_new();
-            if(!library_)return error::no_memory;
-            thread_registration use{library_};
-            if(!(provider_=OSSL_PROVIDER_load(library_,"default")))return error::no_memory;
+            auto const& openssl=detail::shared_tls_openssl();
+            if(!openssl.ready)return error::no_memory;
+            library_=openssl.library;
             context_=SSL_CTX_new_ex(library_,"provider=default",TLS_method());
             if(!context_)return error::no_memory;
             constexpr unsigned char raw=TLSEXT_cert_type_rpk;
@@ -234,7 +242,6 @@ namespace uwvm2::imported::ros::scene::attachment_tls
         error send(drivers::channel& local,wire::bytes header,wire::bytes body) noexcept
         {
             if(failed_)return error::denied;
-            thread_registration use{};
             auto header_size=drivers::protocol::header_bytes;
             if(header.size()!=header_size||body.size()>packed_.view().size()-4-header_size)return error::invalid;
             auto size=header_size+body.size();
@@ -246,13 +253,12 @@ namespace uwvm2::imported::ros::scene::attachment_tls
             }
             else
             {
-                auto status=advance(local,use);if(status!=error::success)return status;
+                auto status=advance(local);if(status!=error::success)return status;
                 auto bytes=packed_.writable().first(size+4);
                 for(unsigned n{};n<4;++n)bytes[n]=static_cast<std::uint8_t>(size>>(8*n));
-                std::copy(header.begin(),header.end(),bytes.begin()+4);
-                std::copy(body.begin(),body.end(),bytes.begin()+4+header_size);
+                ::std::memcpy(bytes.data()+4,header.data(),header_size);
+                if(!body.empty())::std::memcpy(bytes.data()+4+header_size,body.data(),body.size());
                 std::size_t written{};
-                use.context=library_;
                 if(SSL_write_ex(ssl_,bytes.data(),bytes.size(),&written)!=1||written!=bytes.size()||!drain_output())return fail();
                 retry_size_=size;
             }
@@ -264,9 +270,8 @@ namespace uwvm2::imported::ros::scene::attachment_tls
         {
             if(failed_)return error::denied;
             if(retry_size_)return error::again;
-            thread_registration use{};
-            auto status=advance(local,use);if(status!=error::success)return status;
-            status=ingest(local,false,use);if(status!=error::success)return status;
+            auto status=advance(local);if(status!=error::success)return status;
+            status=ingest(local,false);if(status!=error::success)return status;
             std::size_t used{};
             auto plain=packed_.writable();
             do
@@ -279,7 +284,7 @@ namespace uwvm2::imported::ros::scene::attachment_tls
             std::uint32_t length{};
             for(unsigned n{};n<4;++n)length|=static_cast<std::uint32_t>(plain[n])<<(8*n);
             if(length!=used-4)return fail();
-            std::copy_n(plain.begin()+4,length,output.begin());
+            ::std::memcpy(output.data(),plain.data()+4,length);
             erase_bytes(plain.first(used));count=length;return error::success;
         }
     };

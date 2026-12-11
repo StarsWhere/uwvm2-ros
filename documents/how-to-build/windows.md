@@ -159,6 +159,11 @@ actually runs.
 
 ### SDK applications and manual deployment
 
+Use a supported Linux builder for the selected SDK v2 package. See its
+[installation instructions and host requirements](https://github.com/UlteSoft/uwvm2-ros-sdk-v2).
+
+The following settings apply to archived ROSv1 examples.
+
 SDK `set_language`, `set_ros_platform`, `ros1_version`/`ros2_version`,
 `set_arch("wasm32")`/`set_arch("wasm64")` and
 `set_plat("wasm-wasip1")` configure a Guest application. They are separate

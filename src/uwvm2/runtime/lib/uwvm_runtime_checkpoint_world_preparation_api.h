@@ -117,7 +117,7 @@ extern "C++"
                     if(target.origin_module_id!=actual || target.frame.function_index!=function ||
                        checkpoint_effect_actual_cached_leaf(target,true,::std::addressof(builtin))!=checkpoint_resolved_effect::checkpoint_builtin_host)
                     {out.data_error=cp::error::non_replayable_import;return;}
-                    bool const phased=builtin.phased_memory || (builtin.ros_family>=1u && builtin.ros_family<=4u);
+                    bool const phased=builtin.phased_memory || (builtin.ros_family>=1u && (builtin.ros_family<=4u || builtin.ros_family==9u));
                     if(phased!=(event.flags!=ex::import_kind))
                     {out.data_error=cp::error::non_replayable_import;return;}
                     auto const parameters=event.flags==ex::import_finish_kind?0u:builtin.parameter_count;

@@ -105,6 +105,7 @@
 # include <uwvm2/uwvm/wasm/impl.h>
 # include <uwvm2/uwvm/runtime/impl.h>
 # include <uwvm2/uwvm/debugger/impl.h>
+# include <uwvm2/utils/security/deployer_attestation.h>
 # if defined(__unix__) || defined(__APPLE__)
 #  include <unistd.h>
 # endif
@@ -2362,6 +2363,25 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         }
 #endif
 #if (defined(UWVM_RUNTIME_LLVM_JIT) || defined(UWVM_RUNTIME_UWVM_INTERPRETER)) && defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD) && defined(UWVM_CPP_EXCEPTIONS)
+        {
+            bool const executing_mode{
+                (::uwvm2::uwvm::wasm::storage::execute_wasm_mode == ::uwvm2::uwvm::wasm::base::mode::run ||
+                 ::uwvm2::uwvm::wasm::storage::execute_wasm_mode == ::uwvm2::uwvm::wasm::base::mode::debug_jit)
+# if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2)
+                && !::uwvm2::uwvm::imported::ros::diagnostic_only()
+# endif
+            };
+            if(executing_mode)
+            {
+                if(char const* attest_err{::uwvm2::utils::security::deployer_attestation::check_required_before_load()})
+                {
+                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                        u8"uwvm: [DEPLOYER_ATTEST_001] DENIED: ",
+                        ::fast_io::mnp::code_cvt(::fast_io::mnp::os_c_str(attest_err)));
+                    return static_cast<int>(retval::parameter_error);
+                }
+            }
+        }
         if(!owned_full_prepared)
         {
         namespace runtime_mode = ::uwvm2::uwvm::runtime::runtime_mode;
@@ -2408,6 +2428,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2)
                 || ::uwvm2::imported::ros::buffer_audit::journal.enabled()
 #endif
+                || ::uwvm2::utils::security::deployer_attestation::is_attested()
             };
             auto const prepared{prepare_owned_full_cli_generation(retain_debug_image, false, nullptr, reserve_restore_peer)};
             if(prepared != static_cast<int>(::uwvm2::uwvm::run::retval::ok)) { return prepared; }
@@ -2540,6 +2561,30 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         // Initialize runtime storage, link metadata, and backend-visible module data after import resolution succeeds.
         if(!owned_full_prepared && !::uwvm2::uwvm::runtime::initializer::initialize_runtime(true))
         { return static_cast<int>(retval::check_module_error); }
+
+        if(char const* attest_err{::uwvm2::utils::security::deployer_attestation::verify_loaded_main_module(
+               reinterpret_cast<::std::byte const*>(::uwvm2::uwvm::wasm::storage::active_execute_wasm().source_cbegin()),
+               ::uwvm2::uwvm::wasm::storage::active_execute_wasm().source_size())})
+        {
+            ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                u8"uwvm: [DEPLOYER_ATTEST_002] DENIED: ",
+                ::fast_io::mnp::code_cvt(::fast_io::mnp::os_c_str(attest_err)));
+            return static_cast<int>(retval::load_main_module_error);
+        }
+        if(::uwvm2::utils::security::deployer_attestation::requires_signed_modules())
+        {
+            bool all_signed{::uwvm2::uwvm::wasm::storage::active_execute_wasm().has_verified_execution_authorization()};
+            for(auto const& lib : ::uwvm2::uwvm::wasm::storage::active_preloaded_wasm())
+            {
+                if(!lib.has_verified_execution_authorization()) { all_signed = false; break; }
+            }
+            if(!all_signed)
+            {
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                    u8"uwvm: [DEPLOYER_ATTEST_002] DENIED: signed deployer attestation requires WSEA authorization on all loaded modules");
+                return static_cast<int>(retval::load_main_module_error);
+            }
+        }
 
         // Resolve global execution knobs after runtime storage exists.  Entry resolution needs runtime function type
         // storage, and compile-thread resolution publishes the value consumed by full-translation runtime code.

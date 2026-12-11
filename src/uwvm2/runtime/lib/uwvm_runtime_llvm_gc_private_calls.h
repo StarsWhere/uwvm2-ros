@@ -204,7 +204,8 @@ namespace uwvm2::runtime::lib::details
             ::llvm::SmallVector<::llvm::WeakTrackingVH,8u> candidates{};
             for(auto& block:*function)
             {
-                if(block.getName().starts_with("gc.local.checked")) { candidates.push_back(&block); }
+                if((!block.empty() && block.front().getMetadata("uwvm.gc.local.checked")!=nullptr) ||
+                   block.getName().starts_with("gc.local.checked")) { candidates.push_back(&block); }
             }
             for(auto const& candidate:candidates)
             {

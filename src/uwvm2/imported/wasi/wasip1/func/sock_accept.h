@@ -186,7 +186,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
 #if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
         if(!env.allows_interface(u8"sock_accept")) { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::enotcapable; }
 #if defined(__linux__)
+# ifdef UWVM_IMPORT_WASI_WASIP1_SUPPORT_WASIX_SOCKET
+        return socket_capability::accept<4>(env,sock_fd,static_cast<unsigned>(fd_flags),ro_fd_ptrsz,true,ro_addr_ptrsz);
+# else
         return socket_capability::accept<4>(env,sock_fd,static_cast<unsigned>(fd_flags),ro_fd_ptrsz);
+# endif
 #else
         return ::uwvm2::imported::wasi::wasip1::abi::errno_t::enotsup;
 #endif

@@ -511,10 +511,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
         wasm_binfmt1_final_memory_type_t const* memory_type_ptr{};
         ::uwvm2::uwvm::wasm::type::module_memory_limit_t effective_limits{};
         ::uwvm2::extension::memtag::owner_backend backend{::uwvm2::extension::memtag::default_owner_backend};
+        ::uwvm2::extension::memtag::runtime_tag_mode requested_mode{};
         bool maintain_tags{true};
+        bool skip_tag_checks{};
 
         [[nodiscard]] constexpr bool stores_memory_tags() const noexcept
         { return memory_type_ptr != nullptr && memory_type_ptr->memtag && maintain_tags; }
+        [[nodiscard]] constexpr bool checks_memory_tags() const noexcept
+        { return !skip_tag_checks; }
     };
 
     struct imported_memory_storage_t
@@ -550,6 +554,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
 
         // Is the opposite side of this imported memory also imported or custom?
         bool is_opposite_side_imported{};
+        ::uwvm2::extension::memtag::runtime_tag_mode requested_mode{};
+        bool skip_tag_checks{};
     };
 }
 
@@ -923,6 +929,58 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
     struct wasm_module_storage_t
     {
         ::uwvm2::extension::memtag::module_memory_policy memory_policy{};
+
+        [[nodiscard]] constexpr ::uwvm2::extension::memtag::runtime_tag_mode memory_requested_mode(::std::size_t memory_index) const noexcept
+        {
+            auto const imports{imported_memory_vec_storage.size()};
+            if(memory_index < imports) { return imported_memory_vec_storage.index_unchecked(memory_index).requested_mode; }
+            auto const local{memory_index - imports};
+            if(local < local_defined_memory_vec_storage.size()) { return local_defined_memory_vec_storage.index_unchecked(local).requested_mode; }
+            return memory_policy.mode;
+        }
+        [[nodiscard]] constexpr bool memory_checks_tags(::std::size_t memory_index) const noexcept
+        {
+            auto const imports{imported_memory_vec_storage.size()};
+            if(memory_index < imports) { return !imported_memory_vec_storage.index_unchecked(memory_index).skip_tag_checks; }
+            auto const local{memory_index - imports};
+            if(local < local_defined_memory_vec_storage.size()) { return !local_defined_memory_vec_storage.index_unchecked(local).skip_tag_checks; }
+            return memory_policy.check_tags();
+        }
+        constexpr void set_memory_checks_tags(::std::size_t memory_index, bool checks) noexcept
+        {
+            auto const imports{imported_memory_vec_storage.size()};
+            if(memory_index < imports) { imported_memory_vec_storage.index_unchecked(memory_index).skip_tag_checks = !checks; return; }
+            auto const local{memory_index - imports};
+            if(local < local_defined_memory_vec_storage.size()) { local_defined_memory_vec_storage.index_unchecked(local).skip_tag_checks = !checks; }
+        }
+        [[nodiscard]] constexpr bool has_uniform_tagged_memory_checks(bool& checks_out) const noexcept
+        {
+            bool seen{};
+            bool value{memory_policy.check_tags()};
+            for(auto const& imp : imported_memory_vec_storage)
+            {
+                if(imp.import_type_ptr == nullptr || !imp.import_type_ptr->imports.storage.memory.memtag ||
+                   imp.requested_mode == ::uwvm2::extension::memtag::runtime_tag_mode::disabled) { continue; }
+                bool const c{!imp.skip_tag_checks};
+                if(seen && c != value) { return false; }
+                seen = true; value = c;
+            }
+            for(auto const& loc : local_defined_memory_vec_storage)
+            {
+                if(!loc.stores_memory_tags()) { continue; }
+                bool const c{!loc.skip_tag_checks};
+                if(seen && c != value) { return false; }
+                seen = true; value = c;
+            }
+            checks_out = value;
+            return true;
+        }
+        [[nodiscard]] constexpr bool effective_module_checks_tags() const noexcept
+        {
+            bool checks{memory_policy.check_tags()};
+            (void)has_uniform_tagged_memory_checks(checks);
+            return checks;
+        }
         ::uwvm2::uwvm::runtime::runtime_mode::module_translation_policy translation{};
         // Native initializer and actual segment installation publish this cold
         // state. It is never read by ordinary memory/field guest instructions.

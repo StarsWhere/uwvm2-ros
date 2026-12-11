@@ -174,10 +174,14 @@ def main():
     def run(name,flags,wasm=None,success=True,crash=None,aliases=False):
         verify_gate();cmd=[str(runtime),'--wasm-set-main-module-name','main','--runtime-compile-threads','0','--runtime-llvm-jit-cache-path','disable','--log-color','disable',*flags]
         if wasm:cmd+=['--run',str(wasm)]
-        start=time.monotonic();result=subprocess.run(cmd,capture_output=True,timeout=120);errors=result.stderr.decode(errors='replace')
-        (out/(name+'.stdout')).write_bytes(result.stdout);(out/(name+'.stderr')).write_bytes(result.stderr);passed=(result.returncode==0)==success
+        start=time.monotonic()
+        error_log=out/(name+'.stderr')
+        # The alias fixtures can exceed pipe capacity with tag diagnostics.
+        with (out/(name+'.stdout')).open('wb') as stdout, error_log.open('wb') as stderr:
+            result=subprocess.run(cmd,stdout=stdout,stderr=stderr,timeout=120)
+        errors=error_log.read_text(errors='replace');passed=(result.returncode==0)==success
         if crash:
-            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(28 if width==32 else 56))
+            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(width-4))
             passed=result.returncode==-signal.SIGILL and all(t in errors for t in ['[crash] memory-protection','Exit status: 122',f'Memory index: {memory}',f'Pointer: {pointer}','Pointer tag: 5','Allocation tag: 3'])
         violations=[]
         if aliases:

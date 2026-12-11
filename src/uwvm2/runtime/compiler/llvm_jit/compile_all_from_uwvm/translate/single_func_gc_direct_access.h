@@ -341,7 +341,14 @@ public:
     }
     [[nodiscard]] ::llvm::Value* finish(::llvm::Value* slow_value) noexcept
     {
-        auto& b=*builder_;auto* const slow_end=b.GetInsertBlock();b.CreateBr(done_);b.SetInsertPoint(done_);
+        auto& b=*builder_;auto* const slow_end=b.GetInsertBlock();
+        auto* const slow_br=b.CreateBr(done_);
+        if(checked_fallback_!=nullptr && !checked_fallback_->empty())
+        {
+            checked_fallback_->front().setMetadata("uwvm.gc.local.checked",::llvm::MDNode::get(b.getContext(),{}));
+        }
+        else { slow_br->setMetadata("uwvm.gc.local.checked",::llvm::MDNode::get(b.getContext(),{})); }
+        b.SetInsertPoint(done_);
         if(witness_state_!=nullptr)
         {
             // Only the successful direct edge carries a borrowed address.

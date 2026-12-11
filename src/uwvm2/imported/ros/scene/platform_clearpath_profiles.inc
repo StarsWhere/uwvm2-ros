@@ -1,0 +1,6 @@
+{"clearpath-api@1.3.8",0xdfd74546u,0x10308u,2u},
+{"humble@1.0.1",0x8c1107beu,0x10001u,2u},
+{"jazzy@2.7.0",0x986e2e38u,0x20700u,2u},
+{"noetic@0.10.0",0xd5155c74u,0xa00u,1u},
+{"outdoornav-noetic@0.14.0",0x6b3b89fau,0xe00u,1u},
+{"outdoornav@2.3.0",0x4e5de05fu,0x20300u,2u},

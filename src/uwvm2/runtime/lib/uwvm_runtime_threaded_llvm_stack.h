@@ -51,6 +51,12 @@
         static constexpr bool supports_group_object_cache =
             native_object_arch == ::llvm::Triple::x86_64 || native_object_arch == ::llvm::Triple::aarch64;
         static constexpr unsigned native_address_bytes=sizeof(void*);
+#if defined(__linux__) && ((defined(__x86_64__) && __SIZEOF_POINTER__ == 8) || (defined(__i386__) && __SIZEOF_POINTER__ == 4))
+        // The SysV x86 backends realign fixed AVX and AVX-512 spill slots in the prologue.
+        static constexpr bool native_sysv_wide_vector_spills=true;
+#else
+        static constexpr bool native_sysv_wide_vector_spills=false;
+#endif
 #if defined(__arm__) && __SIZEOF_POINTER__ == 4
         // AAPCS stack alignment is eight; fixed v128 spills require sixteen.
         // The target's one downward alignment can consume at most 15 bytes.
@@ -58,10 +64,17 @@
 #else
         static constexpr bool native_fixed_v128_realign=false;
 #endif
+#if defined(__linux__) && defined(__arm__) && !defined(__ARM_DWARF_EH__) && defined(__GLIBC__) && \
+    defined(UWVM2_ENABLE_LINUX_ARM_EHABI_PRODUCT) && UWVM2_ENABLE_LINUX_ARM_EHABI_PRODUCT == 1 && \
+    defined(LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED) && LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED == 1
+        static constexpr bool native_arm_bounded_call_frame=true;
+#else
+        static constexpr bool native_arm_bounded_call_frame=false;
+#endif
         struct native_frame_record
         {
             ::uwvm2::utils::container::std_string name;
-            ::std::uint64_t section{UINT64_MAX},offset{UINT64_MAX},bytes{},object_bytes{UINT64_MAX},alignment_slack{};
+            ::std::uint64_t section{UINT64_MAX},offset{UINT64_MAX},bytes{},object_bytes{UINT64_MAX},transient_bytes{};
         };
         struct native_call_edge {::std::size_t caller{},callee{};};
         struct acyclic_bound {bool valid{},acyclic{};::std::size_t bytes{};};
@@ -180,19 +193,41 @@
                 auto const cap=owner.entries_.size()*2u+256u;
                 auto const name=function.getName();
                 if(!owner.machine_stack_valid_)return false;
+                auto const realigned=registers!=nullptr&&registers->hasStackRealignment(function);
+                auto const alignment=frame.getMaxAlign().value();
+                bool const wide_vector=native_sysv_wide_vector_spills&&realigned&&(alignment==32u||alignment==64u)&&
+                    lowering!=nullptr&&lowering->hasFP(function)&&lowering->getStackAlign().value()==16u;
+                bool const bounded_realign=(native_fixed_v128_realign&&alignment==16u)||wide_vector;
                 if(registers==nullptr||lowering==nullptr||name.empty()||name.size()>256u||
                    !function.getProperties().hasProperty(::llvm::MachineFunctionProperties::Property::NoVRegs)||
                    !function.getFunction().hasFnAttribute(::llvm::Attribute::NoRedZone)||
                    frame.hasVarSizedObjects()||frame.hasOpaqueSPAdjustment()||frame.getUnsafeStackSize()!=0u||
-                   frame.getMaxAlign().value()>16u||
-                   (registers->hasStackRealignment(function)&&(!native_fixed_v128_realign||frame.getMaxAlign().value()!=16u))||
-                   !lowering->hasReservedCallFrame(function)||
+                   (alignment>16u&&!wide_vector)||(realigned&&!bounded_realign)||
                    owner.native_frames_.size()==cap)
                 {owner.machine_stack_valid_=false;return false;}
+                ::std::uint64_t transient=realigned?alignment-1u:0u;
+                // X86FrameLowering::emitPrologue rounds the local area up after subtracting
+                // saved registers from the recorded frame size. It also rounds SP down
+                // after those pushes. Either operation may consume another alignment - 1.
+                if(wide_vector)transient+=alignment-1u;
+                if(!lowering->hasReservedCallFrame(function))
+                {
+                    // The pinned ARM EHABI backend emits fixed AAPCS call areas
+                    // below the FP-backed frame for normal callee-pop calls.
+                    // PEI's maximum precedes elimination of those setup pseudos.
+                    // Charge the target-rounded extent outside .stack_sizes.
+                    constexpr ::std::uint64_t call_alignment{8u};
+                    auto const outgoing=frame.getMaxCallFrameSize();
+                    if(!native_arm_bounded_call_frame||!frame.isMaxCallFrameSizeComputed()||
+                       !lowering->hasFP(function)||lowering->getStackAlign().value()!=call_alignment||
+                       outgoing>SIZE_MAX-transient-(call_alignment-1u))
+                    {owner.machine_stack_valid_=false;return false;}
+                    transient+=(outgoing+call_alignment-1u)&~(call_alignment-1u);
+                }
                 for(auto const& old:owner.native_frames_)if(old.name==name)
                 {owner.machine_stack_valid_=false;return false;}
                 owner.native_frames_.push_back({::uwvm2::utils::container::copy_string(name),UINT64_MAX,UINT64_MAX,frame.getStackSize(),UINT64_MAX,
-                    registers->hasStackRealignment(function)?frame.getMaxAlign().value()-1u:0u});
+                    transient});
                 return false;
             }
         };
@@ -359,15 +394,14 @@
             for(auto const& frame:native_frames_)
             {
                 if(frame.object_bytes==UINT64_MAX||frame.bytes!=frame.object_bytes||frame.bytes>SIZE_MAX)return false;
-                if(frame.alignment_slack>SIZE_MAX-frame.bytes)return false;
-                shape.maximum_frame=(::std::max)(shape.maximum_frame,static_cast<::std::size_t>(frame.bytes+frame.alignment_slack));
+                if(frame.transient_bytes>SIZE_MAX-frame.bytes)return false;
+                shape.maximum_frame=(::std::max)(shape.maximum_frame,static_cast<::std::size_t>(frame.bytes+frame.transient_bytes));
             }
             // SysV x86 CALL pushes one native pointer (4/8 bytes). Arm BL
             // pushes nothing; saved LR bytes are already in the final MFI.
-            // ARM fixed 16-byte realignment is separately charged above by its
-            // maximum downward adjustment; it never changes the object witness.
-            // No red zone, unbounded realignment, dynamic alloca, unsafe stack or unreserved outgoing
-            // call-frame shape survived the actual final-machine observer.
+            // Fixed realignment and ARM outgoing call areas are charged above
+            // without changing the exact object witness. Unbounded stack shapes
+            // and unexpected outgoing call frames fail the machine observation.
             // enter() rejects depth > limit only after that callee's prologue:
             // charge limit+1, including its unsuccessful entry. Native Host/
             // run_entry/compiler stacks remain SEPARATE, unproven boundaries.
@@ -384,9 +418,9 @@
                 {
                     auto const found=indices.find(::uwvm2::runtime::compiler::llvm_jit::fast_io_support::ref(frame.name));
                     if(found==indices.end()||seen[found->second])return false;
-                    if(frame.bytes>SIZE_MAX-frame.alignment_slack||
-                       frame.bytes+frame.alignment_slack>SIZE_MAX-return_address)return false;
-                    costs[found->second]=static_cast<::std::size_t>(frame.bytes+frame.alignment_slack)+return_address;
+                    if(frame.bytes>SIZE_MAX-frame.transient_bytes||
+                       frame.bytes+frame.transient_bytes>SIZE_MAX-return_address)return false;
+                    costs[found->second]=static_cast<::std::size_t>(frame.bytes+frame.transient_bytes)+return_address;
                     seen[found->second]=true;
                 }
                 auto const bound=prove_acyclic_stack(costs,native_call_edges_);

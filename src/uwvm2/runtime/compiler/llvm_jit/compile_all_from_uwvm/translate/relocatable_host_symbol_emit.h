@@ -34,6 +34,31 @@
             ::llvm::GlobalValue::PrivateLinkage, symbol, name_ref);
         carrier->setAlignment(::llvm::Align{alignof(::std::uintptr_t)});
     }
+    // Hoist immutable data-owner carrier loads (memory_begin, tag_data,
+    // length, gate) once into the function entry block so AArch64/i686/RISC-V
+    // loops do not re-execute volatile carrier loads on every memory access.
+    bool const hoist_to_entry{::llvm::isa<::llvm::GlobalVariable>(symbol) && !function->empty()};
+    auto& entry_block{function->getEntryBlock()};
+    if(hoist_to_entry)
+    {
+        for(auto& inst : entry_block)
+        {
+            if(auto* load{::llvm::dyn_cast<::llvm::LoadInst>(&inst)})
+            {
+                if(load->isVolatile() && load->getType() == symbol->getType() &&
+                   (load->getMetadata("uwvm.host.bound.ptr") != nullptr || load->getName().starts_with("uwvm.host.bound.ptr")))
+                {
+                    auto* ptr_op{load->getPointerOperand()};
+                    if(ptr_op == carrier) { return load; }
+                    if(auto* call{::llvm::dyn_cast<::llvm::CallInst>(ptr_op)};
+                       call && call->arg_size() == 1u && call->getArgOperand(0u) == carrier)
+                    { return load; }
+                }
+            }
+        }
+    }
+    ::llvm::IRBuilder<> entry_builder{&entry_block, entry_block.getFirstInsertionPt()};
+    auto& emit_builder{hoist_to_entry ? entry_builder : builder};
     ::llvm::Value* location{carrier};
     auto const triple{::llvm::Triple{module->getTargetTriple()}};
     bool riscv_pc_relative{triple.isRISCV()};
@@ -50,12 +75,13 @@
         // JIT storage; the following load has no LO12_S relocation.
         auto const type{::llvm::FunctionType::get(carrier->getType(), {carrier->getType()}, false)};
         auto const address{::llvm::InlineAsm::get(type, "lla $0, $1", "=r,i", false)};
-        auto const call{builder.CreateCall(address, {carrier}, "uwvm.host.binding.addr")};
+        auto const call{emit_builder.CreateCall(address, {carrier}, "uwvm.host.binding.addr")};
         call->setDoesNotAccessMemory();
         call->setDoesNotThrow();
         location = call;
     }
-    auto const pointer{builder.CreateLoad(symbol->getType(), location, "uwvm.host.bound.ptr")};
+    auto const pointer{emit_builder.CreateLoad(symbol->getType(), location, "uwvm.host.bound.ptr")};
+    pointer->setMetadata("uwvm.host.bound.ptr", ::llvm::MDNode::get(emit_builder.getContext(), {}));
     // Folding this load would restore the target's unsupported far data/call
     // relocation. Volatile preserves the nearby load through O1/O2/O3.
     pointer->setVolatile(true);

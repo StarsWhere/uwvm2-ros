@@ -116,7 +116,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint::execution_replay
                         wasi::environment e{};
                         if(!wasi::decode(saved.disclosure,row,e) || e.recording!=graph.recording_id)return error::invalid_shape;
                     }
-                    else if(row.kind==archive::component::ros1 || row.kind==archive::component::ros2)
+                    else if(row.kind==archive::component::ros1 || row.kind==archive::component::ros2 || row.kind==archive::component::rosv2)
                     {
                         namespace ros=::uwvm2::runtime::diagnostic::snapshot_ros;
                         ros::environment e{};

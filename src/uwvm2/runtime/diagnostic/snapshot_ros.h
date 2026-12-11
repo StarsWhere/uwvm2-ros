@@ -4,6 +4,7 @@
 #ifndef UWVM_MODULE
 #include "snapshot_archive.h"
 #include <uwvm2/imported/ros/common/checkpoint_environment.h>
+#include <uwvm2/imported/ros/common/checkpoint.h>
 #include <algorithm>
 #include <memory>
 #include <set>
@@ -126,7 +127,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_ros
     }
     [[nodiscard]] inline bool valid(environment const& e)
     {
-        if(e.backend<1 || e.backend>2 || ::std::all_of(e.recording.begin(),e.recording.end(),[](auto b){return b==::std::byte{};}))return false;
+        if(e.backend<1 || e.backend>3 || ::std::all_of(e.recording.begin(),e.recording.end(),[](auto b){return b==::std::byte{};}))return false;
         if(!detail::ordered(e.groups,[](auto const& g){return ::std::pair{g.scope,g.name};}))return false;
         ::uwvm2::utils::container::std_set<::std::uint64_t> members;
         for(auto const& g:e.groups)
@@ -207,9 +208,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_ros
     {
         if(visibility!=archive::visibility::full || record.schema!=2 || record.id ||
            record.capture!=archive::completeness::partial ||
-           (record.kind!=archive::component::ros1 && record.kind!=archive::component::ros2))return false;
+           (record.kind!=archive::component::ros1 && record.kind!=archive::component::ros2 && record.kind!=archive::component::rosv2))return false;
         environment next{};
-        if(!decode(record.payload,next) || next.backend!=(record.kind==archive::component::ros1?1:2))return false;
+        auto const expected_backend=record.kind==archive::component::rosv2?3:(record.kind==archive::component::ros1?1:2);
+        if(!decode(record.payload,next) || next.backend!=expected_backend)return false;
         out=::std::move(next);return true;
     }
     class environment_stream
@@ -221,7 +223,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::diagnostic::snapshot_ros
         bool bind(::std::shared_ptr<environment const> const& owner) noexcept
         {if(!owner || !encode(*owner,nullptr,nullptr,size_))return false;owner_=owner;return true;}
         archive::stream_record record() noexcept
-        {return {owner_ && owner_->backend==1?archive::component::ros1:archive::component::ros2,
+        {return {owner_ && owner_->backend==1?archive::component::ros1:(owner_ && owner_->backend==3?archive::component::rosv2:archive::component::ros2),
             archive::completeness::partial,0u,2u,size_,this,emit};}
     };
 }

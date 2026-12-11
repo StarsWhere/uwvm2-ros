@@ -52,6 +52,8 @@
 #ifndef UWVM_SCENE_RUNTIME_CONTRACT_MACROS_ONLY
 namespace uwvm2::imported::ros::runtime_contract
 {
+    inline constexpr std::size_t wait_record_bytes=4*sizeof(std::uint64_t);
+
     /// @brief Internal semantic identifiers; the ABI major appears only in the module name.
     enum class operation : std::uint8_t {
 #define UWVM_ROS_OPERATION(name,external,grant,words,bytes) name,

@@ -10,7 +10,8 @@ struct queued_operation
     fixture pipes;jobs::queue queue;c::operation_token token;std::array<std::uint8_t,3> body{4,5,6};
     std::uint64_t deadline{};std::atomic<unsigned> admissions{};bool reentry{};unsigned admission_fault{};
     int peer{};s::caller peer_caller{&peer,1};s::handle alternate{};
-    explicit queued_operation(std::uint64_t bytes=16384,std::uint64_t slots=2,std::optional<std::uint64_t> calls={}):pipes(bytes,calls)
+    explicit queued_operation(std::uint64_t bytes=16384,std::uint64_t slots=2,std::optional<std::uint64_t> calls={},
+                              std::shared_ptr<a::wake_event> wake={}):pipes(bytes,calls)
     {
         token.caller_instance=pipes.rights.who.instance;token.caller_generation=pipes.rights.who.generation;
         token.authority={17,1,1};token.capability=pipes.rights.claims[0].capability;token.resource=44;
@@ -22,7 +23,7 @@ struct queued_operation
         assert(token.valid(c::permission::topic_publish,c::operation_family::topic,token.authority,44));
         assert(pipes.rights.authority.enroll(peer_caller)==s::error::success);
         assert(pipes.rights.authority.open(pipes.rights.who,"topic",alternate)==s::error::success);
-        jobs::plan plan{token.authority,token.family,44,1,71,slots,bytes,256,1000000000,slots*(bytes+256)};
+        jobs::plan plan{token.authority,token.family,44,1,71,slots,bytes,256,1000000000,slots*(bytes+256),std::move(wake)};
         assert(queue.configure(plan,admit,this)==error::ok);deadline=c::now()+900000000;
     }
     static error admit(void* opaque,c::operation_token const& token,s::group_lease& held)noexcept
@@ -198,10 +199,67 @@ static void managed_reservation_and_exact_charge()
         assert(submit.enqueue(duplicate)==error::ok&&duplicate.request==work.receipt.request&&submit.charges==1&&submit.admitted()==1);
     }
 }
+void queued_work_readiness()
+{
+    auto wake=uwvm2::utils::container::make_shared<a::wake_event>();
+    pollfd signal{wake->descriptor(),POLLIN,0};
+    assert(signal.fd>=0);
+    assert(::fcntl(signal.fd,F_GETFL)&O_NONBLOCK);
+    assert(::fcntl(signal.fd,F_GETFD)&FD_CLOEXEC);
+    queued_operation f{16384,1,{},wake};jobs::receipt result;
+    assert(f.queue.reserve(f.token,rpc::operation::topic_publish,f.body,f.deadline,result)==error::ok);
+    auto no_charge=f.group();
+    assert(f.queue.commit(f.token,no_charge,result)==error::denied);
+    no_charge.release();
+    assert(::poll(&signal,1,0)==0);
+    auto charged=f.charged();
+    assert(f.queue.commit(f.token,charged,result)==error::ok);
+    assert(::poll(&signal,1,0)==1&&(signal.revents&POLLIN));
+    wake->consume();
+    assert(f.queue.commit(f.token,charged,result)==error::ok);
+    charged.release();
+    assert(::poll(&signal,1,0)==0);
+
+    auto interests=[&]
+    {
+        std::array<pollfd,2> out{{{-1,0,0},{-1,0,0}}};
+        f.pipes.transport.poll_interests(out);return out;
+    };
+    assert(interests()[0].fd==-1);
+    assert(f.queue.pump(f.pipes.transport)==error::ok);
+    auto pending=interests();
+    assert(pending[0].fd==f.pipes.output[0]&&pending[0].events==POLLIN);
+    assert(pending[1].fd==f.pipes.identity&&::poll(pending.data(),pending.size(),0)==0);
+    assert(f.pipes.drain()==51);
+    f.pipes.response(1,f.body);
+    assert(::poll(pending.data(),pending.size(),0)==1&&(pending[0].revents&POLLIN));
+    assert(f.queue.pump(f.pipes.transport)==error::ok&&f.complete().status==error::ok);
+    assert(interests()[0].fd==-1);
+    assert(f.queue.pump(f.pipes.transport)==error::again); // Clears the idle hint.
+    assert(f.queue.release(f.token,f.token.request)==error::ok);
+    f.token.request=uwvm2::imported::ros::resources::allocate_identity();
+    ++f.token.sequence;
+    assert(f.queue.reserve(f.token,rpc::operation::topic_publish,f.body,f.deadline,result)==error::ok);
+    auto next_charge=f.charged();
+    assert(f.queue.commit(f.token,next_charge,result)==error::ok);
+    next_charge.release();
+    assert(::poll(&signal,1,0)==1);wake->consume();
+    assert(f.queue.pump(f.pipes.transport)==error::ok&&f.pipes.drain()==51);
+    f.pipes.response(2,f.body);
+    assert(f.queue.pump(f.pipes.transport)==error::ok);
+    assert(f.complete().request_identity==f.token.request);
+
+    auto child=::fork();assert(child>=0);
+    if(!child){assert(wake->descriptor()==-1);wake->notify();::_exit(0);}
+    int status{};assert(::waitpid(child,&status,0)==child&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
+    assert(::poll(&signal,1,0)==0);
+    std::puts("PASS isolated queue readiness: admitted wake, exact replay, reply interest, idle and fork");
+}
 int main()
 {
     assert(communication_async_fixture_entry()==0);
     exact_admission();
+    queued_work_readiness();
     managed_reservation_and_exact_charge();
     {
         queued_operation f;jobs::receipt result;auto changed=f.token;changed.count=3;

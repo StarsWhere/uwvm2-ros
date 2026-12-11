@@ -19,7 +19,9 @@ extern "C++"
         auto const* resource=pinned.locked->wasi_fd.ptr;
         if(resource==nullptr){static_cast<void>(call.native_failure());return error::eio;}
 #if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
-        if(resource->checkpoint_stdio_index>=0&&!call.env.permits(permission::stdio_metadata))
+        if(resource->checkpoint_stdio_index>=0&&
+           ((resource->checkpoint_stdio_index<3&&!call.env.grants_stdio(static_cast<unsigned>(resource->checkpoint_stdio_index)))||
+            !call.env.permits(permission::stdio_metadata)))
             return error::enotcapable;
         bool const filesystem_operation=resource->checkpoint_stdio_index<0;
         ::uwvm2::imported::wasi::wasip1::environment::budget_reservation reservation{

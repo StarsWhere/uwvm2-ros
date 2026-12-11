@@ -59,7 +59,7 @@ namespace uwvm2::runtime::wasm_threads
                         ::std::array<::std::byte,32> digest{};hash.digest_to_byte_ptr(digest.data());
                         if(digest!=value.original_wasm)return false;
                     }
-                    else if(record.kind==ar::component::ros1||record.kind==ar::component::ros2)
+                    else if(record.kind==ar::component::ros1||record.kind==ar::component::ros2||record.kind==ar::component::rosv2)
                     {
                         ros::environment value;
                         if(!ros::decode(saved.disclosure,record,value)||value.recording!=label)return false;

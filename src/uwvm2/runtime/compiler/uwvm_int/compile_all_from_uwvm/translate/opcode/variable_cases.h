@@ -644,6 +644,9 @@ case wasm1_code::local_get:
                 for(::std::size_t i{}; i != local_count; ++i) { emit_imm_to(bytecode, offs[i]); }
 
                 if(update_op == wasm1_code::local_tee) { stacktop_commit_push1_typed_if_reachable(curr_local_type); }
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                if(dst_local_index == mte_status_eqz_local) { mte_status_eqz_local = UINT32_MAX; }
+#endif
                 // lookahead variable op ... code_end
                 // [safe consumed bytes] unsafe (could be code_end)
                 // ^^ scan: preceding bounded scan/lookahead proved a position in this code slice.
@@ -861,6 +864,9 @@ case wasm1_code::local_get:
                 emit_imm_to(bytecode, dst_off);
 
                 if(update_op == wasm1_code::local_tee) { stacktop_commit_push1_typed_if_reachable(curr_local_type); }
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                if(dst_local_index == mte_status_eqz_local) { mte_status_eqz_local = UINT32_MAX; }
+#endif
                 // lookahead variable op ... code_end
                 // [safe consumed bytes] unsafe (could be code_end)
                 // ^^ scan: preceding bounded scan/lookahead proved a position in this code slice.
@@ -1164,6 +1170,9 @@ case wasm1_code::local_get:
                 }
 
                 if(update_op == wasm1_code::local_tee) { stacktop_commit_push1_typed_if_reachable(curr_local_type); }
+#ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
+                if(dst_local_index == mte_status_eqz_local) { mte_status_eqz_local = UINT32_MAX; }
+#endif
                 // lookahead variable op ... code_end
                 // [safe consumed bytes] unsafe (could be code_end)
                 // ^^ scan: preceding bounded scan/lookahead proved a position in this code slice.
@@ -2310,6 +2319,20 @@ case wasm1_code::local_get:
                         break;
                     }
                 }
+                if constexpr(CompileOption.is_tail_call)
+                {
+                    if(!is_polymorphic && module_has_memtag_memory && conbine_pending.vt == curr_operand_stack_value_type::i64)
+                    {
+                        wasm1_code next_op{};  // init
+                        if(code_curr != code_end) { ::std::memcpy(::std::addressof(next_op), code_curr, sizeof(next_op)); }
+                        if(next_op == wasm1_code::i64_store)
+                        {
+                            conbine_pending.kind = conbine_pending_kind::local_get_i64_localget;
+                            conbine_pending.off2 = local_off;
+                            break;
+                        }
+                    }
+                }
                 // Conbine: for two consecutive same-type `local.get`, try heavy fusions first, then form either a 2-local pending window
                 // (extra-heavy) or keep only one delayed local.get (heavy/soft).
 # ifdef UWVM_ENABLE_UWVM_INT_HEAVY_COMBINE_OPS
@@ -2564,6 +2587,19 @@ case wasm1_code::local_get:
                             break;
                         }
                     }
+                    if(!is_polymorphic && module_has_memtag_memory && conbine_pending.vt == curr_operand_stack_value_type::i64 &&
+                       curr_local_type == curr_operand_stack_value_type::i32)
+                    {
+                        wasm1_code next_op{};  // init
+                        if(code_curr != code_end) { ::std::memcpy(::std::addressof(next_op), code_curr, sizeof(next_op)); }
+                        if(next_op == wasm1_code::i32_store || next_op == wasm1_code::i32_store8)
+                        {
+                            conbine_pending.kind = conbine_pending_kind::local_get_i64_localget;
+                            conbine_pending.vt = curr_operand_stack_value_type::i32;
+                            conbine_pending.off2 = local_off;
+                            break;
+                        }
+                    }
                 }
 # ifdef UWVM_ENABLE_UWVM_INT_HEAVY_COMBINE_OPS
                 // Heavy (test8 hot loop): start `local.get(f64); local.get(i32); i32.const ...` fusion chain.
@@ -2666,6 +2702,42 @@ case wasm1_code::local_get:
             break;
         }
         case conbine_pending_kind::local_get_const_i32_add_localget:
+        {
+            flush_conbine_pending();
+            conbine_pending.kind = conbine_pending_kind::local_get;
+            conbine_pending.vt = curr_local_type;
+            conbine_pending.off1 = local_off;
+            break;
+        }
+        case conbine_pending_kind::local_get_const_i64_add:
+        {
+# if defined(UWVM_SUPPORT_MMAP)
+            if constexpr(CompileOption.is_tail_call)
+            {
+                if(!is_polymorphic && allow_adm16_local_load && module_has_memtag_memory && code_curr != code_end)
+                {
+                    wasm1_code next_op{};
+                    ::std::memcpy(::std::addressof(next_op), code_curr, sizeof(next_op));
+                    if((curr_local_type == curr_operand_stack_value_type::i64 && next_op == wasm1_code::i64_store) ||
+                       (curr_local_type == curr_operand_stack_value_type::i32 &&
+                        (next_op == wasm1_code::i32_store || next_op == wasm1_code::i32_store8)) ||
+                       (sizeof(::std::size_t) >= 8u && curr_local_type == curr_operand_stack_value_type::f64 && next_op == wasm1_code::f64_store))
+                    {
+                        conbine_pending.kind = conbine_pending_kind::local_get_const_i64_add_localget;
+                        conbine_pending.vt = curr_local_type;
+                        conbine_pending.off2 = local_off;
+                        break;
+                    }
+                }
+            }
+# endif
+            flush_conbine_pending();
+            conbine_pending.kind = conbine_pending_kind::local_get;
+            conbine_pending.vt = curr_local_type;
+            conbine_pending.off1 = local_off;
+            break;
+        }
+        case conbine_pending_kind::local_get_const_i64_add_localget:
         {
             flush_conbine_pending();
             conbine_pending.kind = conbine_pending_kind::local_get;
@@ -2907,6 +2979,7 @@ case wasm1_code::local_set:
     }
 
     initialized_locals.initialize(local_index, local_initially_initialized(local_index));
+    if(local_index == mte_status_eqz_local) { mte_status_eqz_local = UINT32_MAX; }
 
     // `local.tee` emits both a store and a logical push of the same value, so all fused helpers need
     // the destination offset while preserving the operand-stack value model.
@@ -3651,6 +3724,7 @@ case wasm1_code::local_tee:
     }
 
     initialized_locals.initialize(local_index, local_initially_initialized(local_index));
+    if(local_index == mte_status_eqz_local) { mte_status_eqz_local = UINT32_MAX; }
     // local.tee has result type t, even when its input was Unknown. Pop/push
     // through the helpers so changing the placeholder i32 to i64/v128 also
     // updates operand_stack_bytes; mutating only the tag corrupts accounting.

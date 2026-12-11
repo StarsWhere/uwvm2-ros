@@ -322,26 +322,31 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
             { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }
             auto const new_path_begin_span{::uwvm2::imported::wasi::wasip1::memory::checked_span_unlocked(memory,new_path_ptrsz,new_path_len)};
             if(!new_path_begin_span) { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }
+            if(!::uwvm2::imported::wasi::wasip1::func::check_wasip1_memory_bounds_wasm64_unlocked(memory, old_path_ptrsz, old_path_len))
+            { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }
+            auto const old_path_begin_span{::uwvm2::imported::wasi::wasip1::memory::checked_span_unlocked(memory,old_path_ptrsz,old_path_len)};
+            if(!old_path_begin_span) { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+            if(new_path_len > 4096u || old_path_len > 4096u) [[unlikely]]
+            { return ::uwvm2::imported::wasi::wasip1::abi::errno_wasm64_t::enametoolong; }
+#endif
             new_path.resize(static_cast<::std::size_t>(new_path_len));
             if(!::uwvm2::imported::wasi::wasip1::memory::copy_guest_bytes_unlocked<false>(
                 memory,new_path_ptrsz,new_path.data(),new_path.size()))
             { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }
 
-            if(!::uwvm2::imported::wasi::wasip1::func::check_wasip1_memory_bounds_wasm64_unlocked(memory, old_path_ptrsz, old_path_len))
-            { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }
-            auto const old_path_begin_span{::uwvm2::imported::wasi::wasip1::memory::checked_span_unlocked(memory,old_path_ptrsz,old_path_len)};
-            if(!old_path_begin_span) { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }
             old_path.resize(static_cast<::std::size_t>(old_path_len));
             if(!::uwvm2::imported::wasi::wasip1::memory::copy_guest_bytes_unlocked<false>(
                 memory,old_path_ptrsz,old_path.data(),old_path.size()))
             { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::efault; }
         }
 
-        // symlink allow empty old_path, no necessary to check
-        // The old path only requires UTF-8 checksum verification and internal null character checks, without any parsing, absolute path validation, or
-        // out-of-bounds checks. When opening symlinks, parsing is handled by the opening function.
-
         if(new_path.empty()) [[unlikely]] { return ::uwvm2::imported::wasi::wasip1::abi::errno_wasm64_t::einval; }
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+        if(old_path.empty()) [[unlikely]] { return ::uwvm2::imported::wasi::wasip1::abi::errno_wasm64_t::einval; }
+#endif
+        if(!old_path.empty() && old_path.front_unchecked() == u8'/') [[unlikely]]
+        { return ::uwvm2::imported::wasi::wasip1::abi::errno_wasm64_t::enotcapable; }
 
         // WASI does not guarantee that strings are null-terminated, so you must check for zero characters in the middle and construct one yourself.
         if(!env.disable_utf8_check) [[likely]]
@@ -435,6 +440,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
                     case ::uwvm2::imported::wasi::wasip1::func::dir_type_e::next:
                     {
                         auto const& next_name{split_curr->next_name};
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+                        {
+                            auto const old_split{::uwvm2::imported::wasi::wasip1::func::split_posix_path(
+                                ::uwvm2::utils::container::u8string_view{old_path.data(), old_path.size()})};
+                            if(old_split.is_absolute) [[unlikely]]
+                            { return ::uwvm2::imported::wasi::wasip1::abi::errno_wasm64_t::enotcapable; }
+                            ::std::size_t symlink_depth{path_stack.size()};
+                            for(auto const& seg : old_split.res)
+                            {
+                                if(seg.dir_type == ::uwvm2::imported::wasi::wasip1::func::dir_type_e::prev)
+                                {
+                                    if(symlink_depth == 0uz) [[unlikely]]
+                                    { return ::uwvm2::imported::wasi::wasip1::abi::errno_wasm64_t::enotcapable; }
+                                    --symlink_depth;
+                                }
+                                else if(seg.dir_type == ::uwvm2::imported::wasi::wasip1::func::dir_type_e::next)
+                                {
+                                    ++symlink_depth;
+                                }
+                            }
+                        }
+#endif
 
                         if(path_stack.empty())
                         {
@@ -509,19 +536,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
 
                         if(path_stack.empty())
                         {
-# ifdef UWVM_CPP_EXCEPTIONS
-                            try
-# endif
-                            {
-                                // readlinkat is symlink_nofollow
-                                symlink_symbol = ::fast_io::native_readlinkat<char8_t>(at(curr_fd_native_file), next_name);
-                                is_symlink = true;
-                            }
-# ifdef UWVM_CPP_EXCEPTIONS
-                            catch(::fast_io::error e)
-                            {
-                            }
-# endif
+                                is_symlink = ::uwvm2::imported::wasi::wasip1::func::try_read_symlink_at(curr_fd_native_file, next_name, symlink_symbol);
 
                             if(is_symlink)
                             {
@@ -598,19 +613,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
                         }
                         else
                         {
-# ifdef UWVM_CPP_EXCEPTIONS
-                            try
-# endif
-                            {
-                                // readlinkat is symlink_nofollow
-                                symlink_symbol = ::fast_io::native_readlinkat<char8_t>(at(path_stack.back_unchecked()), next_name);
-                                is_symlink = true;
-                            }
-# ifdef UWVM_CPP_EXCEPTIONS
-                            catch(::fast_io::error e)
-                            {
-                            }
-# endif
+                                is_symlink = ::uwvm2::imported::wasi::wasip1::func::try_read_symlink_at(path_stack.back_unchecked(), next_name, symlink_symbol);
 
                             if(is_symlink)
                             {

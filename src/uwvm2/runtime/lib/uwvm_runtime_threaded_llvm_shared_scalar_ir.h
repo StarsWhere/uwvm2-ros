@@ -1,5 +1,5 @@
 // ThreadedLlvmChild member fragment, also used by the native scalar IR regression.
-        struct shared_scalar_shape { unsigned address_bits{},result_bits{},bytes{};bool sign{},store{}; };
+        struct shared_scalar_shape { unsigned address_bits{},result_bits{},bytes{};bool sign{},store{};unsigned simd_op{}; };
         struct serial_checked_scalar_memory
         {
             ::std::uintptr_t data{},tags{},length{};

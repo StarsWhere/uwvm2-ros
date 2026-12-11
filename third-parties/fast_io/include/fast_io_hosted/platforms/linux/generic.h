@@ -26,6 +26,11 @@ static_assert(::std::is_convertible_v<decltype(&::syscall), native_signature>,
 extern long sdk_syscall(long, ...) noexcept __asm__("syscall");
 }
 
+/**
+ * @brief Issues a Linux syscall through the generic libc entry and restores the raw kernel error convention.
+ * @details Architecture-specific entry points return negative errno directly. libc's syscall sets errno and
+ * returns -1 instead. Normalize it here so ENOSYS triggers the same runtime fallback on every architecture.
+ */
 template <::std::size_t syscall_number, ::std::signed_integral return_value_type, typename... Args>
 	requires(::std::is_trivially_copyable_v<Args> && ...)
 inline return_value_type system_call(Args... args) noexcept
@@ -51,12 +56,13 @@ inline return_value_type system_call(Args... args) noexcept
 	return static_cast<return_value_type>(result);
 }
 
+/** @brief Rejects an exact inline syscall only when a caller instantiates it on this architecture. */
 template <::std::uint_least64_t syscall_number, ::std::signed_integral return_value_type>
 	requires(1 < sizeof(return_value_type))
 [[__gnu__::__always_inline__]]
 inline return_value_type inline_syscall(auto, auto) noexcept
 {
-	static_assert(false, "force inline for generic syscall is not supported");
+	static_assert(sizeof(return_value_type) == 0, "force inline for generic syscall is not supported");
 }
 
 template <::std::size_t syscall_number>

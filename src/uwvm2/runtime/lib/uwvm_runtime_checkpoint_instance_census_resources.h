@@ -335,7 +335,7 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
     auto const& provider{state.actual.modules[provider_owner]};
     ::uwvm2::uwvm::runtime::full::builtin_checkpoint_function_data binding{};
     if(!provider.source->actual_checkpoint_builtin_function(static_cast<::std::size_t>(provider.id),epoch,provider.module,provider_index,binding) ||
-        binding.function_index >= 128u || binding.parameter_count > 16u || binding.result_count > 16u ||
+        binding.function_index >= (binding.ros_family==9u?256u:(binding.ros_family?64u:128u)) || binding.parameter_count > 16u || binding.result_count > 16u ||
         actual.import_type_ptr == nullptr)
     { (void)state.fail(census_error::unavailable_capability); return 0u; }
     // Complete original/owned-rewrite import declaration preflight ran BEFORE
@@ -368,14 +368,18 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
     // [fixed private108-byte owner] end
     // [safe] exact owner extent BEFORE one-past; output never outlives owner.
     ::fast_io::basic_obuffer_view<unsigned char> output{bytes.data(),bytes.data()+bytes.size()};
-    auto const magic=binding.ros_family?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
-        ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'};
+    auto const is_rosv2{binding.ros_family==9u};
+    auto const binding_kind{is_rosv2?cp::builtin_ros_v2_binding_kind:(binding.ros_family?cp::builtin_ros_v1_binding_kind:cp::builtin_wasip1_binding_kind)};
+    auto const binding_rev{is_rosv2?1u:(binding.ros_family?binding.ros_family:1u)};
+    auto const magic=is_rosv2?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','2','B','0','1'}:
+        (binding.ros_family?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
+        ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'});
     // [owned12-byte magic] end
     // [safe] exact array extent BEFORE one-past; the bounded byte stream keeps
     // its unsigned-character type, and no text transcoding changes this format.
     ::fast_io::operations::write_all(output,magic.data(),magic.data()+magic.size());
     ::fast_io::io::print(output,::fast_io::mnp::le_put<64u>(binding.function_index),
-        ::fast_io::mnp::le_put<64u>(::std::uint64_t{binding.ros_family?binding.ros_family:1u}));
+        ::fast_io::mnp::le_put<64u>(::std::uint64_t{binding_rev}));
     // Header is12+8+8=28bytes; actual knowninterface hash is fixed32bytes.
     // [owned108 ... committed28][32 digest bytes] end
     // [safe] exact fixed extents BEFORE deriving endpoints/copying/advancing.
@@ -394,8 +398,7 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
     if(resource == 0u || function == 0u) { return 0u; }
     // Reacquire after BOTH allocations: no object reference survives growth.
     auto* adapter{state.object(resource)}; adapter->flags=3u;
-    adapter->words={binding.ros_family?cp::builtin_ros_v1_binding_kind:cp::builtin_wasip1_binding_kind,
-        binding.ros_family?binding.ros_family:1u,binding.function_index+1u,0u,0u,0u,0u,0u};
+    adapter->words={binding_kind,binding_rev,binding.function_index+1u,0u,0u,0u,0u,0u};
     adapter->bytes.resize(bytes.size());
     ::fast_io::freestanding::my_memcpy(adapter->bytes.data(),bytes.data(),bytes.size());
     if(!cp::state_details::valid_builtin_binding(*adapter)) { (void)state.fail(census_error::invalid_shape); return 0u; }

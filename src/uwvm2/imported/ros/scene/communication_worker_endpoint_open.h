@@ -231,6 +231,11 @@ namespace uwvm2::imported::ros::scene::communication_worker
          * native endpoint identity; it is zero when no mutation was settled.
          */
         error pump(handle* completed=nullptr)noexcept
+        {return advance(completed,true);}
+        /** @brief Settle this binding after the pair supervisor advanced its shared RPCs. */
+        error settle_ready()noexcept{return advance(nullptr,false);}
+    private:
+        error advance(handle* completed,bool pump_family)noexcept
         {
             if(completed)*completed=0;
             if(!ready())return error::denied;
@@ -238,7 +243,8 @@ namespace uwvm2::imported::ros::scene::communication_worker
             // Keep the small released draft for failed-copy replay. A later
             // accepted creation replaces it; its counted parent is already free.
             if(released){topic.reset();service.reset();released=false;return error::ok;}
-            auto status=family==kind::topic?factory->pump_topics():factory->pump_services();
+            auto status=error::again;
+            if(pump_family)status=family==kind::topic?factory->pump_topics():factory->pump_services();
             auto settled=settle(completed);
             auto cleaned=reconcile();
             if(settled!=error::ok&&settled!=error::again&&settled!=error::busy)return settled;

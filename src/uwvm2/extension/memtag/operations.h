@@ -162,6 +162,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             result.access = {.error = access_error::out_of_bounds, .address = address};
             return result;
         }
+        bool hardware_zeroed{};
         if constexpr(Enabled)
         {
             result.access = shadow.bounds(input, 0u, bytes);
@@ -172,10 +173,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::extension::memtag
             { result.value = shadow.with_tag(input, static_cast<Address>(random_tag())); }
             else if(operation == opcode::hintstore || operation == opcode::hintstorez)
             { result.value = shadow.with_tag(input, static_cast<Address>(shadow.pointer_tag(arguments[2]) + arguments[3])); }
-            result.access = shadow.store(result.value, bytes);
+            result.access = shadow.store_with_zero(result.value, bytes, descriptor->zeroes_memory, hardware_zeroed);
             if(!result.access) { result.error = operation_error::memory_access; return result; }
         }
-        if(descriptor->zeroes_memory && bytes != 0u)
+        if(descriptor->zeroes_memory && bytes != 0u && !hardware_zeroed)
         {
             auto const start{static_cast<::std::size_t>(address)};
             auto const size{static_cast<::std::size_t>(bytes)};

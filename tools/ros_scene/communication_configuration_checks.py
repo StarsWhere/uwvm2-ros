@@ -24,8 +24,17 @@ def sha(path):
     with Path(path).open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
 
 def guard():
-    assert Path('/proc/self/cgroup').read_text().strip()=='0::/'+str(GROUP.relative_to('/sys/fs/cgroup'))
-    assert (GROUP/'memory.max').read_text().strip()=='68719476736' and (GROUP/'memory.swap.max').read_text().strip()=='0'
+    global GROUP
+    rel=Path('/proc/self/cgroup').read_text().strip()
+    assert rel.startswith('0::/')
+    cur=Path('/sys/fs/cgroup')/rel[4:]
+    base=Path('/sys/fs/cgroup')
+    while cur!=base and cur.is_relative_to(base):
+        m,s=cur/'memory.max',cur/'memory.swap.max'
+        if m.is_file() and s.is_file() and m.read_text().strip()=='68719476736' and s.read_text().strip()=='0':
+            GROUP=cur;return
+        cur=cur.parent
+    raise AssertionError('must run inside 64 GiB zero-swap cgroup (wrosvendor.slice)')
 
 def main():
     global ROOT
@@ -38,7 +47,10 @@ def main():
     args=parser.parse_args();guard()
     if args.repository_root:ROOT=args.repository_root.resolve()
     source_root=args.source_root.resolve() if args.source_root else ROOT
-    out=args.output.resolve();assert out.is_relative_to((ROOT.parent/'uwvm2-ros-sdk/.tmp').resolve());out.mkdir(parents=True,exist_ok=False)
+    out=args.output.resolve()
+    valid_bases=((ROOT/'.tmp').resolve(),(ROOT.parent/'uwvm2-ros-sdk/.tmp').resolve(),(ROOT.parent/'uwvm2-ros-sdk-v2-new/.tmp').resolve())
+    assert any(out.is_relative_to(b) for b in valid_bases)
+    out.mkdir(parents=True,exist_ok=False)
     allocation=args.allocation
     snapshot=out/'source';source=Path('test/0084.ros-runtime/communication_configuration.cpp')
     variants=[('clang-sanitized','/usr/bin/clang++-22',['-fsanitize=address,undefined','-fno-omit-frame-pointer']),('gcc13','/usr/bin/g++-13',[])]

@@ -1591,6 +1591,25 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::lib
     extern "C++" bool preload_memory_range_host_api(::std::size_t memory_index, ::std::uint_least64_t offset, ::std::size_t size) noexcept;
     extern "C++" bool preload_memory_read_host_api(::std::size_t memory_index, ::std::uint_least64_t offset, void* destination, ::std::size_t size) noexcept;
     extern "C++" bool preload_memory_write_host_api(::std::size_t memory_index, ::std::uint_least64_t offset, void const* source, ::std::size_t size) noexcept;
+
+    // Host-only checked carrier for synchronous ROSv2 records. Offsets are
+    // guest addresses. No view or authority lease survives any of these calls.
+    struct rosv2_memory_span
+    {
+        ::std::uint64_t offset{};
+        ::std::size_t size{};
+    };
+    extern "C++" bool rosv2_validate_record_host_api(::std::size_t memory_index, rosv2_memory_span request,
+        rosv2_memory_span output, ::std::uint64_t length_offset, bool disjoint_request_output) noexcept;
+    // Validate all three ranges before copying the request into host-owned storage.
+    extern "C++" bool rosv2_read_record_host_api(::std::size_t memory_index, rosv2_memory_span request,
+        rosv2_memory_span output, ::std::uint64_t length_offset, void* destination) noexcept;
+    extern "C++" bool rosv2_memory_read_host_api(::std::size_t memory_index, ::std::uint64_t offset, void* destination, ::std::size_t size) noexcept;
+    extern "C++" bool rosv2_memory_write_host_api(::std::size_t memory_index, ::std::uint64_t offset, void const* source, ::std::size_t size) noexcept;
+    // Publish the eight-byte little-endian length before the optional payload.
+    extern "C++" bool rosv2_memory_write_result_host_api(::std::size_t memory_index, ::std::uint64_t length_offset,
+        ::std::uint64_t output_offset, void const* source, ::std::size_t size) noexcept;
+
     class ros_exchange_memory_access;
     using ros_exchange_memory_callback = ::std::uint32_t (*)(void*,ros_exchange_memory_access&) noexcept;
     /** @brief Authenticate one ROSv2 carrier invocation; never cache authority across calls.

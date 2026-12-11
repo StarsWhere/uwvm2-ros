@@ -116,6 +116,7 @@ function createController(vscode, context, sessions) {
     model.threaded = false; model.restoreEnvironment = "current"; model.replayCursor = "0";
     model.historyReply = undefined; model.recordingReply = undefined;
     model.hostInterfaces = undefined;
+    model.lastRegisterStop = undefined; model.lastRegisterValues = undefined; model.prevRegisterValues = undefined;
     navigationBinding(model, session, inherited);
   }
   function current(model, session, epoch) {
@@ -330,13 +331,10 @@ function createController(vscode, context, sessions) {
           throw new Error("The VM did not report an immutable dump policy.");
         model.dumpPolicy = policy;
         if (!policy.allowed.includes(model.dumpDisclosure)) model.dumpDisclosure = policy.effective;
-        // The adapter retains an uncertain restore after a transport timeout.
-        // Rebinding this panel must recover its continuation action without
-        // resurrecting any values or stop IDs from the retired world.
         if (before.restorePending === true) model.restoreReply = {pending: true, text: before.text};
         else if (model.restoreReply?.pending) model.restoreReply = undefined;
         model.threaded = before.threaded === true;
-        if(model.threaded)model.restoreEnvironment="replay";
+        if (model.threaded) model.restoreEnvironment = "replay";
         model.data = before.details || {Permissions: model.permission, Status: before.text};
         model.stopId = stopFrom(before) || (model.threaded && before.details?.State === "exited" ? "0" : undefined);
         model.running = !model.stopId && before.details?.State === "running";
@@ -375,7 +373,26 @@ function createController(vscode, context, sessions) {
       }
       let data;
       if (model.kind === "memory") data = await memoryInfo(model, session, stop, epoch);
-      else if (model.kind === "registers") data = await registers(session);
+      else if (model.kind === "registers") {
+        data = await registers(session);
+        if (model.lastRegisterStop && model.lastRegisterStop !== stop && model.lastRegisterValues) {
+          model.prevRegisterValues = model.lastRegisterValues;
+        }
+        const prev = model.prevRegisterValues;
+        const currentMap = new Map();
+        data.variables = data.variables.map(row => {
+          currentMap.set(row.name, row.value);
+          const previousValue = prev ? prev.get(row.name) : undefined;
+          const changed = previousValue !== undefined && previousValue !== row.value && row.value !== "<unavailable>";
+          return {...row, ...(changed ? {changed: true, previousValue} : {})};
+        });
+        model.lastRegisterStop = stop;
+        model.lastRegisterValues = currentMap;
+        try {
+          const snap = await session.customRequest("uwvm/boundarySnapshot", {ifStop: stop});
+          if (snap?.valid) data.boundary = snap;
+        } catch (_) {}
+      }
       else if (model.kind === "watch") {
         data = {}; model.watchRows = watchRows; model.watchChildren = {};
         for (const row of watchRows) {
@@ -391,7 +408,7 @@ function createController(vscode, context, sessions) {
         const module = Number(model.module);
         data = {policy: await groupRequest(session, "uwvm/wasip1Policy", {moduleId: module, start: model.policyPage, count: 64}),
           environment: model.wasiGroup === "calls" ? await groupRequest(session, "uwvm/hostTrace", {family: "wasip1", after: String(model.page), count: 8}) :
-            model.wasiGroup === "policy" ? undefined :
+            (model.wasiGroup === "policy" || model.wasiGroup === "checkpoints") ? undefined :
             await groupRequest(session, "uwvm/wasip1State", {selection: model.wasiGroup, moduleId: module, start: model.page, count: 32})};
       } else if (model.kind === "wasithread") {
         data = {internal: await session.customRequest("uwvm/wasithreadState", {
@@ -437,6 +454,8 @@ function createController(vscode, context, sessions) {
           model.error = ""; model.showStale = !!model.data; model.running = false;
           model.notice = "Assembly stop: this view needs a cooperative Wasm or source stop. " +
             (model.data ? "Showing a read-only copy from stop " + model.lastStopId + "; it is not live." : "No snapshot is available for this selection.");
+        } else if (model.kind === "registers" && /Registers require a native instruction stop/.test(text)) {
+          model.error = ""; model.data = undefined; model.retired = false; model.running = false; model.showStale = false;
         } else {
           model.error = text;
           if (!quiet) model.data = undefined; else model.showStale = true;
@@ -514,6 +533,72 @@ function createController(vscode, context, sessions) {
         return;
       }
       if (value.action === "mem-read") { await readPages(model, value); return; }
+      if (value.action === "mem-search" && model.kind === "memory") {
+        const session = sessionFor(model), stop = model.stopId;
+        if (!stop || model.retired || !model.data || !["full", "read-only"].includes(model.permission))
+          throw new Error("Pause at a cooperative stop before searching linear memory.");
+        const searchSeq = (model.searchSeq = (model.searchSeq || 0) + 1);
+        const raw = String(value.query || "").trim(), mode = String(value.mode || "text");
+        if (!raw) { post(model, {action: "mem-search-results", stopId: stop, matches: [], truncated: false}); return; }
+        let needle;
+        if (mode === "hex") {
+          const clean = raw.replace(/^0x/i, "").replace(/[\s_]/g, "");
+          if (!clean || clean.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(clean)) throw new Error("Enter complete hexadecimal byte pairs (e.g. 48 65 6c 6c 6f).");
+          needle = Buffer.from(clean, "hex");
+        } else if (mode === "i32" || mode === "u32") {
+          needle = Buffer.alloc(4);
+          const n = BigInt(raw);
+          if (mode === "i32") needle.writeInt32LE(Number(BigInt.asIntN(32, n)), 0);
+          else needle.writeUInt32LE(Number(BigInt.asUintN(32, n)), 0);
+        } else if (mode === "i64") {
+          needle = Buffer.alloc(8);
+          needle.writeBigInt64LE(BigInt.asIntN(64, BigInt(raw)), 0);
+        } else {
+          needle = Buffer.from(raw, "utf8");
+        }
+        if (!needle.length || needle.length > 128) throw new Error("Search pattern must be 1..128 bytes.");
+        const totalSize = BigInt(model.data.memoryBytes), scanLimit = totalSize < 1048576n ? totalSize : 1048576n;
+        const selected = model.selector, matches = [];
+        let tail = Buffer.alloc(0), tailStart = 0n, scanned = 0n;
+        while (scanned < scanLimit && matches.length < 64) {
+          const count = Number(scanLimit - scanned < 65536n ? scanLimit - scanned : 65536n);
+          const reply = await session.customRequest("readMemory", {
+            memoryReference: `wasm-memory:${selected.module}:${selected.memory}:${scanned}`,
+            offset: 0, count
+          });
+          if (model.disposed || model.searchSeq !== searchSeq || model.stopId !== stop || !reply || typeof reply.data !== "string") return;
+          const chunk = Buffer.from(reply.data, "base64");
+          const windowBuf = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+          const windowBase = tail.length ? tailStart : scanned;
+          let idx = 0;
+          while (matches.length < 64 && (idx = windowBuf.indexOf(needle, idx)) !== -1) {
+            matches.push({offset: (windowBase + BigInt(idx)).toString(), length: needle.length});
+            idx += 1;
+          }
+          const keep = Math.min(windowBuf.length, Math.max(0, needle.length - 1));
+          tail = keep > 0 ? windowBuf.subarray(windowBuf.length - keep) : Buffer.alloc(0);
+          tailStart = scanned + BigInt(chunk.length) - BigInt(tail.length);
+          scanned += BigInt(count);
+        }
+        const checkAfter = await session.customRequest("uwvm/diagnostics", {});
+        if (model.disposed || model.searchSeq !== searchSeq || stopFrom(checkAfter) !== stop) return;
+        post(model, {action: "mem-search-results", stopId: stop, matches, length: needle.length, truncated: scanned < totalSize || matches.length >= 64});
+        return;
+      }
+      if (value.action === "capture-native" && model.kind === "registers") {
+        if (model.busy) return;
+        const session = sessionFor(model);
+        if (model.permission !== "full") throw new Error("Capturing a JIT instruction requires full debugger permission.");
+        model.busy = true; render(model);
+        try {
+          const pos = await session.customRequest("uwvm/positions", {});
+          if (pos?.state === "stopped" && pos.stopId && !pos.native) {
+            await session.customRequest("uwvm/nativeEntry", {ifStop: pos.stopId});
+          }
+        } finally { model.busy = false; }
+        await refresh(model);
+        return;
+      }
       if (value.action === "mem-view" && model.kind === "memory") {
         if (typeof value.offset === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value.offset) && BigInt(value.offset) < (1n << 64n)) model.selector = {...model.selector, offset: value.offset};
         return;
@@ -594,9 +679,12 @@ function createController(vscode, context, sessions) {
             const result = await session.customRequest("uwvm/breakpointCallbacks", {id, start}); current(model, session, epoch);
             model.callbackPages ??= {}; model.callbackPages[id] = result;
           } else if (value.action === "breakpoint-create") {
-            const fields = value.fields || {};
-            await session.customRequest("uwvm/breakpointCreate", {module: fields.module, function: fields.function, offset: fields.offset,
-              temporary: fields.temporary === "on" || fields.temporary === true});
+            const fields = value.fields || {}, level = fields.level || "wasm";
+            await session.customRequest("uwvm/breakpointCreate", {
+              level, module: fields.module, function: fields.function, offset: fields.offset,
+              file: fields.file, line: fields.line,
+              temporary: fields.temporary === "on" || fields.temporary === true
+            });
           } else {
             const action = {"breakpoint-condition": "condition", "breakpoint-ignore": "ignore", "breakpoint-set-callbacks": "callbacks"}[value.action];
             await session.customRequest("uwvm/breakpointControl", {id, action, value: value.fields?.value || "", mode: value.fields?.mode || "replace"});
@@ -605,13 +693,32 @@ function createController(vscode, context, sessions) {
         } finally { model.busy = false; render(model); }
         if (!reading) await refresh(model); return;
       }
+      if (model.kind === "breakpoints" && value.action === "breakpoint-batch") {
+        if (model.permission !== "full" || model.retired || model.busy) throw new Error("A current full-permission stop is required to change breakpoints.");
+        const batchAction = value.batchAction;
+        if (!["enable", "disable", "delete"].includes(batchAction)) throw new Error("Unknown batch breakpoint action.");
+        const session = sessionFor(model), rows = Array.isArray(model.data?.rows) ? model.data.rows : [];
+        model.busy = true; render(model);
+        try {
+          for (const row of rows) {
+            if (batchAction === "enable" && row.enabled) continue;
+            if (batchAction === "disable" && !row.enabled) continue;
+            await session.customRequest("uwvm/breakpointControl", {id: Number(row.id), action: batchAction});
+          }
+          model.message = "Batch breakpoint update acknowledged (" + batchAction + ").";
+        } finally { model.busy = false; }
+        await refresh(model); return;
+      }
       if (model.kind === "breakpoints" && ["breakpoint-toggle", "breakpoint-delete"].includes(value.action)) {
         if (model.permission !== "full" || model.retired || model.busy) throw new Error("A current full-permission stop is required to change breakpoints.");
         const id = Number(value.id);
         if (!Number.isSafeInteger(id) || !model.data?.rows?.some(row => row.id === id)) throw new Error("The breakpoint is no longer in this view.");
         const action = value.action === "breakpoint-delete" ? "delete" : value.nextState;
         if (!["enable", "disable", "delete"].includes(action)) throw new Error("Unknown breakpoint action");
-        await sessionFor(model).customRequest("uwvm/breakpointControl", {id, action}); await refresh(model); return;
+        model.busy = true; render(model);
+        try { await sessionFor(model).customRequest("uwvm/breakpointControl", {id, action}); }
+        finally { model.busy = false; }
+        await refresh(model); return;
       }
       if (value.action === "diagnostics") { await vscode.commands.executeCommand("uwvm.showDiagnostics"); return; }
       if (model.kind === "diagnostics" && value.action === "dump-disclosure") {
@@ -622,6 +729,7 @@ function createController(vscode, context, sessions) {
         render(model); return;
       }
       if (model.kind === "diagnostics" && value.action === "browse-dump") {
+        if (model.picking) return;
         const session = sessionFor(model); filePicker.requireLocal(await filePicker.localSession(session));
         model.picking = true; render(model);
         try {
@@ -630,7 +738,28 @@ function createController(vscode, context, sessions) {
         } finally { model.picking = false; render(model); }
         return;
       }
+      if (model.kind === "diagnostics" && value.action === "browse-record") {
+        if (model.picking) return;
+        const session = sessionFor(model); filePicker.requireLocal(await filePicker.localSession(session));
+        model.picking = true; render(model);
+        try {
+          const picked = await filePicker.pick(vscode, {title: "Execution recording on VM host", value: value.fields?.recordPath || model.recordPath || model.dumpPath, save: true});
+          if (picked !== undefined && !model.disposed) model.recordPath = picked;
+        } finally { model.picking = false; render(model); }
+        return;
+      }
+      if (model.kind === "diagnostics" && value.action === "browse-history") {
+        if (model.picking) return;
+        const session = sessionFor(model); filePicker.requireLocal(await filePicker.localSession(session));
+        model.picking = true; render(model);
+        try {
+          const picked = await filePicker.pick(vscode, {title: "Saved history snapshot on VM host", value: value.fields?.historyPath || model.historyPath, save: false});
+          if (picked !== undefined && !model.disposed && model.sessionId === session.id) model.historyPath = picked;
+        } finally { model.picking = false; render(model); }
+        return;
+      }
       if (model.kind === "diagnostics" && value.action === "browse-restore") {
+        if (model.picking) return;
         const session = sessionFor(model); filePicker.requireLocal(await filePicker.localSession(session));
         model.picking = true; render(model);
         try {
@@ -709,13 +838,23 @@ function createController(vscode, context, sessions) {
         const args = {action};
         if (action !== "status") args.stopId = model.stopId;
         if (action === "save") {
-          if (!value.fields?.path) throw new Error("Choose the recording output path in Save Wasm dump first.");
-          args.path = value.fields.path; model.dumpPath = args.path;
+          const outPath = value.fields?.path || model.recordPath || model.dumpPath;
+          if (!outPath) throw new Error("Choose an output file path on the VM host before saving a recording.");
+          args.path = outPath; model.recordPath = outPath;
         }
         const pending = {}; model.recordingPending = pending; model.busy = true; model.error = ""; render(model);
         const owns = () => !model.disposed && model.recordingPending === pending && model.epoch === epoch &&
           model.sessionId === session.id && sessions.get(session.id) === session;
-        try { const reply = await session.customRequest("uwvm/recordSnapshot", args); if (owns()) model.recordingReply = reply; }
+        try {
+          const reply = await session.customRequest("uwvm/recordSnapshot", args);
+          if (owns()) {
+            model.recordingReply = reply;
+            if (action === "save" && args.path) {
+              if (!model.restorePath) model.restorePath = args.path;
+              if (!model.historyPath) model.historyPath = args.path;
+            }
+          }
+        }
         catch (error) { if (owns()) throw error; }
         finally { if (model.recordingPending === pending) {
           model.recordingPending = undefined; model.busy = false; render(model);
@@ -813,6 +952,51 @@ function createController(vscode, context, sessions) {
       if (value.action === "wasi-group" && Object.hasOwn(modelAPI.WASI_GROUPS, value.group)) {
         model.wasiGroup = value.group; model.page = 0; model.groupHistory = []; model.payloadSelector = undefined; await refresh(model); return;
       }
+      if (model.kind === "wasip1" && value.action === "browse-wasi-checkpoint") {
+        if (model.picking) return;
+        const session = sessionFor(model); filePicker.requireLocal(await filePicker.localSession(session));
+        model.picking = true; render(model);
+        try {
+          const picked = await filePicker.pick(vscode, {title: "Portable WASIp1 checkpoint on VM host", value: value.fields?.checkpointPath || model.checkpointPath, save: value.save !== false});
+          if (picked !== undefined && !model.disposed && model.sessionId === session.id) model.checkpointPath = picked;
+        } finally { model.picking = false; render(model); }
+        return;
+      }
+      if (model.kind === "wasip1" && value.action === "wasi-checkpoint") {
+        if (model.permission !== "full" || model.busy || model.retired || !model.stopId)
+          throw new Error("WASIp1 checkpoints require a current full-permission cooperative stop.");
+        const session = sessionFor(model), f = value.fields || {}, op = f.operation;
+        if (!["saveCheckpoint", "restoreCheckpoint", "dropCheckpoint", "exportPortableCheckpoint", "importPortableCheckpoint"].includes(op))
+          throw new Error("Unknown WASIp1 checkpoint operation.");
+        const req = {moduleId: Number(model.module), operation: op, stopId: Number(model.stopId)};
+        if (["saveCheckpoint", "restoreCheckpoint", "dropCheckpoint"].includes(op)) {
+          const slot = Number(f.slot);
+          if (!Number.isInteger(slot) || slot < 0 || slot > 7) throw new Error("Select checkpoint slot 0..7.");
+          req.slot = slot;
+          if (op === "restoreCheckpoint") {
+            if (!["bindings", "strict"].includes(f.resourceMode)) throw new Error("Choose bindings or strict resource restore mode.");
+            req.resourceMode = f.resourceMode;
+          }
+        } else {
+          const cpPath = String(f.checkpointPath || model.checkpointPath || "").trim();
+          if (!cpPath.startsWith("/")) throw new Error("Enter an absolute checkpoint path on the VM host.");
+          model.checkpointPath = cpPath; req.path = cpPath;
+          if (op === "importPortableCheckpoint" && typeof f.bindings === "string" && f.bindings.trim()) {
+            req.bindings = f.bindings.trim().split(/[,\n]/).map(item => {
+              const m = /^\s*(0|[1-9][0-9]*)\s*[:=]\s*(0|[1-9][0-9]*)\s*$/.exec(item);
+              if (!m) throw new Error("Portable import bindings use resource=descriptor (e.g. 0=3).");
+              return {resource: Number(m[1]), descriptor: Number(m[2])};
+            });
+          }
+        }
+        model.busy = true; model.error = ""; render(model);
+        try {
+          const reply = await session.customRequest("uwvm/wasip1Edit", req);
+          model.checkpointResult = reply;
+          model.message = "WASIp1 checkpoint (" + op + ") acknowledged.";
+        } finally { model.busy = false; }
+        await refresh(model); return;
+      }
       if (value.action === "thread-group" && model.kind === "wasithread" && ["policy", "members"].includes(value.group)) {
         model.threadGroup = value.group; model.page = 0; model.groupHistory = []; await refresh(model); return;
       }
@@ -887,16 +1071,18 @@ function createController(vscode, context, sessions) {
     if (inherited) Object.assign(model, initial, {selector: {...initial.selector}});
     model.busy = !!model.sessionId; render(model); model.busy = false;
     model.navigation?.visit(coordinates(model));
-    if (history) dispose(history.subscribe(() => post(model, {action: "navigation", ...history.state(sessions.get(model.sessionId))})));
+    const historySub = history ? history.subscribe(() => post(model, {action: "navigation", ...history.state(sessions.get(model.sessionId))})) : undefined;
+    if (historySub) dispose(historySub);
     panel.iconPath = new vscode.ThemeIcon(modelAPI.KIND_ICONS[kind]);
     dispose(panel); dispose(panel.webview.onDidReceiveMessage(value => void message(model, value)));
-    dispose(panel.onDidDispose(() => { model.disposed = true; model.epoch++; panels.delete(id); }));
+    dispose(panel.onDidDispose(() => { model.disposed = true; model.epoch++; panels.delete(id); historySub?.dispose(); }));
     dispose(panel.onDidChangeViewState(() => {
       if (panel.active && !model.disposed) model.navigation?.visit(coordinates(model));
       if (panel.visible && model.refreshWhenVisible && !model.busy && !model.disposed)
         void refresh(model, undefined, undefined, true);
     }));
     if (kind === "registers" && session && !inherited) {
+      model.busy = true;
       try {
         const permission = await session.customRequest("uwvm/permissions", {});
         if (permission.permissions === "full") {
@@ -905,8 +1091,8 @@ function createController(vscode, context, sessions) {
             await session.customRequest("uwvm/nativeEntry", {ifStop: position.stopId});
         }
       } catch (error) {
-        model.error = String(error.message || error); render(model); return panel;
-      }
+        model.busy = false; model.error = String(error.message || error); render(model); return panel;
+      } finally { model.busy = false; }
     }
     await refresh(model, kind === "ros" || kind === "wasip1" ? initial : undefined, kind === "memory" && initial && typeof initial.showTags === "boolean" ? initial.showTags : undefined);
     return panel;
@@ -916,9 +1102,11 @@ function createController(vscode, context, sessions) {
   dispose(vscode.commands.registerCommand("uwvm.writeMemory", async fields => {
     const model = Array.from(panels.values()).find(item => item.kind === "memory" && item.panel.active && !item.disposed);
     if (!model) throw new Error("Focus a memory window before editing bytes.");
+    if (!model.data || !model.stopId || model.retired || model.permission !== "full")
+      throw new Error("Pause at a current full-permission cooperative stop before editing linear memory.");
     if (fields === undefined) {
       const epoch = model.epoch, sessionId = model.sessionId;
-      const value = await vscode.window.showInputBox({prompt: "Hex bytes to write at " + modelAPI.memoryAddress(model.writeOffset || model.selector.offset, model.data.addressBits), placeHolder: "41 42 43 00"});
+      const value = await vscode.window.showInputBox({prompt: "Hex bytes to write at " + modelAPI.memoryAddress(model.writeOffset || model.selector.offset, model.data.addressBits || 32), placeHolder: "41 42 43 00"});
       if (value === undefined) return;
       if (model.disposed || model.epoch !== epoch || model.sessionId !== sessionId) throw new Error("The memory window changed while entering bytes. Refresh before editing.");
       fields = {hex: value, writeOffset: model.writeOffset || model.selector.offset};
@@ -944,10 +1132,10 @@ function createController(vscode, context, sessions) {
             const model = [...panels.values()].find(m => m.sessionId === session.id && m.panel.active && !m.disposed);
             if (model) mutationViews.set(session.id, {model, request: packet.seq, frameId: vscode.debug.activeStackItem?.frameId});
             else mutationViews.delete(session.id);
-          } else if (["continue", "next", "stepIn", "stepOut", "restart", "goto", "uwvm/signedUpdate", "uwvm/restoreSnapshot", "uwvm/threadReplay"].includes(packet.command)) {
+          } else if (["continue", "next", "stepIn", "stepOut", "stepBack", "reverseContinue", "restart", "goto", "uwvm/signedUpdate", "uwvm/restoreSnapshot", "uwvm/threadReplay"].includes(packet.command)) {
             mutationViews.delete(session.id);
           }
-          const changes = ["continue", "next", "stepIn", "stepOut", "pause", "restart", "restartFrame", "goto", "writeMemory", "setVariable", "setExpression", "uwvm/nativeEntry", "uwvm/signedUpdate", "uwvm/restoreSnapshot"];
+          const changes = ["continue", "next", "stepIn", "stepOut", "stepBack", "reverseContinue", "pause", "restart", "restartFrame", "goto", "writeMemory", "setVariable", "setExpression", "uwvm/nativeEntry", "uwvm/signedUpdate", "uwvm/restoreSnapshot"];
           const threadReplay = packet.command === "uwvm/threadReplay" && packet.arguments?.action === "replay";
           if (changes.includes(packet.command) || threadReplay || packet.command === "evaluate" && packet.arguments && packet.arguments.context === "repl") {
             const state = stopState(session); state.failed = false; state.changing.add(packet.seq);

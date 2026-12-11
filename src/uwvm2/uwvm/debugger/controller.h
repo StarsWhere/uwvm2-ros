@@ -295,6 +295,22 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         ::uwvm2::utils::container::std_string host_trace_values{};
     };
 
+    // Detached plain-data display snapshot captured at the enclosing Wasm safe point
+    // immediately before entering native trap ownership. Retains zero live runtime/GC
+    // handles or mutation authority, and is invalidated on any function/owner exit,
+    // relocation, or cooperative resume.
+    struct cooperative_boundary_snapshot
+    {
+        bool valid{};
+        ::std::uint64_t participant{}, module{}, function{}, wasm_offset{}, runtime_epoch{}, function_generation{}, boundary_stop_identifier{};
+        ::std::optional<source_location> source{};
+        wasm_state::view wasm_locals{};
+        wasm_state::view wasm_operands{};
+        ::uwvm2::utils::container::std_vector<source_dwarf::numeric_variable> source_locals{};
+        bool source_locals_available{};
+        wasip1_state::view wasip1_fds{};
+    };
+
     // Exactly one trusted management thread calls command/status methods. Guest
     // observers may call on_safe_point concurrently. Only debug-enabled generated
     // code calls the observer; ordinary execution has no controller/lock/lookup.
@@ -510,6 +526,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         ::std::uint_least64_t native_participant_{};
         ::std::uintptr_t native_pc_{};
         bool native_owned_{}, native_external_parked_{};
+        cooperative_boundary_snapshot last_cooperative_boundary_{};
         stop_reason reason_{stop_reason::requested};
         bool source_statement_stop_{};
         bool first_wasm_instruction_pending_{}; // Host launch request, consumed only by a real observer.
@@ -525,6 +542,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         ::fast_io::native_thread condition_worker_{};
         bool condition_worker_stopping_{};
         ::std::uint64_t condition_resumed_stop_{};
+        ::uwvm2::utils::container::std_vector<::std::byte> active_replay_archive_{};
+        ::std::uint64_t replay_target_instruction_{UINT64_MAX};
+        stop_reason replay_target_reason_{stop_reason::step};
 
 #include "controller_snapshot_history.h"
 #include "controller_snapshot_retained.h"
@@ -862,6 +882,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             if(exited_) { return; }
             source_installation_closed_ = true;
             auto const replay=::uwvm2::runtime::lib::llvm_jit_checkpoint_replay_status_host_api();
+            if(replay.mode==3u && replay_target_instruction_!=UINT64_MAX)
+            {
+                if(replay.instructions>=replay_target_instruction_)
+                {
+                    replay_target_instruction_=UINT64_MAX;
+                    if(!pause_)pause_=request_pause_locked();
+                    cancel_step_locked();step_thread_=0u;reason_=replay_target_reason_;
+                    changed_.notify_all();
+                }
+                return;
+            }
             if(replay.mode>=4u)
             {
 #if (defined(__linux__) && (defined(__x86_64__) || UWVM2_DEBUG_NATIVE_LINUX_SOFTWARE)) || UWVM2_DEBUG_NATIVE_HARDWARE_CONTINUATION
@@ -3276,6 +3307,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             native_pc_ = 0u;
             native_location_ = {}; native_anchor_location_ = {};
             native_code_capture_ = {};
+            last_cooperative_boundary_ = {};
 #if defined(__linux__) && (defined(__x86_64__) || UWVM2_DEBUG_NATIVE_LINUX_SOFTWARE)
             // Backend clear has removed its provider borrow AFTER the real
             // worker ACK. Only now may the private cursor/context be destroyed.
@@ -3557,6 +3589,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                             native_location_ = {actual.module,actual.function,0u,actual.runtime_epoch};
                             native_pc_ = actual.stop_pc; result.to = actual.stop_pc;
                             reason_ = stop_reason::native_step; advance_stop_identifier_locked(); clear_traces_locked();
+                            last_cooperative_boundary_ = {};
                             retire_completed_native_event_locked();
                             published = true;
                         }
@@ -3973,6 +4006,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                     }
                     if(retain_entry && (permitted.decoded.size == 0u))
                     { result.error = control_error::unsupported_command; return result; }
+                    auto captured_boundary{capture_cooperative_boundary_locked(*record, *stopped, initial)};
 #if defined(__linux__) && (defined(__x86_64__) || UWVM2_DEBUG_NATIVE_LINUX_SOFTWARE)
                     auto const cursor{::uwvm2::runtime::lib::llvm_jit_debug_mint_native_activation_host_api(
                         record->activation_capture, ::std::addressof(native_session_))};
@@ -4010,6 +4044,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                     native_code_capture_ = record->activation_capture;
                     native_participant_ = selected;
                     native_location_ = native_anchor_location_ = stopped->location;
+                    last_cooperative_boundary_ = ::std::move(captured_boundary);
                     deadline = clock_type::now() + wait_budget;
                     if(!domain_->release_one_for_native_step(pause_, selected))
                     {
@@ -5299,6 +5334,331 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             return text;
         }
 
+    private:
+        [[nodiscard]] cooperative_boundary_snapshot capture_cooperative_boundary_locked(
+            trace_record const& record, stopped_thread const& stopped, controller_reply const& initial) noexcept
+        {
+            if(!::uwvm2::utils::control::debug_permissions::inspection_allowed() ||
+               !pause_ || exited_ || native_owned_ || stop_identifier_ == 0u) { return {}; }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+            try
+            {
+#endif
+                cooperative_boundary_snapshot snap{};
+                snap.participant = stopped.identifier;
+                snap.module = stopped.location.code_unit;
+                snap.function = stopped.location.function;
+                snap.wasm_offset = stopped.location.offset;
+                snap.runtime_epoch = stopped.location.code_generation;
+                snap.function_generation = record.function_generation;
+                snap.boundary_stop_identifier = stop_identifier_;
+                snap.source = stopped.source;
+                controller_reply temp{};
+                temp.execution = execution_status::stopped;
+                temp.stop_identifier = stop_identifier_;
+                temp.threads = initial.threads;
+                wasm_state::request req{};
+                req.selected = wasm_state::selection::locals;
+                req.participant = stopped.identifier;
+                req.first = 0u; req.count = 64u;
+                query_wasm_state_locked(req, temp);
+                snap.wasm_locals = ::std::move(temp.wasm_state_values);
+                temp.wasm_state_values = {};
+                req.selected = wasm_state::selection::operands;
+                query_wasm_state_locked(req, temp);
+                snap.wasm_operands = ::std::move(temp.wasm_state_values);
+                console_command src_cmd{};
+                src_cmd.kind = console_command_kind::source_locals;
+                src_cmd.operation = operation::locals;
+                src_cmd.requested_step_thread = stopped.identifier;
+                src_cmd.disassembly_stop_identifier = stop_identifier_;
+                source_locals_locked(record, src_cmd, temp);
+                snap.source_locals_available = temp.source_locals_available && temp.status == control_error::none;
+                if(snap.source_locals_available) { snap.source_locals = ::std::move(temp.source_locals); }
+                wasip1_state::request fds_req{};
+                fds_req.operation = wasip1_state::action::descriptors;
+                fds_req.module = stopped.location.code_unit;
+                fds_req.first = 0u; fds_req.count = 64u;
+                query_wasip1_state_locked(fds_req, temp, stop_identifier_);
+                snap.wasip1_fds = ::std::move(temp.wasip1_state_values);
+                snap.valid = true;
+                return snap;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
+            }
+            catch(...) { return {}; }
+#endif
+        }
+    public:
+        [[nodiscard]] cooperative_boundary_snapshot boundary_snapshot_view(::std::uint64_t thread, ::std::uint64_t stop)
+        {
+            if(!::uwvm2::utils::control::debug_permissions::inspection_allowed()) { return {}; }
+            ::std::lock_guard lock{mutex_};
+            if(!pause_ || exited_ || !native_owned_ || !native_external_parked_ ||
+               stop == 0u || stop != stop_identifier_ || native_participant_ != thread ||
+               !last_cooperative_boundary_.valid || last_cooperative_boundary_.participant != thread ||
+               last_cooperative_boundary_.module != native_location_.code_unit ||
+               last_cooperative_boundary_.function != native_location_.function ||
+               last_cooperative_boundary_.runtime_epoch != native_location_.code_generation)
+            { return {}; }
+            return last_cooperative_boundary_;
+        }
+        [[nodiscard]] ::uwvm2::utils::container::std_string boundary_snapshot_page(console_command const& command)
+        {
+            if(!::uwvm2::utils::control::debug_permissions::inspection_allowed())
+            { return "error: boundary snapshot requires inspection permission\n"; }
+            auto const snap{boundary_snapshot_view(command.requested_step_thread, command.disassembly_stop_identifier)};
+            if(!snap.valid) { return "error: boundary snapshot unavailable at this stop\n"; }
+            ::uwvm2::utils::container::std_string text{};
+            auto output{::uwvm2::utils::container::ostring_ref{::std::addressof(text)}};
+            auto print_sanitized{[&](::std::string_view raw_text)
+            {
+                for(char ch : raw_text)
+                {
+                    auto const c{static_cast<unsigned char>(ch)};
+                    if(c == '\\' || c == '"' || c == '\n' || c == '\r' || c < 0x20u || c == 0x7fu)
+                    { ::fast_io::io::print(output, "\\x", ::fast_io::mnp::hex<false, true>(c)); }
+                    else { ::fast_io::io::print(output, ::fast_io::mnp::chvw(ch)); }
+                }
+            }};
+            ::fast_io::io::print(output, "boundary-snapshot thread=", ::fast_io::mnp::dec(snap.participant),
+                " stop=", ::fast_io::mnp::dec(command.disassembly_stop_identifier),
+                " boundary-stop=", ::fast_io::mnp::dec(snap.boundary_stop_identifier),
+                " module=", ::fast_io::mnp::dec(snap.module),
+                " function=", ::fast_io::mnp::dec(snap.function),
+                " wasm-offset=", ::fast_io::mnp::dec(snap.wasm_offset),
+                " epoch=", ::fast_io::mnp::dec(snap.runtime_epoch),
+                " generation=", ::fast_io::mnp::dec(snap.function_generation), "\n");
+            if(snap.source)
+            {
+                ::fast_io::io::print(output, "source-anchor line=", ::fast_io::mnp::dec(snap.source->line),
+                    " column=", ::fast_io::mnp::dec(snap.source->column), " file=\"");
+                print_sanitized(snap.source->file);
+                ::fast_io::io::print(output, "\"\n");
+            }
+            if(wasm_state::valid(snap.wasm_locals) && snap.wasm_locals.result == wasm_state::status::available)
+            {
+                ::fast_io::io::print(output, "wasm-locals total=", ::fast_io::mnp::dec(snap.wasm_locals.total_values),
+                    " count=", ::fast_io::mnp::dec(snap.wasm_locals.rows.size()), "\n");
+                for(auto const& row : snap.wasm_locals.rows)
+                {
+                    ::fast_io::io::print(output, "  wasm-local [", ::fast_io::mnp::dec(row.index), "] ");
+                    wasm_state::details::print_value(output, row.data);
+                    ::fast_io::io::print(output, "\n");
+                }
+            }
+            if(wasm_state::valid(snap.wasm_operands) && snap.wasm_operands.result == wasm_state::status::available)
+            {
+                ::fast_io::io::print(output, "wasm-operands total=", ::fast_io::mnp::dec(snap.wasm_operands.total_values),
+                    " count=", ::fast_io::mnp::dec(snap.wasm_operands.rows.size()), "\n");
+                for(auto const& row : snap.wasm_operands.rows)
+                {
+                    ::fast_io::io::print(output, "  wasm-operand [", ::fast_io::mnp::dec(row.index), "] ");
+                    wasm_state::details::print_value(output, row.data);
+                    ::fast_io::io::print(output, "\n");
+                }
+            }
+            if(snap.source_locals_available)
+            {
+                ::fast_io::io::print(output, "source-locals count=", ::fast_io::mnp::dec(snap.source_locals.size()), "\n");
+                for(auto const& var : snap.source_locals)
+                {
+                    ::fast_io::io::print(output, "  source-local param=", var.parameter ? 1u : 0u, " name=\"");
+                    print_sanitized(::std::string_view{var.name.data(), var.name.size()});
+                    ::fast_io::io::print(output, "\" type=\"");
+                    print_sanitized(::std::string_view{var.type_name.data(), var.type_name.size()});
+                    ::fast_io::io::print(output, "\" value=\"");
+                    switch(var.kind)
+                    {
+                        case source_dwarf::numeric_kind::boolean:
+                            ::fast_io::io::print(output, var.bits ? ::fast_io::string_view{"true"} : ::fast_io::string_view{"false"}); break;
+                        case source_dwarf::numeric_kind::signed_integer:
+                            if(var.byte_count == 1u || var.byte_count == 2u || var.byte_count == 4u || var.byte_count == 8u)
+                            { ::fast_io::io::print(output, ::fast_io::mnp::dec(source_dwarf::numeric_signed_value(var))); }
+                            else { ::fast_io::io::print(output, "unavailable"); }
+                            break;
+                        case source_dwarf::numeric_kind::unsigned_integer:
+                            ::fast_io::io::print(output, ::fast_io::mnp::dec(var.bits)); break;
+                        case source_dwarf::numeric_kind::f32_bits:
+                            ::fast_io::io::print(output, ::std::bit_cast<float>(static_cast<::std::uint32_t>(var.bits))); break;
+                        case source_dwarf::numeric_kind::f64_bits:
+                            ::fast_io::io::print(output, ::std::bit_cast<double>(var.bits)); break;
+                        default:
+                            ::fast_io::io::print(output, "unavailable"); break;
+                    }
+                    ::fast_io::io::print(output, "\"\n");
+                }
+            }
+            if(snap.wasip1_fds.result == wasip1_state::status::ok)
+            {
+                ::fast_io::io::print(output, "wasip1-fds total=", ::fast_io::mnp::dec(snap.wasip1_fds.total_entries),
+                    " count=", ::fast_io::mnp::dec(snap.wasip1_fds.descriptors.size()), "\n");
+                for(auto const& fd : snap.wasip1_fds.descriptors)
+                {
+                    ::fast_io::io::print(output, "  wasip1-fd fd=", ::fast_io::mnp::dec(fd.descriptor),
+                        " kind=", wasip1_state::kind_text(fd.kind),
+                        " rights-base=", ::fast_io::mnp::hex0x(fd.base_rights),
+                        " preopened=", fd.preopened ? 1u : 0u, "\n");
+                }
+            }
+            ::fast_io::io::print(output, "boundary-snapshot-end\n");
+            return text;
+        }
+        [[nodiscard]] controller_reply reverse_execute(console_command const& command, controller_reply initial,
+            ::std::chrono::milliseconds timeout, management_wait_interrupt interrupt)
+        {
+            namespace lib=::uwvm2::runtime::lib;
+            namespace archive=::uwvm2::runtime::diagnostic::snapshot_archive;
+            namespace snapshot=::uwvm2::runtime::diagnostic::snapshot_state;
+            namespace cp=::uwvm2::uwvm::debugger::checkpoint;
+            namespace ex=cp::execution_replay;
+            initial.status=control_error::invalid_state;
+            if(!::uwvm2::utils::control::debug_permissions::full_allowed())
+            { initial.status=control_error::unavailable_capability; return initial; }
+            if(command.operation!=operation::status || command.reverse_mode<1u || command.reverse_mode>3u ||
+               !command.requested_step_thread || !command.disassembly_stop_identifier)
+            { initial.status=control_error::malformed; return initial; }
+            auto const replay=lib::llvm_jit_checkpoint_replay_status_host_api();
+            if(replay.mode<1u || replay.mode>4u) { return initial; }
+            ::uwvm2::utils::container::std_vector<::std::byte> archive_bytes{};
+            {
+                ::std::lock_guard lock{mutex_};
+                if(restoration_in_progress_ || initial.execution!=execution_status::stopped || initial.threads.empty() ||
+                   !pause_ || native_owned_ || exited_ || domain_->is_closed() ||
+                   initial.stop_identifier!=stop_identifier_ || command.disassembly_stop_identifier!=stop_identifier_)
+                { return initial; }
+                if(replay.instructions==0u)
+                {
+                    initial.replay=replay; initial.status=control_error::none; return initial;
+                }
+                if(replay.mode==1u)
+                {
+                    ::uwvm2::utils::container::std_vector<lib::llvm_jit_checkpoint_thread_capture_owner> captures{};
+                    ::std::size_t count{};
+                    if(!source_capture_cohort_locked(initial,initial.threads.front().identifier,captures,count))
+                    { return initial; }
+                    captures.resize(count);
+                    if(!seal_recording_bytes_locked(captures,active_replay_archive_,initial))
+                    { return initial; }
+                }
+                if(active_replay_archive_.empty()) { return initial; }
+                archive_bytes=active_replay_archive_;
+            }
+            archive::decoded decoded{};
+            if(!archive::decode(archive_bytes,decoded)) { return initial; }
+            ::std::shared_ptr<cp::state const> saved_graph{};
+            cp::limits budget{};
+            if(!snapshot::decode(decoded,saved_graph,budget,true,true)) { return initial; }
+            ex::decoded journal{};
+            if(ex::decode(*saved_graph,journal,budget)!=cp::error::none) { return initial; }
+            struct insn_loc { ::std::uint64_t module{}, function{}, offset{}; };
+            ::uwvm2::utils::container::std_vector<insn_loc> insns{};
+            insns.reserve(static_cast<::std::size_t>(replay.instructions)+1u);
+            for(auto const& ev : journal.events)
+            {
+                if(ev.flags==ex::instruction_kind || ev.flags==ex::endpoint_kind || ev.flags==ex::wait_endpoint_kind)
+                { insns.push_back({ev.words[6], ev.words[3], ev.words[7]}); }
+            }
+            auto const current_k{static_cast<::std::size_t>(replay.instructions)};
+            if(insns.size()<current_k) { return initial; }
+            ::std::uint64_t target{current_k-1u};
+            stop_reason target_reason{stop_reason::step};
+            {
+                ::std::lock_guard lock{mutex_};
+                if(command.reverse_mode==3u)
+                {
+                    target=0u; target_reason=stop_reason::step;
+                    for(::std::size_t k{current_k-1u}; k>0u; --k)
+                    {
+                        auto const& loc{insns[k]};
+                        bool bp_hit{};
+                        for(auto const& bp : breakpoints_)
+                        {
+                            if(bp.identifier!=0u && !bp.assembly && bp.enabled &&
+                               bp.module==loc.module && bp.function==loc.function && bp.offset==loc.offset)
+                            { bp_hit=true; break; }
+                        }
+                        if(bp_hit) { target=k; target_reason=stop_reason::breakpoint; break; }
+                    }
+                }
+                else if(command.reverse_mode==2u)
+                {
+                    auto const epoch{initial.threads.front().location.code_generation};
+                    auto const cur_loc{initial.threads.front().location};
+                    auto const cur_src{find_source_locked(cur_loc)};
+                    if(cur_src.status==control_error::none && cur_src.value)
+                    {
+                        bool found_prev{};
+                        ::std::string_view prev_file{};
+                        ::std::uint64_t prev_line{};
+                        ::std::size_t chosen{current_k-1u};
+                        for(::std::size_t step{current_k}; step>0u; --step)
+                        {
+                            auto const k{step-1u};
+                            auto const probe{find_source_locked(location_type{insns[k].module, insns[k].function, insns[k].offset, epoch})};
+                            if(probe.status!=control_error::none || !probe.value)
+                            {
+                                if(found_prev) { break; }
+                                continue;
+                            }
+                            if(!found_prev)
+                            {
+                                if(probe.value->line!=cur_src.value->line || probe.value->file!=cur_src.value->file)
+                                {
+                                    found_prev=true;
+                                    prev_file=probe.value->file;
+                                    prev_line=probe.value->line;
+                                    chosen=k;
+                                }
+                            }
+                            else
+                            {
+                                if(probe.value->line==prev_line && probe.value->file==prev_file) { chosen=k; }
+                                else { break; }
+                            }
+                        }
+                        target=found_prev ? chosen : 0u;
+                    }
+                }
+            }
+            console_command restore_cmd{};
+            restore_cmd.kind=console_command_kind::snapshot_restore;
+            restore_cmd.operation=operation::status;
+            restore_cmd.restore_replay=true;
+            restore_cmd.dump_stop_identifier=command.disassembly_stop_identifier;
+            auto restored=restore_snapshot(restore_cmd,::std::move(initial),timeout,interrupt,archive_bytes);
+            if(!restored.restore_applied || restored.restore_pending) { return restored; }
+            if(target==0u)
+            {
+                { ::std::lock_guard lock{mutex_}; reason_=target_reason; }
+                auto out=inspect(); out.replay=lib::llvm_jit_checkpoint_replay_status_host_api();
+                out.status=control_error::none; return out;
+            }
+            auto const wait_budget{(::std::max)(timeout,::std::chrono::milliseconds{30000})};
+            auto const deadline{clock_type::now()+wait_budget};
+            {
+                ::std::lock_guard lock{mutex_};
+                cancel_step_locked();
+                replay_target_instruction_=target;
+                replay_target_reason_=target_reason;
+                if(!resume_locked())
+                {
+                    replay_target_instruction_=UINT64_MAX;
+                    restored.status=control_error::invalid_state; return restored;
+                }
+            }
+            bool const landed{wait_for_stop(deadline,interrupt)};
+            {
+                ::std::lock_guard lock{mutex_};
+                replay_target_instruction_=UINT64_MAX;
+                if(!landed && !pause_ && !exited_ && !domain_->is_closed())
+                { pause_=request_pause_locked(); reason_=stop_reason::requested; }
+            }
+            auto out=inspect();
+            out.replay=lib::llvm_jit_checkpoint_replay_status_host_api();
+            out.status=landed ? control_error::none : control_error::invalid_state;
+            out.timed_out=!landed;
+            return out;
+        }
         [[nodiscard]] ::fast_io::string wasm_function_label(::std::uint64_t module,::std::uint64_t function)
         {
             ::std::lock_guard lock{mutex_};
@@ -5730,7 +6090,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
             if(command.kind==console_command_kind::snapshot_record)
                 return record_snapshot(command,::std::move(initial));
             auto const replay=::uwvm2::runtime::lib::llvm_jit_checkpoint_replay_status_host_api();
-            if(replay.mode && command.kind!=console_command_kind::snapshot_restore)
+            if(replay.mode && command.kind!=console_command_kind::snapshot_restore && command.kind!=console_command_kind::reverse_step)
             {
                 bool const mutation=command.kind==console_command_kind::wasm_mutation || command.kind==console_command_kind::wasm_script ||
                     command.kind==console_command_kind::execution_relocate || command.kind==console_command_kind::replacement_file ||
@@ -5739,6 +6099,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 if(mutation || (replay.mode>=4u && (command_mutates_terminal_execution(command) || command.operation==operation::resume || command.operation==operation::detach)))
                 {initial.status=control_error::invalid_state;return initial;}
             }
+            if(command.kind==console_command_kind::reverse_step)
+                return reverse_execute(command,::std::move(initial),timeout,interrupt);
             if(command.kind==console_command_kind::snapshot_restore)
                 return restore_snapshot(command,::std::move(initial),timeout,interrupt);
             {
@@ -5836,7 +6198,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                             status=::uwvm2::runtime::lib::llvm_jit_debug_relocate_native_pc_host_api(native_code_capture_,
                                 &native_session_,command.relocation_target,command.relocation_absolute,from,to);
                             if(status==result::moved)
-                            { native_pc_=to;reason_=stop_reason::execution_relocated;native_breakpoint_hit_=0u;advance_stop_identifier_locked();clear_traces_locked(); }
+                            { native_pc_=to;reason_=stop_reason::execution_relocated;native_breakpoint_hit_=0u;advance_stop_identifier_locked();clear_traces_locked();last_cooperative_boundary_={}; }
                         }
                         else if(!native_owned_ && (command.relocation==relocation_level::wasm ||
                                 (command.relocation==relocation_level::source && initial.source_statement_stop)))

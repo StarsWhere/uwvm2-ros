@@ -5,9 +5,9 @@
             namespace mt=::uwvm2::extension::memtag;
             auto* e=active_;
             if(e && e->child && e->stop_byte &&
-               (!e->child->module_->memory_policy.check_tags() ||
+               (!e->child->module_->memory_checks_tags(0uz) ||
                 (mt::access_checks_enabled && !mt::logging_requested())) &&
-               !mt::asynchronous_requested() && !mt::hardware_checked_access_requested() &&
+               !mt::deferred_asynchronous_requested() && !mt::hardware_checked_access_requested() &&
                owns_gc_module(module))return e;
             alignas(::std::atomic_ref<unsigned char>::required_alignment) static constexpr unsigned char stopped_byte{1u};
             static constexpr native_poll_state unavailable{.stop_byte=&stopped_byte,.rejected=1u};
@@ -55,11 +55,11 @@
             namespace emit=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
             namespace mt=::uwvm2::extension::memtag;
             auto const& admission=world_->admission();
-            bool const serial_checked=module_->memory_policy.check_tags();
-            // An uncached i686 child owns its generated code for this instance.
+            bool const serial_checked=module_->memory_checks_tags(0uz);
+            // An uncached child owns its generated code for this instance.
             // Apply the same memory-definition admission as a reusable object.
             adm16_object_owner direct{};
-            bool const direct_owner=native_object_arch==::llvm::Triple::x86 && !admission.initial_worker_only() &&
+            bool const direct_owner=!relocated && !admission.initial_worker_only() &&
                 qualify_adm16_object_owner(direct) && direct.tags;
             bool const region=(relocated || direct_owner) && !admission.initial_worker_only() && !mt::logging_requested() &&
                 ::std::endian::native==::std::endian::little && ::std::atomic<::std::uint8_t>::is_always_lock_free &&
@@ -67,7 +67,7 @@
             if(serial_checked && !region && (!admission.initial_worker_only() || world_->kind_!=world_type::storage_kind::actual_parent ||
                 mt::logging_requested() || ::std::endian::native!=::std::endian::little ||
                 !::std::atomic<::std::uint8_t>::is_always_lock_free || sizeof(::std::atomic<::std::uint8_t>)!=1u))return false;
-            if(mt::asynchronous_requested()||mt::hardware_checked_access_requested()||
+            if(mt::deferred_asynchronous_requested()||mt::hardware_checked_access_requested()||
                admission.debug_observation()!=::uwvm2::runtime::wasm_threads::threaded_debug_observation::none||
                admission.instruction_control()||CHAR_BIT!=8||sizeof(bool)!=1u||
                !::std::atomic_ref<::std::byte>::is_always_lock_free||!::std::atomic_ref<unsigned char>::is_always_lock_free||
