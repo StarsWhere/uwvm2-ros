@@ -33,6 +33,9 @@
 # include <cstdio>
 # include <uwvm2/utils/security/trusted_driver.h>
 #endif
+#if defined(__linux__)
+# include "scenario_start_gate.h"
+#endif
 
 /// @brief      (crt) main func. The main function is a special function, but there are still meaningless [[gnu::used]].
 /// @details    winnt avoid using int main(argc argv), use int main() directly to avoid wasting time parsing and transcoding ACP.
@@ -47,6 +50,10 @@ UWVM_GNU_USED int main(
 #endif
 )
 {
+#if defined(__linux__)
+    // Stop before command parsing, module loading, or any guest execution.
+    if(!::uwvm2::uwvm::scenario_start_gate::consume(argc,argv))return 1;
+#endif
 #if defined(__linux__) && defined(UWVM_WSEA_OPENSSL)
     if(argc>=2 && ::std::string_view{argv[1]}=="--verify-elf-driver")
     {
