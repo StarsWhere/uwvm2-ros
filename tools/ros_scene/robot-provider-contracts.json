@@ -873,7 +873,8 @@
         "service.open",
         "action.open",
         "graph.snapshot",
-        "type.describe"
+        "type.describe",
+        "communication.profile.describe"
       ],
       "boundary": "Exact origin chains/roles/types/QoS; downstream effect classification remains mandatory."
     },

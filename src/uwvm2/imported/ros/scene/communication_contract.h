@@ -30,7 +30,8 @@
     X(service_respond, service_respond, "service.respond")                                                                                                     \
     X(service_available, service_available, "service.available")                                                                                               \
     X(service_abandon, service_abandon, "service.abandon")                                                                                                    \
-    X(service_describe, service_describe, "service.describe")
+    X(service_describe, service_describe, "service.describe")                                                                                                  \
+    X(communication_profile_describe, profile_describe, "communication.profile.describe")
 #ifndef UWVM_SCENE_COMMUNICATION_CONTRACT_MACROS_ONLY
 # include "communication.h"
 # include "wire.h"
@@ -129,6 +130,7 @@ namespace uwvm2::imported::ros::communication_contract
         bool valid{};
         switch(action)
         {
+            case operation::profile_describe: valid = bytes.empty(); break;
             case operation::context_open: valid = read_profile(input, value.profile); break;
             case operation::node_open:
                 valid = input.u64(value.origin_capability) && value.origin_capability && resource() && read_profile(input, value.profile);

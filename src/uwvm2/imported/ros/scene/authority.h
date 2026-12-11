@@ -79,6 +79,7 @@ namespace uwvm2::imported::ros::scene
             for(auto name:permission_report::module_operations)if(action==name)return true;
             return action=="module.permission.report"||action=="capability.revoke";
         }
+        if(action=="communication.profile.describe")return kind==purpose::context||kind==purpose::node||kind==purpose::type||kind==purpose::topic||kind==purpose::service;
         if(action=="capability.revoke"||action=="resource.close"||(action=="resource.observe"&&kind!=purpose::buffer))return true;
         if(action=="request.describe"||action=="request.release")
         {
@@ -336,6 +337,7 @@ namespace uwvm2::imported::ros::scene
         ::uwvm2::utils::container::std_set<caller> members;
         ::uwvm2::utils::container::std_set<caller> retired_members;
         ::uwvm2::utils::container::std_map<handle,account*> handles;
+        ::uwvm2::utils::container::std_map<handle,caller> handle_openers;
         inline static std::atomic<handle> next{1};
         static constexpr auto artifact_offset=runtime_contract::operations.size();
         static constexpr auto output_offset=artifact_offset+artifact_contract::operations.size();
@@ -370,7 +372,7 @@ namespace uwvm2::imported::ros::scene
         bool erase_handle(handle id)
         {
             auto i=handles.find(id);if(i==handles.end())return false;
-            --i->second->open_handles;handles.erase(i);return true;
+            --i->second->open_handles;handles.erase(i);handle_openers.erase(id);return true;
         }
         static void increment(std::uint64_t& value) noexcept{if(value!=UINT64_MAX)++value;}
         static handle allocate() noexcept
@@ -598,7 +600,15 @@ namespace uwvm2::imported::ros::scene
             auto i=grants.find(alias);if(i==grants.end()||i->second.revoked)return error::denied;
             if(i->second.open_handles>=i->second.policy.max_handles)return error::again;
             auto id=allocate();if(!id)return error::too_large;
-            handles.emplace(id,&i->second);++i->second.open_handles;output=id;return error::success;
+            handles.emplace(id,&i->second);
+            try{handle_openers.emplace(id,who);}catch(...){handles.erase(id);throw;}
+            ++i->second.open_handles;output=id;return error::success;
+        }
+        /** A profile query may disclose only a capability opened by this caller incarnation. */
+        bool opened_by(caller who,handle id)const noexcept
+        {
+            std::lock_guard lock{mutex};auto found=handle_openers.find(id);
+            return member(who)&&found!=handle_openers.end()&&found->second.instance==who.instance&&found->second.generation==who.generation;
         }
         /** @brief Verify action and atomically reserve its full admission budget.
          * @param charge False only for trusted post-wait revalidation; the
@@ -803,7 +813,7 @@ namespace uwvm2::imported::ros::scene
         }
         template<typename Retire> void retire(Retire&& retire_resources)
         {
-            std::lock_guard lock{mutex};retired=true;members.clear();handles.clear();
+            std::lock_guard lock{mutex};retired=true;members.clear();handles.clear();handle_openers.clear();
             for(auto& [alias,a]:grants)a.open_handles=0;
             retire_resources();
         }

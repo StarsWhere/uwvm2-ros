@@ -428,6 +428,19 @@
       "provider_contract": null
     },
     {
+      "operation": "communication.profile.describe",
+      "primary_domain": 5,
+      "related_domains": [
+        5
+      ],
+      "behavior": "owned_observation",
+      "wire_source": "interface-catalogue.json#communication.profile.describe",
+      "authority_action": "communication.profile.describe",
+      "secondary_actions": [],
+      "semantics_source": "interface-catalogue.json#communication.profile.describe",
+      "provider_contract": null
+    },
+    {
       "operation": "context.describe",
       "primary_domain": 5,
       "related_domains": [

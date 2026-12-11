@@ -134,6 +134,12 @@ namespace uwvm2::imported::ros::scene::operation_design
          * this descriptor neither exposes the operation nor grants authority.
          */
         descriptor{"context.open","owned_creation","Create an independently owned context only after complete provider/security closure validation.",5,true},
+        /** @brief communication.profile.describe: owned observation.
+         * @details Return the exact immutable profile identity and SHA-256 for the caller's already held, explicitly authorized communication capability; no resource is opened and no other binding can be selected.
+         * Apply the complete origin, bounded delivery and recovery contract;
+         * this descriptor neither exposes the operation nor grants authority.
+         */
+        descriptor{"communication.profile.describe","owned_observation","Return the exact immutable profile identity and SHA-256 for the caller's already held, explicitly authorized communication capability; no resource is opened and no other binding can be selected.",5,true},
         /** @brief context.describe: owned observation.
          * @details Sanitized context identity, supported features and shutdown state. Provider feature reporting distinguishes configured, native-attested supported and currently available states; missing/failed native feature probes are not affirmative support.
          * Apply the complete origin, bounded delivery and recovery contract;

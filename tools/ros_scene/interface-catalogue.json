@@ -3769,6 +3769,65 @@
       "implementation_scope": "Explicitly bound context/node/schema/topic/service plans in separate sealed Linux ROS 2 worker registries; asynchronous creation, bilateral activation and retained receipts. Closed compiled String/Bool/SetBool codecs only. Queued native receives require reserve/acknowledge/release; direct topic.take/service.take do not consume them. Generic ROSIDL, other native platforms and broader transports remain unqualified."
     },
     {
+      "name": "communication.profile.describe",
+      "family": "context",
+      "purposes": [
+        "context",
+        "node",
+        "type",
+        "topic",
+        "service"
+      ],
+      "action": "communication.profile.describe",
+      "implementation": "registered_local",
+      "wire": "canonical_record",
+      "request": [],
+      "result": [
+        {
+          "name": "profile",
+          "type": "profile"
+        }
+      ],
+      "contract": "Return the exact immutable profile identity and SHA-256 for the caller's already held, explicitly authorized communication capability; no resource is opened and no other binding can be selected.",
+      "secondary_actions": [],
+      "kind": "provider_operation",
+      "verification": {
+        "native_semantics": "bounded_sealed_ros2_worker_components",
+        "wasm_execution": "qualification_in_progress",
+        "performance": "not_qualified",
+        "core_tests": [
+          "test/0084.ros-runtime/communication_broker.cpp",
+          "test/0084.ros-runtime/communication_worker_deployment.cpp",
+          "test/0084.ros-runtime/communication_worker_endpoint_dispatch.cpp"
+        ]
+      },
+      "request_words": -1,
+      "result_bytes": -1,
+      "wasm_signature": {
+        "parameters": [
+          "i64",
+          "i32",
+          "i64",
+          "i64",
+          "i64",
+          "i64",
+          "i64"
+        ],
+        "results": [
+          "i32"
+        ]
+      },
+      "backend": "isolated_communication_dispatch",
+      "implemented_purposes": [
+        "context",
+        "node",
+        "type",
+        "topic",
+        "service"
+      ],
+      "implementation_scope": "Explicitly bound communication plans only; requires an independently granted communication.profile.describe action on the exact caller capability."
+    },
+    {
       "name": "context.describe",
       "family": "context",
       "purposes": [

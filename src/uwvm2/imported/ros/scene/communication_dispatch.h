@@ -199,6 +199,7 @@ namespace uwvm2::imported::ros::scene
         {
             switch(action)
             {
+            case op::profile_describe:return kind==purpose::context||kind==purpose::node||kind==purpose::type||kind==purpose::topic||kind==purpose::service;
             case op::context_open:case op::context_describe:case op::context_shutdown:return kind==purpose::context;
             case op::node_open:case op::node_describe:return kind==purpose::node;
             case op::type_describe:return kind==purpose::type;
@@ -894,6 +895,7 @@ namespace uwvm2::imported::ros::scene
             if(!same_process())return error::denied;
             auto index=static_cast<std::size_t>(action);if(index>=communication_contract::operations.size())return error::unsupported;
             if(!permissions_)return error::denied;
+            if(action==op::profile_describe&&!permissions_->opened_by(who,cap))return error::denied;
             if(extent>limits_.carrier_bytes)return error::too_large;
             // Recovery may follow consumption of the final permitted mutation.
             // Its bounded input must be decoded before distinguishing an exact
@@ -1386,6 +1388,9 @@ namespace uwvm2::imported::ros::scene
             try
             {
                 status=checkpoint();if(status!=error::success)return status;
+                if(action==op::profile_describe)
+                    return output(who,cap,action_name,nullptr,input.size(),capacity,required,emit,
+                        [&](auto& out){return communication_contract::encode_profile(out,communication_dispatch::selected(*selected));});
                 bool opening=action==op::context_open||action==op::node_open||action==op::topic_open||action==op::service_open;
                 if(opening)
                 {
