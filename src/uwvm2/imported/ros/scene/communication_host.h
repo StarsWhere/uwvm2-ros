@@ -240,6 +240,13 @@ namespace uwvm2::imported::ros::scene
             std::shared_ptr<communication_dispatch> selected;status=select(who,cap,communication_contract::operations[static_cast<std::size_t>(action)].name,selected);
             return status==error::success?selected->reserve_workspace(who,action,cap,extent,held):status;
         }
+        error audit_denied_challenge(caller who,handle cap,wire::bytes body)noexcept
+        {
+            if(!available())return error::denied;
+            std::shared_ptr<communication_dispatch> selected;
+            auto status=select(who,cap,"communication.profile.describe",selected);
+            return status==error::success?selected->audit_denied_challenge(who,cap,body):status;
+        }
         error invoke(caller who,operation action,handle cap,wire::bytes body,std::size_t capacity,std::size_t& required,sink deliver,cancellation stopped={})noexcept
         {
             required=0;if(!available())return error::denied;

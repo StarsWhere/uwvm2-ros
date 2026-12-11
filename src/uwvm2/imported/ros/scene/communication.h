@@ -529,7 +529,7 @@ namespace uwvm2::imported::ros::scene::communication
     struct native_result
     {
         error status{error::io};effect observed{effect::none};
-        handle request_identity{},provider_generation{};bool deferred{};
+        handle request_identity{},provider_generation{};bool deferred{};std::uint64_t wire_sequence{};
     };
     /** @brief Preserve uncertain mutation outcomes at the native callback boundary.
      * @details A callback has already run, so an invalid enum, foreign request,

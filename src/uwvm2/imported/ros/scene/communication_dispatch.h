@@ -18,6 +18,7 @@
  * This portable dispatcher is not a native-worker syscall sandbox.
  */
 #pragma once
+#include "communication_sros_audit.h"
 #include "authority.h"
 #include "service_observation_audit.h"
 #include "communication_contract.h"
@@ -181,6 +182,7 @@ namespace uwvm2::imported::ros::scene
         std::uint64_t environment_{},generation_{};
         limits limits_;
         observation_clock observation_;
+        std::shared_ptr<void> scenario_audit_owner_;sros_audit::channel* scenario_audit_{};
         mutable std::mutex mutex_;
         ::uwvm2::utils::container::std_vector<binding> bindings_;
         bool ready_{},retired_{},endpoints_async_{},nodes_async_{};
@@ -421,6 +423,42 @@ namespace uwvm2::imported::ros::scene
             permissions_(std::move(permissions)),environment_(environment),generation_(generation),limits_(capacity)
         {bindings_.reserve(capacity.bindings);}
         communication_dispatch(communication_dispatch const&)=delete;communication_dispatch& operator=(communication_dispatch const&)=delete;
+        error set_scenario_audit(sros_audit::channel* channel,std::shared_ptr<void> owner)noexcept
+        {
+            if(!same_process()||!channel||!owner)return error::invalid;
+            std::lock_guard lock{mutex_};if(ready_||retired_||scenario_audit_)return error::denied;
+            scenario_audit_=channel;scenario_audit_owner_=std::move(owner);return error::success;
+        }
+        /** Audit only an actual complete denied call on the fixed describe-only capability. */
+        error audit_denied_challenge(caller who,handle cap,wire::bytes bytes)noexcept
+        {
+            try
+            {
+                if(!same_process()||!permissions_||!scenario_audit_||!permissions_->opened_by(who,cap))return error::denied;
+                lease allowed;auto status=permissions_->admit(who,cap,"communication.profile.describe",0,allowed,false);
+                if(status!=error::success||allowed.specification().actions.contains("topic.open")||allowed.specification().alias!="forbidden-challenge")return error::denied;
+                binding* selected{};status=resolve(allowed.specification(),selected);if(status!=error::success||selected->kind!=purpose::topic)return error::denied;
+                auto const& plan=std::get<communication::topic_plan>(selected->policy);
+                if(plan.resolved_name!="/wasmros_qualification/challenge"||plan.direction!=communication::role::subscription)return error::denied;
+                wire::bytes semantic;communication_open_contract::creation creation;communication_contract::request request;
+                if(!communication_open_contract::split_creation(bytes,semantic,creation)||
+                   !communication_contract::decode(op::topic_open,semantic,request)||!communication_contract::matches(request.endpoint.profile,plan.selected)||
+                   request.endpoint.name!=plan.resolved_name||request.endpoint.type!="std_msgs/msg/String"||request.endpoint.role!="subscription"||
+                   request.endpoint.schema_count!=1)return error::denied;
+                auto now=communication::now();if(creation.deadline<=now||creation.deadline-now>plan.max_deadline_ns)return error::denied;
+                if(!permissions_->opened_by(who,request.endpoint.node_capability)||!permissions_->opened_by(who,request.endpoint.schema_capabilities[0]))return error::denied;
+                origins source;binding* parent{};
+                status=add_origin(who,request.endpoint.node_capability,"node.open",purpose::node,source,parent);
+                if(status!=error::success||communication_dispatch::selected(*parent)!=plan.node)return error::denied;
+                status=append_parent(*parent,request.endpoint.node,source);if(status!=error::success)return error::denied;
+                binding* type{};status=add_origin(who,request.endpoint.schema_capabilities[0],"type.describe",purpose::type,source,type);
+                if(status!=error::success||communication_dispatch::selected(*type)!=plan.type||std::get<communication::type_plan>(type->policy).type_identity!="std_msgs/msg/String")return error::denied;
+                group_lease held;status=group(who,cap,"communication.profile.describe",0,&source,held,false);
+                if(status!=error::success)return status;
+                return scenario_audit_->denied_challenge()?error::success:error::io;
+            }
+            catch(...){return error::io;}
+        }
         ~communication_dispatch(){retire();}
         error bind(::uwvm2::utils::container::std_string alias,communication::context_plan value){return bind_impl(std::move(alias),std::move(value),purpose::context);}
         error bind(::uwvm2::utils::container::std_string alias,communication::node_plan value){return bind_impl(std::move(alias),std::move(value),purpose::node);}

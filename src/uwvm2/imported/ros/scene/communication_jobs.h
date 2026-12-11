@@ -30,7 +30,7 @@ namespace uwvm2::imported::ros::scene::communication_jobs
     struct receipt
     {
         std::uint64_t request{},provider_generation{};state phase{};error status{error::again};effect observed{};
-        std::uint64_t bytes{};bool cleanup_debt{};
+        std::uint64_t bytes{};bool cleanup_debt{};std::uint64_t wire_sequence{};
     };
     using admit = error(*)(void*,c::operation_token const&,group_lease&)noexcept;
     using charge = error(*)(void*,c::operation_token const&,std::uint64_t,group_lease&)noexcept;
@@ -147,6 +147,7 @@ namespace uwvm2::imported::ros::scene::communication_jobs
         {
             async::result reply;auto status=transport.copy(value.wire,value.reply,reply);if(status!=error::ok)return status;
             finish(value,reply.status,reply.observed,reply.bytes,reply.observed==effect::unknown);
+            value.result.wire_sequence=reply.wire_sequence;
             // A failed/fenced incarnation is deliberately not reused.
             if(transport.inspect().state==async::phase::ready){auto acknowledged=transport.acknowledge(value.wire);if(acknowledged!=error::ok)return acknowledged;}
             return error::ok;
@@ -377,7 +378,7 @@ namespace uwvm2::imported::ros::scene::communication_jobs
             if(!same_process())return error::denied;
             std::lock_guard lock{mutex};
             for(auto& value:jobs)if(value.completion_pending)
-            {value.completion_pending=false;token=value.token;output={value.result.status,value.result.observed,value.result.request,value.result.provider_generation,false};return error::ok;}
+            {value.completion_pending=false;token=value.token;output={value.result.status,value.result.observed,value.result.request,value.result.provider_generation,false,value.result.wire_sequence};return error::ok;}
             return error::again;
         }
         /** @brief Copy a terminal worker body for trusted host bookkeeping.
@@ -397,7 +398,7 @@ namespace uwvm2::imported::ros::scene::communication_jobs
             {
                 required=static_cast<std::size_t>(value.result.bytes);if(body.size()<required)return error::too_large;
                 if(required)std::memcpy(body.data(),value.reply.data(),required);
-                token=value.token;output={value.result.status,value.result.observed,value.result.request,value.result.provider_generation,false};
+                token=value.token;output={value.result.status,value.result.observed,value.result.request,value.result.provider_generation,false,value.result.wire_sequence};
                 value.completion_pending=false;return error::ok;
             }
             return error::again;

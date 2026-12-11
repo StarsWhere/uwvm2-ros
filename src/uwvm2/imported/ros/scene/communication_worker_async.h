@@ -33,12 +33,19 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
     {error status{error::again};effect observed{};std::uint64_t wire_sequence{},bytes{};};
     struct snapshot
     {phase state{};bool fenced{};ticket current;result receipt;std::uint64_t sent{},diagnostics{};};
+    struct audit_hooks
+    {
+        void* context{};
+        bool(*stage)(void*,protocol::operation,std::uint64_t,wire::bytes)noexcept{};
+        bool(*complete)(void*,std::uint64_t,std::uint64_t,error,effect,wire::bytes)noexcept{};
+    };
     class transport
     {
         channel::descriptors fds;channel::limits limits;
         ::uwvm2::utils::container::std_vector<std::uint8_t> outgoing,incoming;
         std::array<std::uint8_t,protocol::header_bytes> header{};
         std::uint64_t generation{},sequence{},serial{},deadline{},reserve_reply_until{},diagnostic_bytes{};
+        audit_hooks audit{};
         std::size_t request_bytes{},sent{},header_bytes{},reply_bytes{},received{};
         phase state{};result receipt;
         std::atomic<bool> stopped{};mutable std::mutex mutex;pid_t owner{::getpid()};
@@ -95,7 +102,7 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
          * @details The supervisor must outlive this transport and drain its users
          * before closing descriptors. No worker is launched or endpoint opened.
          */
-        error prepare(channel::descriptors selected,channel::limits bound,std::uint64_t incarnation)noexcept
+        error prepare(channel::descriptors selected,channel::limits bound,std::uint64_t incarnation,audit_hooks hooks={})noexcept
         {
             if(!same_process())return error::denied;
             std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return error::again;
@@ -112,7 +119,8 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
             pollfd identity{selected.process,POLLIN,0};if(::poll(&identity,1,0)!=0)return error::denied;
             try{outgoing.resize(protocol::header_bytes+bound.request_bytes);incoming.resize(bound.response_bytes);}
             catch(...){return error::no_memory;}
-            fds=selected;limits=bound;generation=incarnation;wipe();state=phase::idle;return error::ok;
+            if(bool(hooks.stage)!=bool(hooks.complete)||(hooks.stage&&!hooks.context))return error::invalid;
+            fds=selected;limits=bound;generation=incarnation;audit=hooks;wipe();state=phase::idle;return error::ok;
         }
         /** @brief Copy one finite request before its creation charge; performs no native I/O. */
         error stage(protocol::operation operation,std::uint64_t binding,wire::bytes body,std::uint64_t absolute_deadline,ticket& output)noexcept
@@ -125,6 +133,7 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
             auto now=communication::now();if(absolute_deadline<=now)return error::timeout;
             if(absolute_deadline-now>limits.deadline_ns)return error::invalid;
             if(!protocol::request_header({outgoing.data(),protocol::header_bytes},generation,sequence+1,operation,binding,body.size()))return error::invalid;
+            if(audit.stage&&!audit.stage(audit.context,operation,binding,body))return error::denied;
             if(!body.empty())std::memcpy(outgoing.data()+protocol::header_bytes,body.data(),body.size());
             request_bytes=protocol::header_bytes+body.size();sent=header_bytes=reply_bytes=received=0;deadline=absolute_deadline;
             // Never transmit or deliver a sample after its reservation expires. Once
@@ -191,6 +200,7 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
                 {
                     wire::reader reader{header};std::uint64_t ignored{},remote_status{},observed{};
                     reader.u64(ignored);reader.u64(ignored);reader.u64(ignored);reader.u64(remote_status);reader.u64(observed);
+                    if(audit.complete&&!audit.complete(audit.context,generation,sequence+1,static_cast<error>(remote_status),static_cast<effect>(observed),{incoming.data(),reply_bytes}))return fail(error::io);
                     receipt={static_cast<error>(remote_status),static_cast<effect>(observed),++sequence,reply_bytes};state=phase::ready;return error::ok;
                 }
             }

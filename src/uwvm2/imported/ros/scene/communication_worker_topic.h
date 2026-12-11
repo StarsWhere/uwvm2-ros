@@ -117,7 +117,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
         error configure(communication::topic_plan const& policy,communication::type_plan const& schema,communication::node_lease parent,
                         communication_jobs::plan queue,handle native_endpoint,topic_capacity capacity,
                         communication_jobs::admit admit,communication_jobs::charge charge,void* user,
-                        communication_workspace::lease* reservation=nullptr,std::shared_ptr<void> authority_owner={})noexcept
+                        communication_workspace::lease* reservation=nullptr,std::shared_ptr<void> authority_owner={},sros_audit::channel* audit=nullptr)noexcept
         {
             if(!same_process())return error::denied;
             std::unique_lock lock{configuration,std::try_to_lock};if(!lock.owns_lock())return error::again;
@@ -143,6 +143,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
             {
                 auto pending=::uwvm2::utils::container::make_unique<state>();
                 pending->authority_owner=std::move(authority_owner);
+                pending->policy=policy;pending->schema=schema;
                 auto part=queue;part.reserved_bytes=mutation;
                 auto status=pending->effects.configure(part,admit,charge,user);if(status!=error::ok)return status;
                 part.reserved_bytes=observation;status=pending->observations.configure(part,admit,charge,user);if(status!=error::ok)return status;
@@ -150,10 +151,10 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 {part.reserved_bytes=mutation;status=pending->acknowledgements.configure(part,admit,charge,user);}
                 else
                 {part.reserved_bytes=receive;status=pending->receiver.configure(part,{native_endpoint,queue.provider_generation,policy.max_message_bytes,
-                    receive_direction::topic,schema.type_identity,schema.encoding,schema.validate},admit,charge,user);}
+                    receive_direction::topic,schema.type_identity,schema.encoding,schema.validate},admit,charge,user,{},audit,pending->policy.resolved_name,pending->schema.type_identity);}
                 if(status!=error::ok)return status;
                 status=pending->closure.configure(queue,native_endpoint,admit,charge,user);if(status!=error::ok)return status;
-                pending->queue=queue;pending->policy=policy;pending->schema=schema;pending->node=std::move(parent);
+                pending->queue=queue;pending->node=std::move(parent);
                 if(reservation)pending->reservation=std::move(*reservation);
                 owned=std::move(pending);configured.store(true,std::memory_order_release);return error::ok;
             }

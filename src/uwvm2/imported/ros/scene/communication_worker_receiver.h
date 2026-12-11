@@ -20,6 +20,7 @@
 #pragma once
 #include "communication_receives.h"
 #include "communication_correlations.h"
+#include "communication_sros_audit.h"
 #include <uwvm2/utils/container/shared.h>
 namespace uwvm2::imported::ros::scene::communication_worker
 {
@@ -43,6 +44,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
         std::size_t size{};
         bool configured{},delivering{},poisoned{};
         std::atomic<bool> stopping{};
+        sros_audit::channel* audit{};std::string_view audit_topic,audit_type;std::uint64_t audited_sequence{};
         mutable std::mutex mutex;
         pid_t process{::getpid()};
         bool same_process()const noexcept{return process==::getpid();}
@@ -64,7 +66,8 @@ namespace uwvm2::imported::ros::scene::communication_worker
          * Topic receivers reject a service table. Zero/missing capacity fails.
          */
         error configure(communication_jobs::plan selected,receive_schema schema,communication_jobs::admit validate,
-                        communication_jobs::charge charge,void* user,std::shared_ptr<correlations> correlations={})noexcept
+                        communication_jobs::charge charge,void* user,std::shared_ptr<correlations> correlations={},
+                        sros_audit::channel* audit_channel=nullptr,std::string_view topic_name={},std::string_view type_name={})noexcept
         {
             if(!same_process())return error::denied;
             // A factory may hold the registry while configuring. Runtime
@@ -75,6 +78,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
             if(!validate||!charge||!schema.payload_bytes||schema.payload_bytes>4u*1024u*1024u||selected.reserved_bytes<schema.payload_bytes)return error::invalid;
             bool topic=schema.direction==receive_direction::topic;
             if(topic?bool(correlations):!correlations)return error::invalid;
+            if(audit_channel&&(!topic||topic_name.empty()||type_name.empty()))return error::invalid;
             if(correlations&&!correlations->matches(selected.authority,selected.resource,schema.native_endpoint,selected.provider_generation,
                 schema.direction==receive_direction::service_response?communication_worker::correlations::role::client:communication_worker::correlations::role::server))return error::denied;
             try
@@ -83,7 +87,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                 auto queued=selected;queued.reserved_bytes-=schema.payload_bytes;
                 auto status=transport.configure(queued,schema,validate,charge,user);if(status!=error::ok)return status;
                 payload=std::move(buffer);mapping=std::move(correlations);policy=selected;direction=schema.direction;
-                admission=validate;context=user;configured=true;return error::ok;
+                admission=validate;context=user;audit=audit_channel;audit_topic=topic_name;audit_type=type_name;configured=true;return error::ok;
             }
             catch(std::bad_alloc const&){return error::no_memory;}catch(...){return error::invalid;}
         }
@@ -126,6 +130,18 @@ namespace uwvm2::imported::ros::scene::communication_worker
             }
             held.release();
             if(status==error::ok){group_lease current;status=admission(context,origin,current);}
+            if(status==error::ok&&topic&&audit)
+            {
+                auto sequence=transport.current_wire_sequence();
+                if(!sequence)status=error::io;
+                else if(sequence!=audited_sequence)
+                {
+                    std::array<char,65> digest{};
+                    if(!sros_audit::payload(audit_type,{payload.data(),size},digest)||!audit->emit(policy.provider_generation,sequence,"take",audit_topic,digest.data()))
+                    {stopping.store(true);status=error::io;}
+                    else audited_sequence=sequence;
+                }
+            }
             lock.lock();delivering=false;return status;
         }
         /** @brief Recover exact asynchronous settlement evidence without a second debit.

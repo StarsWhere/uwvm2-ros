@@ -1276,7 +1276,22 @@ namespace uwvm2::uwvm::imported::scene
             else if constexpr(acting)checked=dispatcher.preflight_action(caller,Action,cap,static_cast<std::size_t>(size));
             else if constexpr(observing)checked=dispatcher.preflight_observation<Action>(caller,cap,static_cast<std::size_t>(size));
             else checked=dispatcher.preflight_creation(caller,Action,cap,static_cast<std::size_t>(size));
-            if(checked!=model::error::success)return static_cast<unsigned>(checked);
+            if(checked!=model::error::success)
+            {
+                if constexpr(ordinary)
+                {
+                    if constexpr(Action==communication::operation::topic_open)
+                    {
+                        if(checked==model::error::denied&&size>=16&&size<=2048&&capacity>=48)
+                        {
+                            std::array<std::uint8_t,2048> denied{};
+                            if(runtime::preload_memory_read_host_api(memory,request,denied.data(),static_cast<std::size_t>(size)))
+                                (void)dispatcher.audit_denied_challenge(caller,cap,{denied.data(),static_cast<std::size_t>(size)});
+                        }
+                    }
+                }
+                return static_cast<unsigned>(checked);
+            }
             std::conditional_t<acting||observing,model::communication_workspace::lease,model::communication_dispatch::workspace_lease> reservation;
             model::byte_buffer dynamic;std::array<std::uint8_t,48> fixed;
             model::bytes input;
