@@ -1,0 +1,370 @@
+{
+  "rosType": "rcl_interfaces/srv/GetParameters",
+  "requestsPerCase": 2,
+  "network": "private plaintext loopback",
+  "direct": [
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "completed": 2,
+      "receiptSha256": "b346279838e9b45043ae1fa882768d02bf4a1b7d2605577b49afb91aeefc2983"
+    },
+    {
+      "client": [
+        "humble",
+        "rmw_cyclonedds_cpp"
+      ],
+      "server": [
+        "humble",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 2,
+      "receiptSha256": "0722aff8e9690758214d8d4c644375eab44c415e049ebfad142b0ca6e5740132"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "humble",
+        "rmw_fastrtps_cpp"
+      ],
+      "completed": 2,
+      "receiptSha256": "bc744e90d9c0cb0b4e6f6fd4321bbb2e215c9ec0a2ca1e46beee814dc6345695"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "humble",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "74531dd507c42edab747113d2738ae5f3484bb98e3c966bd92d7394e578159b7"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "dashing",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "4dfcb7a42fe688d71988a47759882a2785323b0952911781e1f926d30afea067"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "eloquent",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "3fa26037ea6411364cf2c2393e23c947d2d8ffa84410a4d4d41011feeb39b3cb"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "foxy",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "9c363e4fb81d5396a18b6116fd3729a79b1f2570cbd5807a5d54bbb8637cb50f"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "galactic",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "3f118987eff057f046a277070e18bd07e84ec951ad70e0959512343359d86114"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "iron",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "8f9ff7e7f9bb2b757ad89629327ced9403d02cc050d1cd78b59dde0739ebc752"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "kilted",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "184b30f56ba83114378ffc623ae07e70fff2761eece5b46c743a8c1e6b4a0ff0"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "lyrical",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "81ced8e41ec41f0de0337f0244ac3fc47fc3f18194d81e83e533e5b43d712ecb"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "rolling",
+        "rmw_cyclonedds_cpp"
+      ],
+      "completed": 0,
+      "clientExit": 3,
+      "serverExit": 3,
+      "receiptSha256": "92534423240b76e3cbef8229094f771a251a99a2f550bcb150062258dd0c19d0"
+    }
+  ],
+  "relay": {
+    "client": [
+      "jazzy",
+      "rmw_fastrtps_cpp"
+    ],
+    "server": [
+      "humble",
+      "rmw_cyclonedds_cpp"
+    ],
+    "domains": {
+      "client": 61,
+      "server": 62,
+      "topics": 63
+    },
+    "observed": {
+      "challenge": "163132244",
+      "cases": {
+        "with-relay": {
+          "exits": {
+            "server": 0,
+            "egress": 0,
+            "ingress": 0,
+            "client": 0
+          },
+          "passed": true
+        },
+        "missing-egress": {
+          "exits": {
+            "ingress": 3,
+            "client": 3
+          },
+          "passed": true
+        }
+      }
+    },
+    "receiptSha256": "ca3a9c7a41c65697e6433349f1eb2a1c23ffdf9c680ea9a8bfb27cf6fca3abb5"
+  },
+  "qualifiedRelayPairs": [
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "dashing",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 62
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "358848c0690b88ff6693116168300f9ab506074c715a8f8331368284d0c8a9b8"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "eloquent",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 62
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "4558361bb3ec7746c4a7357a034656406df8312181269a52765c7ae72d511d1a"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "foxy",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 62
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "b1f8e47ca9a26181a7c2d7a5e36aa74391f228dd0fd77f233459a0bbe77cc5a8"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "galactic",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 63
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "13d154dc171b01f68b409979c3561bc81bb8b08a22bf8f470ffc254d6321b457"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "humble",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 63
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "5560428234c922a1a79ef53f2a9c133474186294b781834b250f1bab412766a3"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "iron",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 63
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "695bd99573ec1e67f1442e04cb4c27d78f66ead654f44ffd0122b5db6de89ed5"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "kilted",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 63
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "2725014e568affde068894d9f2b6aa5a12a84199ad364c01f4dbfa8ab208d5b0"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "lyrical",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 63
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "a5ea1055cf0617f9e77f04efba4bf23f8b8e5e4089535224d779c2b9e4f72ce8"
+    },
+    {
+      "client": [
+        "jazzy",
+        "rmw_fastrtps_cpp"
+      ],
+      "server": [
+        "rolling",
+        "rmw_cyclonedds_cpp"
+      ],
+      "domains": {
+        "client": 61,
+        "server": 62,
+        "topics": 63
+      },
+      "typedReplies": 2,
+      "missingEgressRejected": true,
+      "receiptSha256": "c140a3e5675970f1097876e78faf3a1959b5fff81a6d8f651b73598ee6f365d4"
+    }
+  ]
+}

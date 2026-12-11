@@ -82,7 +82,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm1p1
     };
 
     template <::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
-    using operand_stack_type = ::uwvm2::utils::container::validation_vector<operand_stack_storage_t<Fs...>>;
+    using operand_stack_type = ::uwvm2::utils::container::validation_scratch_vector<operand_stack_storage_t<Fs...>>;
 
     template <typename T>
     struct fast_io_native_typed_global_allocator_guard
@@ -181,7 +181,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm1p1
 
     namespace details
     {
-        inline constexpr auto ref_func_opcode{static_cast<wasm1_code>(static_cast<wasm_byte>(wasm1p1_code::ref_func))};
 
         [[noreturn]] inline constexpr void fail_feature_required(::std::byte const* const op_begin,
                                                                  ::uwvm2::validation::error::code_validation_error_impl& err,
@@ -289,50 +288,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm1p1
             return value;
         }
 
-        inline constexpr void append_unique_ref(::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>& refs,
-                                                ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 const func_idx)
-        {
-            if(::std::find(refs.begin(), refs.end(), func_idx) == refs.end()) { refs.push_back(func_idx); }
-        }
-
-        template <typename ConstExpr>
-        inline constexpr void collect_const_expr_refs(ConstExpr const& expr,
-                                                      ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>& refs)
-        {
-            for(auto const& op: expr.opcodes)
-            {
-                if(op.opcode == ref_func_opcode) { append_unique_ref(refs, op.storage.ref_func_idx); }
-            }
-        }
-
-        template <::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
-        inline constexpr void
-            collect_declared_refs(::uwvm2::parser::wasm::binfmt::ver1::wasm_binfmt_ver1_module_extensible_storage_t<Fs...> const& module_storage,
-                                  ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>& refs)
-        {
-            auto const& exportsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<
-                ::uwvm2::parser::wasm::standard::wasm1::features::export_section_storage_t<Fs...>>(module_storage.sections)};
-            for(auto const& exp: exportsec.exports)
-            {
-                if(exp.exports.type == ::uwvm2::parser::wasm::standard::wasm1::type::external_types::func)
-                {
-                    append_unique_ref(refs, exp.exports.storage.func_idx);
-                }
-            }
-
-            auto const& globalsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<
-                ::uwvm2::parser::wasm::standard::wasm1::features::global_section_storage_t<Fs...>>(module_storage.sections)};
-            for(auto const& global: globalsec.local_globals) { collect_const_expr_refs(global.expr, refs); }
-
-            auto const& elemsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<
-                ::uwvm2::parser::wasm::standard::wasm1::features::element_section_storage_t<Fs...>>(module_storage.sections)};
-            for(auto const& elem: elemsec.elems)
-            {
-                auto const& segment{elem.storage.segment};
-                for(auto const func_idx: segment.vec_funcidx) { append_unique_ref(refs, func_idx); }
-                for(auto const& expr: segment.vec_expr) { collect_const_expr_refs(expr, refs); }
-            }
-        }
     }  // namespace details
 
     template <::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
@@ -447,12 +402,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm1p1
 
         auto const& wasm1p1_para{::uwvm2::parser::wasm::standard::wasm1p1::features::get_wasm1p1_parameter(fs_para)};
 
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32> declared_refs{};
-        details::collect_declared_refs(module_storage, declared_refs);
-
         // control-flow stack
         using curr_block_type = block_t<Fs...>;
-        ::uwvm2::utils::container::validation_vector<curr_block_type> control_flow_stack{};
+        ::uwvm2::utils::container::validation_scratch_vector<curr_block_type> control_flow_stack{};
 
         // operand stack
         using curr_operand_stack_value_type = operand_stack_value_type<Fs...>;
@@ -1164,7 +1116,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm1p1
                     ::uwvm2::parser::wasm::base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
                 }
 
-                if(::std::find(declared_refs.begin(), declared_refs.end(), func_index) == declared_refs.end()) [[unlikely]]
+                if(!elemsec.declared_refs.contains(func_index, false)) [[unlikely]]
                 {
                     err.err_curr = op_begin;
                     err.err_selectable.wasm1p1_undeclared_ref_func.function_index = func_index;
@@ -4531,16 +4483,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm1p1
                     { details::fail_invalid_immediate(op_begin, err, u8"obsolete FC memtag encoding; regenerate with FF packed-u32"); }
                     if(auto const* memtag{::uwvm2::extension::memtag::find_instruction(subopcode)}; memtag != nullptr)
                     {
-                        if(wasm1p1_para.disable_memtag_extension) [[unlikely]]
+                        if(wasm1p1_para.disable_adm_extension || wasm1p1_para.disable_memtag_extension) [[unlikely]]
                         {
                             details::fail_feature_required(op_begin, err, subopcode,
-                                ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension,
+                                wasm1p1_para.disable_adm_extension ? ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::adm_extension :
+                                    ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension,
                                 ::uwvm2::parser::wasm::base::wasm1p1_error_subject::instruction);
                         }
                         auto const memory_index{details::read_leb128<
                             ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>(
                                 code_curr, code_end, op_begin, err, u8"memtag.memoryidx")};
                         check_memory_index_zero(op_begin, memory_index, u8"memtag");
+                        auto const& memory{imported_memory_count ? imported_memories.index_unchecked(0u)->imports.storage.memory :
+                            memsec.memories.index_unchecked(0u)};
+                        if(!::uwvm2::extension::memtag::is_tagged_memory(memory)) [[unlikely]]
+                        { details::fail_invalid_immediate(op_begin, err, u8"memtag instruction requires a WasmMTE memory"); }
                         validate_i32_operands(op_begin, u8"memtag", memtag->operand_count);
                         if(memtag->result_count != 0u) { operand_stack.push_back({curr_operand_stack_value_type::i32}); }
                         break;

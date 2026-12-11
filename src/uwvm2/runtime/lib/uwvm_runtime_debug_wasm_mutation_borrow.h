@@ -372,7 +372,7 @@
         template<typename Type>
         [[nodiscard]] static bool mutation_same_memory_type(Type const& a,Type const& b) noexcept
         {
-            return a.address64==b.address64 && a.shared==b.shared && a.limits.min==b.limits.min &&
+            return a.address64==b.address64 && a.shared==b.shared && a.page_size_log2==b.page_size_log2 && a.adm_bits==b.adm_bits && a.memtag==b.memtag && a.limits.min==b.limits.min &&
                 a.limits.present_max==b.limits.present_max && (!a.limits.present_max || a.limits.max==b.limits.max);
         }
         template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
@@ -425,12 +425,13 @@
                 auto const& actual{state.modules[owner].module->imported_memory_vec_storage.index_unchecked(record)};
                 using kind=typename ::std::remove_cvref_t<decltype(actual)>::imported_memory_link_kind;
                 auto const& declaration{actual.import_type_ptr->imports.storage.memory};
-                if(declaration.address64!=address64 || declaration.shared!=shared) { return false; }
+                if(declaration.address64!=address64 || declaration.shared!=shared || declaration.page_size_log2!=expected.page_size_log2 || declaration.adm_bits!=expected.adm_bits || declaration.memtag!=expected.memtag) { return false; }
                 if(actual.link_kind==kind::defined)
                 {
                     if(!mutation_memory_owner<false>(state,actual.target.defined_ptr,owner,local)) { return false; }
                     auto const& defined{state.modules[owner].module->local_defined_memory_vec_storage.index_unchecked(local)};
-                    return defined.memory_type_ptr->address64==address64 && defined.memory_type_ptr->shared==shared;
+                    return defined.memory_type_ptr->address64==address64 && defined.memory_type_ptr->shared==shared &&
+                        defined.memory_type_ptr->page_size_log2==expected.page_size_log2 && defined.memory_type_ptr->adm_bits==expected.adm_bits && defined.memory_type_ptr->memtag==expected.memtag;
                 }
                 if(actual.link_kind!=kind::imported) { return false; }
                 next=actual.target.imported_ptr; // Compare membership again BEFORE reading next pointee.
@@ -473,7 +474,8 @@
             ::uwvm2::uwvm::debugger::wasm_mutation::result& result) const noexcept
         {
             auto const& declaration{*actual.memory_type_ptr}; // whole closure proved exact parser pointer.
-            auto const bounds{::uwvm2::uwvm::runtime::storage::checkpoint_effective_memory_bounds(declaration.address64,actual.effective_limits)};
+            auto const bounds{::uwvm2::uwvm::runtime::storage::checkpoint_effective_memory_bounds(
+                declaration.address64, actual.effective_limits, declaration.adm_bits, declaration.memtag)};
             if(actual.memory.custom_page_size_log2!=16u || length%65536u!=0u || length/65536u<bounds.minimum || length/65536u>bounds.maximum ||
                length>static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()) || (length!=0u && begin==nullptr) ||
                length>UINTPTR_MAX-reinterpret_cast<::std::uintptr_t>(begin) || (declaration.shared && !declaration.limits.present_max))
@@ -503,24 +505,9 @@
             Memory const& memory,::uwvm2::uwvm::debugger::wasm_mutation::request const& requested,
             ::uwvm2::uwvm::debugger::wasm_mutation::result& result) const noexcept
         {
-            if constexpr(Memory::can_mmap)
-            {
-                if(memory.memory_length_p==nullptr) { result.status=copy_status::invalid_data;return false; }
-                // Stable mmap base, genuine ALL-stop/closedhost closure excludes
-                // payload stores/grow. No ordinary software access guard added.
-                return mutation_memory_extent(actual,memory.memory_begin,memory.memory_length_p->load(::std::memory_order_acquire),requested,result);
-            }
-            else if constexpr(Memory::support_multi_thread)
-            {
-                if(memory.growing_flag_p==nullptr || memory.active_ops_p==nullptr) { result.status=copy_status::invalid_data;return false; }
-                census_allocator_quiescence guard{memory.growing_flag_p};
-                // NEVER wait on a backend operation while ONE cohort is held.
-                // A busy descriptor must be retried at a fresh management stop.
-                if(guard.flag==nullptr || memory.active_ops_p->load(::std::memory_order_acquire)!=0u)
-                { result.status=copy_status::unavailable_foreign_host_state;return false; }
-                return mutation_memory_extent(actual,memory.memory_begin,memory.memory_length,requested,result);
-            }
-            else { return mutation_memory_extent(actual,memory.memory_begin,memory.memory_length,requested,result); }
+            static_assert(Memory::can_mmap);
+            if(memory.memory_length_p==nullptr) { result.status=copy_status::invalid_data;return false; }
+            return mutation_memory_extent(actual,memory.memory_begin,memory.memory_length_p->load(::std::memory_order_acquire),requested,result);
         }
         [[nodiscard]] bool mutate_memory(work& state,::uwvm2::uwvm::debugger::wasm_mutation::request const& requested,
             ::uwvm2::uwvm::debugger::wasm_mutation::result& result) const noexcept
@@ -537,6 +524,27 @@
             result.module=state.modules[owner].id;result.index=static_cast<::std::uint64_t>(imports)+static_cast<::std::uint64_t>(local);
             auto const& actual{module.local_defined_memory_vec_storage.index_unchecked(local)}; // owned local bound above.
             return mutation_memory_backend(actual,actual.memory,requested,result);
+        }
+        [[nodiscard]] static bool write_parked_frame_slot(capture const& actual, capture::logical_frame const& frame,
+            ::std::size_t slot, ::uwvm2::runtime::checkpoint::native_value const& value) noexcept
+        {
+            auto const addresses{actual.resumable_local_addresses_};
+            if(addresses.empty())
+            { return actual.actual_shadow_->mutate_observer_slot(frame.identity,frame.plan,frame.site,slot,value); }
+            auto const& site{frame.plan->get().sites[static_cast<::std::size_t>(frame.site-1u)]};
+            if(addresses.size()%sizeof(void*)!=0u || addresses.size()/sizeof(void*)!=site.local_count ||
+               slot>=site.local_count) { return false; }
+            // Only this capture's current, parked native leaf owns the table.
+            // Its exact original-index alloca stores the declared carrier width.
+            ::std::byte* cell{};
+            ::std::memcpy(::std::addressof(cell),addresses.data()+slot*sizeof(cell),sizeof(cell));
+            auto const kind{value.declaration.type.kind};
+            auto const width{kind==core_kind::reference ? sizeof(reference) : kind==core_kind::v128 ? 16u :
+                kind==core_kind::i32 || kind==core_kind::f32 ? 4u : 8u};
+            if(cell==nullptr || !actual.actual_shadow_->replace_resumable_local(
+                frame.identity,frame.plan,frame.site,slot,frame.values[slot],value)) { return false; }
+            ::std::memcpy(cell,value.bits.data(),width);
+            return true;
         }
         [[nodiscard]] ::uwvm2::uwvm::debugger::wasm_mutation::result mutate_selected(
             ::uwvm2::uwvm::debugger::wasm_mutation::request const& requested) const noexcept
@@ -583,7 +591,7 @@
                     else if(value.type.kind!=declared.kind)
                     { result.status=copy_status::available;result.reason=wm::refusal::type_mismatch;return result; }
                     auto next{frame.values[slot]};next.bits=value.carrier.bits;
-                    if(!current_scope() || !actual->actual_shadow_->mutate_observer_slot(frame.identity,frame.plan,frame.site,slot,next))
+                    if(!current_scope() || !write_parked_frame_slot(*actual,frame,slot,next))
                     { result.status=copy_status::stale_stop_or_generation;return result; }
                     frame.values[slot]=next;frame.numeric_packet_pending=false;
                     result.status=copy_status::available;result.reason=wm::refusal::none;

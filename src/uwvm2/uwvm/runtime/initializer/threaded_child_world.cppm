@@ -36,6 +36,7 @@ export module uwvm2.uwvm.runtime.initializer:threaded_child_world;
 import fast_io;
 import uwvm2.utils.container;
 import uwvm2.runtime.wasm_threads;
+import uwvm2.runtime.compiler.shared.wasm_memory64;
 import :init;
 import :threaded_registry_view;
 import uwvm2.runtime.gc.entry_admission;
@@ -63,6 +64,7 @@ import uwvm2.uwvm.imported.wasi.wasip1.storage;
 import uwvm2.uwvm.wasm;
 import uwvm2.uwvm.runtime.storage;
 import uwvm2.runtime.memtag.static_allocation;
+import uwvm2.extension.memtag.storage;
 #ifndef UWVM_MODULE
 #define UWVM_MODULE
 #endif

@@ -14,9 +14,10 @@ credentials, regardless of its debugger permission.
 
 Linux and the product's bundled LLVM full compiler are supported, with the real
 native owner table, CFI and unwind ownership checks retained. One privately owned
-immutable main Wasm image is admitted. No Wasm start section, preloaded module,
-shared memory, imported memory/global/table, resumable checkpoint profile or unknown
-native provider is admitted. A debugger may use the private observation-only profile;
+immutable main Wasm image is admitted. A private reactor may have the static
+WasmMTE data-pointer initializer described below. Other Start functions, preloaded
+modules, shared memory, imported memory/global/table, resumable checkpoint profiles
+and unknown native providers are refused. A debugger may use the private observation-only profile;
 it has no resumable continuation or checkpoint restore authority. An exported `_start` command executes once after authorized launch; an
 update does not rerun it. Synchronous builtin WASIp1 imports may retain their
 explicit contract for function and policy transactions. Other providers are
@@ -36,6 +37,51 @@ from a complete target image at most 64 MiB. Function indices are local indices,
 excluding imported functions. Each body passes the real feature-aware Wasm
 validator and LLVM compiler. Non-code changes cannot be hidden in a function
 permit. Custom sections are included in this comparison.
+
+### Private WasmMTE reactors
+
+An installed `wroc` or `wrocxx` can link a private reactor with ordinary
+Objective-C or Objective-C++ globals. Compile the application with each release's
+business change and link each generation using the same profile and exports.
+The following commands build one generation with the installed Objective-C SDK.
+
+```sh
+wroc --target wasm64_adm16 --core 3.0 --std c17 -O0 -g --mte --eh --no-threads -c sensor.m -o sensor.o
+wroc --target wasm64_adm16 --core 3.0 --std c17 -O0 -g --mte --eh --no-threads --reactor --export _start --export value sensor.o -o sensor.wasm
+```
+
+For an Objective-C++ `.mm` input use `wrocxx --std c++20` with the same profile.
+Use the signed launch options below with the selected memory64, WasmADM and
+WasmMTE module policy. For a function update, authorize the changed **local**
+function index and the entire target file. Keep the same process and launch nonce
+through PREPARE, READY and COMMIT. Business calls use the approved export index.
+
+After full validation, the manager decodes a local, argument-free Start whose
+entire body consists of same-width 32- or 64-bit static pointer relocations.
+There is one private tagged memory. Each store addresses a distinct initialized
+word in its active data. Each source base lies in a declared static allocation.
+An optional signed addend may select another byte or the one-past address of that
+allocation. The actual slot must contain that raw address. The VM proves all
+destination tags and preimages before applying any relocation. It uses the
+owner's runtime tag geometry and allocation tags, including at one-past addresses.
+The linker function name has no role in admission.
+
+Cold initialization precedes the signed launch. The manager fixes the Start
+body for the lifetime of the instance. An independently selected command runs
+once after LAUNCH. Function updates preserve live pointer words, pointees and
+tags. To change the initializer or its data layout, use a fresh authorized
+deployment. Run `python3 test/0017.runtime/run_signed_memtag_relocations.py --vm PATH --out DIR`
+to exercise signed publication, live state and refusal cases. [中文用法](production-update.zh.md)
+
+`parser.limit.module-code-bytes` counts one encoded body per local function,
+from the local declarations through the final `end`. PREPARE checks every
+body in the complete target. Publication checks the selected bodies together
+with the functions that keep their current generations. A batch can grow one
+body and shrink another up to the same total. DEV replacement and checkpoint
+restoration use the same accounting per module. The process parser pool charges
+retained replacement section bytes until their owners retire. The
+`section_storage_bytes` limit counts native records per parse, including the
+one-body section used to parse a replacement.
 
 An immutable update requires every local function explicitly selected. Each
 new generated engine maps its immutable loads to a new independently owned
@@ -110,7 +156,9 @@ uwvm2-ros --runtime-aot --debug-permissions limited \
   --run component.wasm
 ```
 
-The optional business export authorizes one local export and its exact scalar ABI.
+The optional business export authorizes one local export and its exact scalar ABI
+in the signed launch's module instance. A debugger snapshot that replaces this
+instance ends the grant for subsequent calls.
 Without it the channel cannot invoke guest functions. It never exposes arbitrary
 private calls, memory, registers or evaluation. Guest WASI/ROS grants remain
 separate. Management options are not guest arguments or environment.
@@ -188,7 +236,15 @@ lease is acknowledged before processing subsequent management requests.
 The effective contract is SHA-256 of the approved external reference followed by
 the VM's canonical effective-policy fingerprint. The latter includes the actual
 module binding, exact interfaces, operations, limits, approved args/env and native
-resource incarnations. Dynamic consumption, offsets and normal close operations
+resource incarnations. Version 7 of the execution-safety measurement records the
+active main module's effective parser and initializer limits as little-endian
+64-bit values. The four inherited parser byte limits and all 15 initializer
+limits use the smaller of the module setting and its process ceiling.
+`input-bytes` and `section_storage_bytes` also respect `PTRDIFF_MAX`. Each
+local memory definition contributes its owner's resolved tag backend alongside
+its guest tag layout and logical page limits. Live and projected contracts use
+the same encoding. The supervisor signs the effective contract returned
+by this VM generation. Dynamic consumption, offsets and normal close operations
 do not replenish the contract. Prepare, READY and publication recheck the actual
 base policy. For a policy transaction the target reference and exact policy bytes
 are signed; the VM computes the target effective contract and seals it into the
@@ -204,7 +260,11 @@ not local device authority.
 ## Transaction and lifetime
 
 1. PREPARE authenticates the exact base, target, scope and declaration, and owns
-   immutable target bytes. No later path read can substitute the artifact.
+   immutable target bytes. The cold session pins the installed source. An identical
+   target can share that source. A changed target reserves its complete length
+   against the main module's effective input limit and the process live-input
+   budget before copying. A reset that retains data-segment views pins the same
+   target bytes. A refused reservation returns `exhausted` and discards the candidate.
 2. Actual maintenance ownership and root-admission fencing exclude another update,
    debug mutation or reset. Real execution leases drain; old callers finish on A.
    B and migration never read/write production mutable state while writers remain.

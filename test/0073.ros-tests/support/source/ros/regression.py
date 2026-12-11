@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -16,6 +17,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--wat2wasm', default='wat2wasm')
     parser.add_argument('--cc', default=os.environ.get('CC', 'cc'))
+    parser.add_argument('--engine', choices=('int', 'aot'))
+    parser.add_argument('--expect-native-preload-disabled', action='store_true')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[5]
     out = args.out.resolve()
@@ -23,13 +26,15 @@ def main():
     rows = []
     commands = []
 
-    def run(name, command, expected_stdout=None):
+    def run(name, command, expected_stdout=None, expected_exit=0, diagnostic=b''):
         commands.append(command)
         try:
             result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             (out/(name+'.stdout.log')).write_bytes(result.stdout)
             (out/(name+'.stderr.log')).write_bytes(result.stderr)
-            ok = result.returncode == 0 and (expected_stdout is None or result.stdout == expected_stdout)
+            stderr_text = re.sub(rb'\x1b\[[0-9;]*m', b'', result.stderr)
+            ok = (result.returncode == expected_exit and diagnostic in stderr_text
+                  and (expected_stdout is None or result.stdout == expected_stdout))
             rows.append({'name':name, 'status':'PASS' if ok else 'FAIL', 'returncode':result.returncode})
             return ok
         except FileNotFoundError as error:
@@ -60,14 +65,28 @@ def main():
         (else (return_call $factorial (i32.sub (local.get $n) (i32.const 1)) (i32.mul (local.get $acc) (local.get $n))))))
       (func (export "_start")
        (if (i32.ne (call $factorial (i32.const 5) (i32.const 1)) (i32.const 120)) (then unreachable))))'''
+    vm = [str(args.uwvm.resolve())]
+    if args.engine:
+        vm += ['--runtime-' + args.engine]
+    if args.engine == 'aot':
+        vm += ['--runtime-llvm-jit-cache-path', 'disable', '--runtime-compile-threads', '0']
     for name, wat, expected in [('wasi_preview1',wasi,b'WASI\n'),('wasi_memory64',memory64,None),('runtime_tail',tail,None)]:
         source = out/(name+'.wat'); binary = out/(name+'.wasm')
         source.write_text(wat)
         if run(name+'_compile',[args.wat2wasm,'--enable-all',str(source),'-o',str(binary)]):
-            features = ['--wasm-feature-enable-memory64'] if name == 'wasi_memory64' else ['--wasm-feature-enable-tail-call'] if name == 'runtime_tail' else []
-            run(name,[str(args.uwvm.resolve()),*features,'--run',str(binary),'hello','world'],expected)
+            features = ['--wasm-policy-global', 'parser.memory64', 'on'] if name == 'wasi_memory64' else ['--wasm-policy-global', 'parser.tail-call', 'on'] if name == 'runtime_tail' else []
+            if name.startswith('wasi_'):
+                args_api = 'args_sizes_get' if name == 'wasi_preview1' else 'args_sizes_get_wasm64'
+                features += ['-Wname', 'main', '--wasip1-single-create', 'main', '--wasip1-single-enable', 'main',
+                             '--wasip1-single-interface', 'main', args_api, 'allow', '--wasip1-single-grant', 'main', 'args']
+                if name == 'wasi_preview1':
+                    features += ['--wasip1-single-interface', 'main', 'fd_write', 'allow', '--wasip1-single-grant', 'main', 'stdout.write']
+            run(name,[*vm,*features,'--run',str(binary),'hello','world'],expected)
     plugin = out/'libregdl.so'
-    if run('trusted_dl_compile',[*shlex.split(args.cc),'-std=c17','-shared','-fPIC',str(root/'examples/0002.dl/regdl.c'),'-o',str(plugin)]):
+    if args.expect_native_preload_disabled:
+        run('native_preload_disabled', [*vm, '--wasm-register-dl', str(plugin), 'dl.example'],
+            expected_exit=126, diagnostic=b'invalid parameter: --wasm-register-dl')
+    elif run('trusted_dl_compile',[*shlex.split(args.cc),'-std=c17','-shared','-fPIC',str(root/'examples/0002.dl/regdl.c'),'-o',str(plugin)]):
         guest = out/'trusted_dl.wasm'
         if run('trusted_dl_guest_compile',[args.wat2wasm,'--enable-all',str(root/'examples/0002.dl/main.wat'),'-o',str(guest)]):
             run('trusted_dl',[str(args.uwvm.resolve()),'--wasip1-global-expose-host-api','--wasm-register-dl',str(plugin),'dl.example','--wasm-set-preload-module-attribute','dl.example','copy','all','--run',str(guest),'hello','world'])

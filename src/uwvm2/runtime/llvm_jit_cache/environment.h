@@ -487,13 +487,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
         details::append_cache_key_value(out, u8"x86-tailcc-aligned-frame-backport", u8"unqualified");
 #endif
 #if defined(__arm__) || defined(_M_ARM)
-        // This repair changes generated caller code without changing the
-        // argument layout. Old objects/checkpoints must not bypass admission.
-        details::append_cache_key_value(out, u8"arm-tailcc-admission", u8"callee-pop-sp-capability-v1");
-# if defined(LLVM_UWVM_ARM_CALLEE_POP_SP_FIXED) && LLVM_UWVM_ARM_CALLEE_POP_SP_FIXED == 1
+        // This repair changes generated caller code and EHABI unwind metadata
+        // without changing the argument layout. Old objects/checkpoints must
+        // not bypass admission.
+        details::append_cache_key_value(out, u8"arm-tailcc-admission", u8"callee-pop-sp-unwind-capability-v2");
+# if defined(LLVM_UWVM_ARM_CALLEE_POP_SP_FIXED) && LLVM_UWVM_ARM_CALLEE_POP_SP_FIXED == 1 && \
+     defined(LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED) && LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED == 1
         details::append_cache_key_value(out, u8"arm-tailcc-callee-pop-sp", u8"fixed");
+        details::append_cache_key_value(out, u8"arm-tailcc-ehabi-unwind", u8"fixed");
 # else
         details::append_cache_key_value(out, u8"arm-tailcc-callee-pop-sp", u8"unfixed");
+        details::append_cache_key_value(out, u8"arm-tailcc-ehabi-unwind", u8"unfixed");
 # endif
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -549,9 +553,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
 #else
         details::append_cache_key_value(out, u8"mips-n64el-r2-tailcc", u8"producer-default");
 #endif
-        // A limited Memory64 reservation uses software bounds instead of the
-        // fixed partial-guard threshold. Retire older generated address checks.
-        details::append_cache_key_value(out, u8"memory64-reservation-bounds", u8"declared-maximum-v1");
+        // The object key hashes the actual codegen bitcode, including each
+        // referenced owner's span, partial-guard threshold and growth limit.
+        details::append_cache_key_value(out, u8"memory64-reservation-bounds", u8"owner-guard-limit-v2");
         // A guard-using object requires ordinary-context terminal delivery.
         // Neither an unchanged Git label nor an embedder source ID may replay
         // it in a runtime that only has the signal-context emergency exit.
@@ -598,18 +602,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
         // This identity separates the opt-in; it is not proof of provider support.
         details::append_cache_key_value(out, u8"windows-arm64-gnu-native-eh", u8"qualified-provider-itanium-seh-v1");
 #endif
-        // mmap records now carry a per-instance reservation extent. Small 32-bit memories require
-        // software checks; old fixed-window objects must not survive an unchanged embedder source ID.
-        details::append_cache_key_value(out, u8"native-memory-layout", u8"bounded-reservation-aligned64-owner-ordered-size-v4");
-        // mmap emits direct accesses; moving allocations use pinning bridges.
-        // Source/version strings can be identical across these build configurations.
-#if defined(UWVM_SUPPORT_MMAP)
+        details::append_cache_key_value(out, u8"native-memory-layout", u8"owner-reserved-span-aligned64-v5");
         details::append_cache_key_value(out, u8"native-memory-backend", u8"mmap");
-#elif defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-        details::append_cache_key_value(out, u8"native-memory-backend", u8"allocator-concurrent");
-#else
-        details::append_cache_key_value(out, u8"native-memory-backend", u8"allocator-single");
-#endif
         // Do not rely on git/source ids to distinguish products: both builds
         // may deliberately receive the same id from an embedding application.
         details::append_cache_key_value(out, u8"product", cache_product_name);

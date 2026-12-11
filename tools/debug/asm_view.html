@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src __CSP__; script-src 'nonce-__NONCE__';">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<link rel="stylesheet" href="__CSS__"><title>UWVM Assembly</title></head>
+<body>
+<header>
+  <div class="toolbar">
+    <button type="button" data-action="navigate-back" title="Back (Alt+Left)" aria-label="Back" disabled>←</button>
+    <button type="button" data-action="navigate-forward" title="Forward (Alt+Right)" aria-label="Forward" disabled>→</button>
+  </div>
+  <div id="identity">JIT Assembly</div>
+  <div class="exec-bar" role="toolbar" aria-label="Assembly controls">
+    <button type="button" id="capture-btn" class="pill accent" data-action="capture" hidden title="Capture the current JIT machine instruction without executing it so live registers and ASM stepping become active">Capture JIT</button>
+    <button type="button" class="step-btn" data-action="continue" title="Continue (F5)" aria-label="Continue">▶</button>
+    <button type="button" class="step-btn" data-action="next" title="Step Over Instruction (F10)" aria-label="Step Over">↷</button>
+    <button type="button" class="step-btn" data-action="stepIn" title="Step Into Instruction (F11)" aria-label="Step Into">↓</button>
+    <button type="button" class="step-btn" data-action="stepOut" title="Step Out of Function (Shift+F11)" aria-label="Step Out">↑</button>
+    <button type="button" class="pill" data-action="follow" title="Scroll to current instruction">Follow PC</button>
+    <button type="button" id="bytes-btn" class="pill" data-action="toggle-bytes" aria-pressed="false" title="Show or hide raw instruction bytes">Bytes</button>
+    <button type="button" class="pill" data-action="open-registers" title="Open live Registers window">Registers</button>
+  </div>
+  <div id="search-box">
+    <input id="search" type="search" placeholder="Find (Ctrl+F)…" spellcheck="false" aria-label="Find mnemonic, register or hex">
+    <span id="search-count"></span>
+  </div>
+  <form id="jump"><label for="address">Go</label><input id="address" placeholder="+0x0 / 0x…" spellcheck="false" aria-label="Function +offset or PC"><button type="submit">Go</button></form>
+</header>
+<div id="context-bar" role="region" aria-label="Enclosing Wasm and source safepoint" hidden></div>
+<div id="status" role="status">Waiting for stopped frame…</div>
+<div id="listing" role="region" aria-label="JIT machine assembly">
+  <div id="rail" aria-label="Breakpoints and offsets"><div id="rail-rows"></div></div>
+  <div id="code" tabindex="0" role="grid" aria-label="Assembly instructions" aria-readonly="true"><div id="space"><div id="code-rows"></div></div></div>
+</div>
+<div id="notice" role="status" hidden></div>
+<script nonce="__NONCE__" src="__SCRIPT__"></script></body></html>

@@ -10,6 +10,11 @@ import tempfile
 
 CASES = {
     "export-only-ref-func-declaration": (True, '(module (func $f (export "f")) (func (export "_start") ref.func $f ref.is_null if unreachable end))'),
+    "repeated-ref-func-declarations": (True, '''(module
+      (func $f (export "f"))
+      (elem declare func $f $f)
+      (global funcref (ref.func $f))
+      (func (export "_start") ref.func $f ref.is_null if unreachable end))'''),
     "nested-br-table-unwind-void": (True, '(module (func $f (result i32) (block (i32.const 3) (block (i64.const 1) (br_table 1 (i32.const 1))) drop) i32.const 9) (func (export "_start") call $f i32.const 9 i32.ne if unreachable end))'),
     "nested-br-table-unwind-value": (True, '(module (func $f (result i32) (block (result i32) (i32.const 3) (block (i64.const 1) (br_table 1 (i32.const 9) (i32.const 1))))) (func (export "_start") call $f i32.const 9 i32.ne if unreachable end))'),
     "data-local-global": (False, '(module (memory 1) (global i32 (i32.const 0)) (data (global.get 0) "a") (func (export "_start")))'),

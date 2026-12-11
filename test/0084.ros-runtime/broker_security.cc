@@ -5,6 +5,8 @@
 #include <map>
 #include <stdexcept>
 
+using ::uwvm2::utils::container::std_string;
+using ::uwvm2::utils::container::std_vector;
 namespace s=uwvm2::imported::ros::scene;
 namespace r=uwvm2::imported::ros::resources;
 namespace contract=uwvm2::imported::ros::runtime_contract;
@@ -26,18 +28,18 @@ std::uint64_t decode(std::span<std::uint8_t const> bytes,std::size_t word=0)
 struct reply {s::error status{};std::size_t required{};std::vector<std::uint8_t> bytes;unsigned deliveries{};};
 struct fixture
 {
-    int identity{};s::broker broker;s::caller caller{&identity,1};std::map<std::string,s::handle> caps;
+    int identity{};s::broker broker;s::caller caller{&identity,1};std::map<std_string,s::handle> caps;
     fixture()
     {
-        for(auto const& action:contract::operations)assert(broker.permissions.expose(std::string(action.name),s::exposure::allow)==s::error::success);
+        for(auto const& action:contract::operations)assert(broker.permissions.expose(std_string(action.name),s::exposure::allow)==s::error::success);
         assert(broker.permissions.expose("capability.open",s::exposure::allow)==s::error::success);
         assert(broker.permissions.expose("capability.close",s::exposure::allow)==s::error::success);
     }
-    void add(std::string alias,s::purpose purpose,std::initializer_list<std::string> actions,
-             std::string resource="robot-control",std::string binding="local",std::uint64_t maximum=2)
+    void add(std_string alias,s::purpose purpose,std::initializer_list<std_string> actions,
+             std_string resource="robot-control",std_string binding="local",std::uint64_t maximum=2,std::uint64_t members=4)
     {
         s::grant grant;grant.alias=alias;grant.resource=std::move(resource);grant.binding=std::move(binding);
-        grant.kind=purpose;grant.actions=actions;grant.max_resources=maximum;grant.max_wait_members=4;grant.max_wait_ns=5000000000;
+        grant.kind=purpose;grant.actions=actions;grant.max_resources=maximum;grant.max_wait_members=members;grant.max_wait_ns=5000000000;
         assert(broker.permissions.configure(std::move(grant))==s::error::success);caps.emplace(std::move(alias),0);
     }
     void start()
@@ -45,7 +47,7 @@ struct fixture
         assert(broker.permissions.enroll(caller)==s::error::success);
         for(auto& [alias,cap]:caps)assert(broker.permissions.open(caller,alias,cap)==s::error::success);
     }
-    reply call(std::string const& alias,op operation,std::initializer_list<std::uint64_t> request,std::size_t capacity=32)
+    reply call(std_string const& alias,op operation,std::initializer_list<std::uint64_t> request,std::size_t capacity=32)
     {
         reply result;auto input=encode(request);
         result.status=broker.invoke(caller,operation,caps.at(alias),input,capacity,result.required,[&](s::bytes bytes)
@@ -60,7 +62,7 @@ void transactional_and_owned()
     f.start();
     auto small=f.call("signal",op::guard_create,{},7);
     assert(small.status==s::error::too_large&&small.required==8&&small.deliveries==0);
-    std::vector<r::snapshot> resources;assert(f.broker.runtime.inspect(resources,2)&&resources.empty());
+    std_vector<r::snapshot> resources;assert(f.broker.runtime.inspect(resources,2)&&resources.empty());
     std::size_t required{};
     assert(f.broker.invoke(f.caller,op::guard_create,f.caps.at("signal"),{},8,required,[](s::bytes){return false;})==s::error::invalid);
     assert(f.broker.runtime.inspect(resources,2)&&resources.empty());
@@ -159,7 +161,7 @@ void wait_revalidation()
         if(++checks==2)assert(f.broker.revoke("signal")==s::error::success);
         return false;
     });
-    assert(result==s::error::success&&checks==2&&decode(output,2)==r::closed); // Fresh scan excludes stale readable data.
+    assert(result==s::error::success&&checks>=2&&output.size()==32&&decode(output,2)==r::closed); // Fresh scan excludes stale readable data.
     auto pending_input=encode({set,5000000000ULL});
     // Cancellation and source closure do not require any guest callbacks.
     result=f.broker.invoke(f.caller,op::wait_set_wait,f.caps.at("wait"),pending_input,32,required,[](s::bytes){assert(false);return true;},[]{return true;});
@@ -195,8 +197,93 @@ void nonblocking_poll_holds_authority()
     auto closed=f.call("wait",op::wait_set_wait,{set,0});assert(closed.status==s::error::success&&decode(closed.bytes,2)==r::closed);
 }
 
+// Both the cancellation predicate and the guest-memory sink can reenter.
+void poll_reentrant_capability_close()
+{
+    for(unsigned phase=0;phase!=3;++phase)
+    {
+        fixture f;
+        f.add("signal",s::purpose::guard,{"guard.create","guard.trigger","resource.observe"});
+        f.add("wait",s::purpose::wait,{"wait.create","wait.add","wait.poll"});
+        f.start();
+        auto guard=decode(f.call("signal",op::guard_create,{}).bytes);
+        auto set=decode(f.call("wait",op::wait_set_create,{}).bytes);
+        auto cap=f.caps.at("wait");
+        assert(f.call("wait",op::wait_set_add,{set,f.caps.at("signal"),guard,r::readable,17}).status==s::error::success);
+        assert(f.call("signal",op::guard_trigger,{guard}).status==s::error::success);
+        unsigned checks{},deliveries{};
+        std::size_t required{};
+        auto input=encode({set,0});
+        auto close=[&]{assert(f.broker.permissions.close(f.caller,cap)==s::error::success);};
+        auto status=f.broker.invoke(f.caller,op::wait_set_wait,cap,input,32,required,[&](s::bytes output)
+        {
+            ++deliveries;
+            assert(phase==2&&decode(output)==guard);
+            close();
+            return true;
+        },[&]
+        {
+            ++checks;
+            if(phase<2&&checks==phase+1)close();
+            return false;
+        });
+        assert(status==s::error::bad_handle&&deliveries==(phase==2?1u:0u));
+    }
+}
+
+void large_wait_results()
+{
+    constexpr std::size_t members=96;
+    constexpr auto record_bytes=contract::wait_record_bytes;
+    constexpr std::uint64_t token_base=0xfedcba9876543200ull;
+    fixture f;
+    f.add("signal",s::purpose::guard,{"guard.create","guard.trigger","resource.observe"},"signal","local",members);
+    f.add("wait",s::purpose::wait,{"wait.create","wait.add","wait.poll"},"wait","local",1,members);
+    f.start();
+    auto made=f.call("wait",op::wait_set_create,{});
+    assert(made.status==s::error::success);
+    auto set=decode(made.bytes);
+    std::array<s::handle,members> handles{};
+    for(auto& source:handles)
+    {
+        auto created=f.call("signal",op::guard_create,{});
+        assert(created.status==s::error::success);
+        source=decode(created.bytes);
+    }
+    for(std::size_t index=members;index;)
+    {
+        --index;
+        assert(f.call("wait",op::wait_set_add,
+            {set,f.caps.at("signal"),handles[index],r::readable,token_base+index}).status==s::error::success);
+    }
+    assert(f.call("wait",op::wait_set_wait,{set,0},members*record_bytes).status==s::error::timeout);
+    for(auto source:handles)
+        assert(f.call("signal",op::guard_trigger,{source}).status==s::error::success);
+    for(auto cap:{std::size_t{},63*record_bytes,65*record_bytes,members*record_bytes-1})
+    {
+        auto short_result=f.call("wait",op::wait_set_wait,{set,0},cap);
+        assert(short_result.status==s::error::too_large && short_result.required==members*record_bytes);
+        assert(short_result.deliveries==0 && short_result.bytes.empty());
+    }
+    // Both polling routes deliver the same ordered little-endian prefix.
+    for(auto duration:{0ull,1000000ull})
+    {
+        auto data=f.call("wait",op::wait_set_wait,{set,duration},members*record_bytes+7);
+        assert(data.status==s::error::success && data.deliveries==1 && data.bytes.size()==members*record_bytes);
+        for(std::size_t index{};index<members;++index)
+        {
+            auto offset=index*(record_bytes/8);
+            assert(decode(data.bytes,offset)==handles[index]);
+            assert(decode(data.bytes,offset+1)==token_base+index);
+            assert(decode(data.bytes,offset+2)==r::readable);
+            assert(decode(data.bytes,offset+3)==1);
+        }
+    }
+}
+
 int main()
 {
     transactional_and_owned();exact_dependencies();bounded_input_and_budget();wait_revalidation();nonblocking_poll_holds_authority();
+    poll_reentrant_capability_close();large_wait_results();
     std::cout<<"PASS: broker transactional outputs, exact source/resource/binding dependencies, bounded input, quota accounting, cancellation and post-wait revocation revalidation\n";
 }

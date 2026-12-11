@@ -8,13 +8,15 @@
             bool owned{};
             for(auto* memory:active_->child->memories_)
                 owned|=memory!=nullptr&&memory->diagnostic_owner_memory_index==memory_index;
-            if(!owned||pointer_tag>255u||allocation_tag>255u)
+            if(!owned||pointer_tag>15u||allocation_tag>15u)
             {fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));return;}
             print_memtag_fault(memory_index,pointer,granule,pointer_tag,allocation_tag);
 #if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
             namespace crash=::uwvm2::runtime::diagnostic::crash;
             crash::memory_detail const evidence{memory_index,pointer,granule,pointer_tag,allocation_tag};
-            crash::report(crash::category::memtag,"memory tag mismatch",2u,UINT64_MAX,UINT64_MAX,UINT64_MAX,&evidence);
+            // The entry and post-call probes retain the faulting Wasm function.
+            crash::report(crash::category::memtag,"memory tag mismatch",2u,
+                active_->child->module_index_,active_->function,UINT64_MAX,&evidence);
 #endif
             fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::memtag_violation));
         }
@@ -85,7 +87,14 @@
             return memory_geometry(*memory,[&]<typename Address,bool Shared>() noexcept -> ::std::uint64_t
             {
                 ::std::array<Address,4u> arguments{static_cast<Address>(first),static_cast<Address>(second),static_cast<Address>(third),static_cast<Address>(fourth)};
-                auto const result=::uwvm2::runtime::memtag::execute<true,Address,Shared>(*memory,Operation,
+                // The Wasm instruction is already fixed at this call site.
+                // Keep it constant through the exclusive lifecycle transition.
+                constexpr auto selected{[] {
+                    if constexpr(Shared && mt::is_allocation_operation(Operation))
+                        return ::std::integral_constant<mt::opcode,Operation>{};
+                    else return Operation;
+                }()};
+                auto const result=::uwvm2::runtime::memtag::execute<true,Address,Shared>(*memory,selected,
                     ::std::span<Address const>{arguments.data(),descriptor->operand_count});
                 if(!result)
                 {
@@ -98,6 +107,94 @@
             });
         }
 
+        template<::uwvm2::extension::memtag::opcode Operation>
+        [[nodiscard]] static ::std::uint64_t memtag_shared64_operation(::std::uintptr_t owner,
+            ::std::uint64_t first,::std::uint64_t second,::std::uint64_t third,::std::uint64_t fourth) noexcept
+        {
+            namespace mt=::uwvm2::extension::memtag;
+            static_assert(Operation==mt::opcode::claim || Operation==mt::opcode::claimz ||
+                          Operation==mt::opcode::reserve || Operation==mt::opcode::activate ||
+                          Operation==mt::opcode::release);
+            if constexpr(memory_type::can_mmap)
+            {
+                auto* const e=active_;
+                if(e!=nullptr && !stopped(*e) && e->child!=nullptr && e->child->memories_.size()==1u) [[likely]]
+                {
+                    auto* const memory=e->child->memories_[0];
+                    if(reinterpret_cast<::std::uintptr_t>(memory)==owner &&
+                       !mt::logging_requested() && !mt::deferred_asynchronous_requested() &&
+                       !mt::hardware_checked_access_requested() &&
+                       !memory->memtag_shadow.hardware_selected() &&
+                       memory->memtag_shadow.enabled() &&
+                       memory->memtag_shadow.shared() &&
+                       memory->memtag_shadow.ignored_bits()==16u &&
+                       memory->memtag_shadow.tag_start_bit()==60u &&
+                       memory->memtag_shadow.width()==mt::address_width::i64 &&
+                       memory->memory_begin!=nullptr && memory->memory_length_p!=nullptr) [[likely]]
+                    {
+                        ::std::uint64_t value{};
+                        if(second==mt::granule_size)
+                        {
+                            if(::uwvm2::runtime::memtag::try_leaf_adm16_shared_one_granule<Operation>(*memory,first,value)) [[likely]]
+                            { return value; }
+                        }
+                        else if(second<=mt::granule_size*32u)
+                        {
+                            if(::uwvm2::runtime::memtag::try_leaf_adm16_shared_allocation<Operation>(*memory,first,second,value)) [[likely]]
+                            { return value; }
+                        }
+                    }
+                }
+            }
+            return memtag_operation<Operation>(owner,first,second,third,fourth);
+        }
+
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
+        template<::uwvm2::extension::memtag::opcode Operation>
+        [[nodiscard,gnu::target("bmi2,popcnt")]] static ::std::uint64_t memtag_shared64_operation_bmi2(::std::uintptr_t owner,
+            ::std::uint64_t first,::std::uint64_t second,::std::uint64_t third,::std::uint64_t fourth) noexcept
+        {
+            namespace mt=::uwvm2::extension::memtag;
+            static_assert(Operation==mt::opcode::claim || Operation==mt::opcode::claimz ||
+                          Operation==mt::opcode::reserve);
+            if constexpr(memory_type::can_mmap)
+            {
+                auto* const e=active_;
+                if(e!=nullptr && !stopped(*e) && e->child!=nullptr && e->child->memories_.size()==1u) [[likely]]
+                {
+                    auto* const memory=e->child->memories_[0];
+                    if(reinterpret_cast<::std::uintptr_t>(memory)==owner &&
+                       !mt::logging_requested() && !mt::deferred_asynchronous_requested() &&
+                       !mt::hardware_checked_access_requested() &&
+                       !memory->memtag_shadow.hardware_selected() &&
+                       memory->memtag_shadow.enabled() &&
+                       memory->memtag_shadow.shared() &&
+                       memory->memtag_shadow.ignored_bits()==16u &&
+                       memory->memtag_shadow.tag_start_bit()==60u &&
+                       memory->memtag_shadow.width()==mt::address_width::i64 &&
+                       memory->memory_begin!=nullptr && memory->memory_length_p!=nullptr) [[likely]]
+                    {
+                        ::std::uint64_t value{};
+                        if(second==mt::granule_size)
+                        {
+                            if(::uwvm2::runtime::memtag::try_leaf_adm16_shared_one_granule_bmi2<Operation>(*memory,first,value)) [[likely]]
+                            { return value; }
+                        }
+                        else if(second<=mt::granule_size*32u)
+                        {
+                            if(::uwvm2::runtime::memtag::try_leaf_adm16_shared_allocation_bmi2<Operation>(*memory,first,second,value)) [[likely]]
+                            { return value; }
+                        }
+                    }
+                }
+            }
+            return memtag_operation<Operation>(owner,first,second,third,fourth);
+        }
+#endif
+
+        // The emitter selects distinct ordinary and tagged fill bridges from
+        // the immutable owner. Disabled WasmMTE zeroing uses the ordinary ABI.
+        template<bool CheckTags=false>
         static void memtag_fill(::std::uintptr_t owner,::std::uint64_t destination,
             ::std::uint64_t value,::std::uint64_t bytes) noexcept
         {
@@ -109,8 +206,17 @@
                     while(at<data.size()&&!stopped())
                     {
                         auto const end=at+(::std::min)(data.size()-at,::std::size_t{4096u});
-                        for(;at!=end;++at)::std::atomic_ref<::std::byte>(data[at]).store(
-                            static_cast<::std::byte>(value),::std::memory_order_relaxed);
+                        auto const bval{static_cast<::std::byte>(value)};
+                        if constexpr(::std::atomic_ref<::std::uint64_t>::is_always_lock_free)
+                        {
+                            constexpr auto word_align{::std::atomic_ref<::std::uint64_t>::required_alignment};
+                            auto const word{static_cast<::std::uint64_t>(static_cast<::std::uint8_t>(value)) * UINT64_C(0x0101010101010101)};
+                            while(at < end && (reinterpret_cast<::std::uintptr_t>(data.data() + at) & (word_align - 1uz)) != 0uz)
+                            { ::std::atomic_ref<::std::byte>(data[at++]).store(bval,::std::memory_order_relaxed); }
+                            while(at + 8uz <= end)
+                            { ::std::atomic_ref<::std::uint64_t>(*reinterpret_cast<::std::uint64_t*>(data.data() + at)).store(word,::std::memory_order_relaxed); at += 8uz; }
+                        }
+                        for(;at!=end;++at)::std::atomic_ref<::std::byte>(data[at]).store(bval,::std::memory_order_relaxed);
                     }
                 });
             if(!checked)memtag_access_failure(*memory,destination,checked);
@@ -124,19 +230,52 @@
                 {
                     // Use canonical Guest offsets for overlap, never differently
                     // tagged native integer pointers into the same owner.
-                    auto const da=dst->memtag_shadow.enabled()?destination&(memory64(*dst)?UINT64_C(0x00ffffffffffffff):UINT64_C(0x0fffffff)):destination;
-                    auto const sa=src->memtag_shadow.enabled()?source&(memory64(*src)?UINT64_C(0x00ffffffffffffff):UINT64_C(0x0fffffff)):source;
+                    auto const da=dst->memtag_shadow.canonical_address(destination);
+                    auto const sa=src->memtag_shadow.canonical_address(source);
                     bool const backward=dst==src&&da>sa&&da-sa<bytes;
                     ::std::size_t remaining=d.size();
                     while(remaining!=0u&&!stopped())
                     {
                         auto const count=(::std::min)(remaining,::std::size_t{4096u});
                         auto const offset=backward?remaining-count:d.size()-remaining;
-                        for(::std::size_t j{};j!=count;++j)
+                        if(!backward)
                         {
-                            auto const at=offset+(backward?count-1u-j:j);
-                            auto const value=::std::atomic_ref<::std::byte>(s[at]).load(::std::memory_order_relaxed);
-                            ::std::atomic_ref<::std::byte>(d[at]).store(value,::std::memory_order_relaxed);
+                            ::std::size_t j{};
+                            if constexpr(::std::atomic_ref<::std::uint64_t>::is_always_lock_free)
+                            {
+                                constexpr auto word_align{::std::atomic_ref<::std::uint64_t>::required_alignment};
+                                auto const d_off{reinterpret_cast<::std::uintptr_t>(d.data() + offset) & (word_align - 1uz)};
+                                auto const s_off{reinterpret_cast<::std::uintptr_t>(s.data() + offset) & (word_align - 1uz)};
+                                if(d_off == s_off && count >= word_align * 2uz)
+                                {
+                                    while(j < count && (reinterpret_cast<::std::uintptr_t>(d.data() + offset + j) & (word_align - 1uz)) != 0uz)
+                                    {
+                                        auto const v=::std::atomic_ref<::std::byte>(s[offset + j]).load(::std::memory_order_relaxed);
+                                        ::std::atomic_ref<::std::byte>(d[offset + j]).store(v,::std::memory_order_relaxed);
+                                        ++j;
+                                    }
+                                    while(j + 8uz <= count)
+                                    {
+                                        auto const v=::std::atomic_ref<::std::uint64_t>(*reinterpret_cast<::std::uint64_t*>(s.data() + offset + j)).load(::std::memory_order_relaxed);
+                                        ::std::atomic_ref<::std::uint64_t>(*reinterpret_cast<::std::uint64_t*>(d.data() + offset + j)).store(v,::std::memory_order_relaxed);
+                                        j += 8uz;
+                                    }
+                                }
+                            }
+                            for(;j!=count;++j)
+                            {
+                                auto const value=::std::atomic_ref<::std::byte>(s[offset + j]).load(::std::memory_order_relaxed);
+                                ::std::atomic_ref<::std::byte>(d[offset + j]).store(value,::std::memory_order_relaxed);
+                            }
+                        }
+                        else
+                        {
+                            for(::std::size_t j{};j!=count;++j)
+                            {
+                                auto const at=offset+(count-1u-j);
+                                auto const value=::std::atomic_ref<::std::byte>(s[at]).load(::std::memory_order_relaxed);
+                                ::std::atomic_ref<::std::byte>(d[at]).store(value,::std::memory_order_relaxed);
+                            }
                         }
                         remaining-=count;
                     }
@@ -172,6 +311,22 @@
                     while(at<data.size()&&!stopped())
                     {
                         auto const end=at+(::std::min)(data.size()-at,::std::size_t{4096u});
+                        if constexpr(::std::atomic_ref<::std::uint64_t>::is_always_lock_free)
+                        {
+                            constexpr auto word_align{::std::atomic_ref<::std::uint64_t>::required_alignment};
+                            while(at < end && (reinterpret_cast<::std::uintptr_t>(data.data() + at) & (word_align - 1uz)) != 0uz)
+                            {
+                                ::std::atomic_ref<::std::byte>(data[at]).store(payload.byte_begin[static_cast<::std::size_t>(source)+at],::std::memory_order_relaxed);
+                                ++at;
+                            }
+                            while(at + 8uz <= end)
+                            {
+                                ::std::uint64_t w{};
+                                ::std::memcpy(&w, payload.byte_begin + static_cast<::std::size_t>(source) + at, 8uz);
+                                ::std::atomic_ref<::std::uint64_t>(*reinterpret_cast<::std::uint64_t*>(data.data() + at)).store(w,::std::memory_order_relaxed);
+                                at += 8uz;
+                            }
+                        }
                         for(;at!=end;++at)::std::atomic_ref<::std::byte>(data[at]).store(
                             payload.byte_begin[static_cast<::std::size_t>(source)+at],::std::memory_order_relaxed);
                     }
@@ -187,7 +342,7 @@
             namespace wt=::uwvm2::runtime::wasm_threads;
             auto const result=[&]() noexcept
             {
-                if(memory->memtag_shadow.enabled())return memory_geometry(*memory,[&]<typename Address,bool Shared>() noexcept
+                if(memory->memtag_shadow.ignored_bits())return memory_geometry(*memory,[&]<typename Address,bool Shared>() noexcept
                 {return ::uwvm2::runtime::memtag::wait_notify<Operation,Address,Shared>(*memory,static_cast<Address>(pointer),offset,expected,timeout);});
                 ::uwvm2::runtime::memtag::wait_execution_result r{};
                 r.wait=wt::memory_wait_notify64<Operation>(*memory,offset,pointer,expected,timeout);return r;
@@ -241,20 +396,7 @@
                 }
                 else value=emit::llvm_jit_simd_details::eval_memory_load<Op>(detached.data(),value,static_cast<emit::llvm_jit_simd_details::u8>(lane));
             };
-            ::uwvm2::extension::memtag::access_result checked{};
-            if constexpr(Tagged)checked=memory_access(*memory,pointer,offset,width,access);
-            else
-            {
-                if(memory->memtag_shadow.enabled())
-                {fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));return;}
-                checked=::uwvm2::runtime::memtag::details::with_snapshot(*memory,[&](::std::span<::std::byte> data) noexcept
-                {
-                    using result_type=::uwvm2::extension::memtag::access_result;
-                    if(offset>data.size()||pointer>data.size()-offset||width>data.size()-offset-pointer)
-                        return result_type{.error=::uwvm2::extension::memtag::access_error::out_of_bounds};
-                    access(data.subspan(static_cast<::std::size_t>(offset+pointer),width));return result_type{};
-                });
-            }
+            auto const checked{memory_access(*memory,pointer,offset,width,access)};
             if(!checked){memtag_access_failure(*memory,pointer,checked);return;}
             if constexpr(!store)emit::llvm_jit_simd_write_bridge_value(result_address,value);
         }
@@ -272,7 +414,8 @@
             return emit::validate_memtag_shared_lease_ir(module,sizeof(::std::uintptr_t)*CHAR_BIT,
                 emit::get_llvm_jit_host_calling_conv());
         }
-        [[nodiscard]] static ::std::uintptr_t memtag_bridge_replacement(::llvm::Function const& declaration,::std::uintptr_t original) noexcept
+        [[nodiscard]] static ::std::uintptr_t memtag_bridge_replacement(::llvm::Function const& declaration,::std::uintptr_t original,
+            shared_scalar_shape* shape=nullptr) noexcept
         {
             namespace emit=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
             namespace mt=::uwvm2::extension::memtag;
@@ -284,7 +427,10 @@
                 if(original==address(&emit::llvm_jit_memtag_scalar_bridge<Address,Shared,Bits,Bytes,Signed,Store,false>)&&
                    (!Shared||emit::memtag_shared_lease_declaration(declaration,emit::memtag_shared_access_family::scalar,
                        sizeof(::std::uintptr_t)*CHAR_BIT,emit::get_llvm_jit_host_calling_conv())))
+                {
                     replacement=address(&memtag_scalar<Bits,Bytes,Signed,Store>);
+                    if constexpr(Shared)if(shape)*shape={sizeof(Address)*CHAR_BIT,Bits,Bytes,Signed,Store};
+                }
             };
             auto width=[&]<unsigned Bits,::std::size_t Bytes>() noexcept
             {
@@ -301,7 +447,25 @@
             auto operation=[&]<mt::opcode Op>() noexcept
             {
                 if(original==address(&emit::llvm_jit_memtag_operation_bridge<Op,Address,Shared,false>))
-                    replacement=address(&memtag_operation<Op>);
+                {
+                    if constexpr(Shared && sizeof(Address)==8u &&
+                                 (Op==mt::opcode::claim || Op==mt::opcode::claimz || Op==mt::opcode::reserve ||
+                                  Op==mt::opcode::activate || Op==mt::opcode::release))
+                    {
+#if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
+                        if constexpr(Op!=mt::opcode::activate && Op!=mt::opcode::release)
+                        {
+                            if(mt::software_x86::host_features.bmi2_popcnt)
+                            {
+                                replacement=address(&memtag_shared64_operation_bmi2<Op>);
+                                return;
+                            }
+                        }
+#endif
+                        replacement=address(&memtag_shared64_operation<Op>);
+                    }
+                    else { replacement=address(&memtag_operation<Op>); }
+                }
             };
             operation.template operator()<mt::opcode::status>();
             operation.template operator()<mt::opcode::extract>();
@@ -334,7 +498,19 @@
                 constexpr bool store=Op==code::v128_store||Op==code::v128_store8_lane||
                     Op==code::v128_store16_lane||Op==code::v128_store32_lane||Op==code::v128_store64_lane;
                 if(original==address(&emit::llvm_jit_memtag_simd_bridge<Op,Address,Shared,false>))
+                {
                     replacement=address(&simd_memory<Op,true>);
+                    constexpr bool region_simd{
+                        Op==code::v128_load || Op==code::v128_store ||
+                        Op==code::v128_load8x8_s || Op==code::v128_load8x8_u ||
+                        Op==code::v128_load16x4_s || Op==code::v128_load16x4_u ||
+                        Op==code::v128_load32x2_s || Op==code::v128_load32x2_u ||
+                        Op==code::v128_load8_splat || Op==code::v128_load16_splat ||
+                        Op==code::v128_load32_splat || Op==code::v128_load64_splat ||
+                        Op==code::v128_load32_zero || Op==code::v128_load64_zero};
+                    if constexpr(Shared && region_simd)
+                        if(shape)*shape={sizeof(Address)*CHAR_BIT,128u,static_cast<unsigned>(emit::llvm_jit_simd_details::simd_memory_access_size<Op>()),false,store,static_cast<unsigned>(Op)};
+                }
                 if constexpr(store)
                 {
                     if(original==address(&emit::llvm_jit_simd_memory_store_bridge<Op>))replacement=address(&simd_store<Op>);
@@ -369,7 +545,7 @@
             simd.template operator()<code::v128_load32_zero>();
             simd.template operator()<code::v128_load64_zero>();
             if(original==address(&llvm_jit_memtag_trap))replacement=address(&memtag_trap);
-            else if(original==address(&emit::llvm_jit_memtag_fill_bridge<Address,Shared,false>))replacement=address(&memtag_fill);
+            else if(original==address(&emit::llvm_jit_memtag_fill_bridge<Address,Shared,false>))replacement=address(&memtag_fill<true>);
             else if(original==address(&emit::llvm_jit_memtag_copy_bridge<::std::uint32_t,::std::uint32_t,false>))replacement=address(&memtag_copy);
             else if(original==address(&emit::llvm_jit_memtag_init_bridge<Address,Shared,false>))replacement=address(&memtag_init);
             else if(original==address(&emit::llvm_jit_memtag_wait_notify_bridge<0u,Address,Shared,false>))replacement=address(&memtag_wait_notify<0u>);

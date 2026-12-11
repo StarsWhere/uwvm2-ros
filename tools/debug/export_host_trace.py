@@ -12,14 +12,14 @@ from pathlib import Path
 import re
 import tempfile
 
-FAMILIES = {1: "wasip1", 2: "ros1", 4: "ros2"}
+FAMILIES = {1: "wasip1", 2: "ros1", 4: "ros2", 8: "rosv2"}
 U64 = (1 << 64) - 1
 HEADER = {"enabled", "epoch", "cleared-through", "newest", "allocation-failures",
           "invalid-ranges", "sequence-failures"}
 CALL = {"id", "family", "namespace", "function", "module-name", "module-name-bytes",
         "module-name-truncated", "module", "participant", "generation", "environment",
         "args", "returned", "has-result", "result", "timed", "duration-ns", "segments", "incomplete"}
-TOKEN = re.compile(r'([a-z-]+)=("(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\x[0-9a-f]{2})*"|[^ "\r\n]*)')
+TOKEN = re.compile(r'([a-z][a-z0-9-]*)=("(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\x[0-9a-f]{2})*"|[^ "\r\n]*)')
 
 
 def fields(line, prefix, keys):
@@ -78,12 +78,20 @@ def encoded(data):
     return {"hex": data.hex(), "utf8IfValid": readable(data)}
 
 
+SCENE_LOSSES = {"rosv2-dropped-"+name for name in ("busy", "capacity", "labels", "sequence", "storage")}
+
+
 def packet(reply):
     if not isinstance(reply, str) or len(reply) > 65536 or not reply.endswith("\n"):
         raise ValueError("incomplete host trace reply")
     lines = reply[:-1].split("\n")
-    h = {k: number(v) for k, v in fields(lines[0], "host-trace", HEADER).items()}
-    if h["enabled"] > 7 or h["cleared-through"] > h["newest"]:
+    keys = HEADER | {"rosv2-dropped"} if " rosv2-dropped=" in lines[0] else HEADER
+    if any(" "+key+"=" in lines[0] for key in SCENE_LOSSES):
+        keys = keys | SCENE_LOSSES
+    h = {k: number(v) for k, v in fields(lines[0], "host-trace", keys).items()}
+    if SCENE_LOSSES <= keys and h.get("rosv2-dropped") != min(U64,sum(h[key] for key in SCENE_LOSSES)):
+        raise ValueError("inconsistent ROSv2 trace loss counters")
+    if h["enabled"] > (15 if "rosv2-dropped" in h else 7) or h["cleared-through"] > h["newest"]:
         raise ValueError("inconsistent host trace journal")
     return h, lines[1:]
 
@@ -114,11 +122,51 @@ def call_row(line):
                           "hex": f"0x{value:0{width//4}x}"})
     if len(arguments) > 16:  # Current ABI record schema, not a history limit.
         raise ValueError("invalid ABI argument count")
+    if row["family"] == 8 and (arguments or row["returned"] != 1 or row["has-result"] != 1
+            or row["result"] >= 1 << 32 or row["module-name-bytes"] > 255 or row["module"] or row["participant"]
+            or bool(length) != bool(row["generation"]) or row["environment"] or row["segments"] or (not row["timed"] and row["duration-ns"])
+            or row["incomplete"] or not 0 < len(row["namespace"]) <= 255 or not 0 < len(row["function"]) <= 255):
+        raise ValueError("invalid metadata-only ROSv2 completion")
     row["args"] = arguments
     return row
 
 
-def save_host_trace(request, checkpoint, path, family="all"):
+SCENE_FILTERS = {"function", "namespace", "module", "result"}
+
+
+def scene_filters(family, options):
+    if not isinstance(options, dict) or options.keys() - SCENE_FILTERS or (options and family != "rosv2"):
+        raise ValueError("exact ROSv2 completion selectors required")
+    selected = {}
+    for key, value in options.items():
+        if key == "result":
+            if type(value) is int:
+                value = str(value)
+            if type(value) is not str:
+                raise ValueError("unsigned 32-bit raw result required")
+            selected[key] = str(number(value, (1 << 32)-1))
+        elif type(value) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", value):
+            selected[key] = value
+        else:
+            raise ValueError("bounded exact ROSv2 identifier required")
+    return selected
+
+
+def validate_selection(call, selected):
+    for key, value in selected.items():
+        actual = call["module-name" if key == "module" else key]
+        if (key == "result" and str(actual) != value) or (key != "result" and actual != value.encode("ascii")):
+            raise ValueError("ROSv2 completion differs from the requested selector")
+
+
+def checked_stop(value, actual):
+    if type(value) is int:
+        value = str(value)
+    if type(value) is not str or not actual or number(value) != actual:
+        raise ValueError("host trace stop changed")
+
+
+def save_host_trace(request, checkpoint, path, family="all", *, filters=None, if_stop=None):
     """request(str)->str, checkpoint()->stable stop identity ending in stop ID.
 
     Export memory is bounded by protocol pages, independent of retained history
@@ -126,14 +174,18 @@ def save_host_trace(request, checkpoint, path, family="all"):
     Existing files and symlinks are never overwritten.
     """
     if family not in ("all", *FAMILIES.values()):
-        raise ValueError("family must be all, wasip1, ros1 or ros2")
+        raise ValueError("family must be all, wasip1, ros1, ros2 or rosv2")
     if not isinstance(path, str) or not path or "\0" in path:
         raise ValueError("a host output file path is required")
+    selected = scene_filters(family, {} if filters is None else filters)
+    suffix = "".join(f" {k}={v}" for k, v in selected.items())
     destination = Path(os.path.abspath(path))
     identity = checkpoint()
     stop = identity[-1]
     if type(stop) is not int or not 0 < stop <= U64:
         raise ValueError("a current cooperative stop is required")
+    if if_stop is not None:
+        checked_stop(if_stop, stop)
     journal = None
 
     def query(command):
@@ -145,7 +197,7 @@ def save_host_trace(request, checkpoint, path, family="all"):
             raise ValueError("host trace changed during export; file not published")
         return rows
 
-    rows = query(f"trace host read family={family} after=0 count=8")
+    rows = query(f"trace host read family={family}{suffix} after=0 count=8")
     descriptor, temporary = tempfile.mkstemp(prefix=".uwvm-host-trace-", suffix=".tmp",
                                             dir=destination.parent)
     summary = {"calls": 0, "incompleteCalls": 0, "unreturnedCalls": 0, "payloadBytes": 0}
@@ -158,12 +210,13 @@ def save_host_trace(request, checkpoint, path, family="all"):
             metadata = {
                 "schema": "uwvm.host-trace.v1",
                 "exportedAtUtc": datetime.now(timezone.utc).isoformat(),
-                "stopId": str(stop), "familyFilter": family,
+                "stopId": str(stop), "familyFilter": family, "selectors": selected,
                 "journal": {k: str(v) for k, v in journal.items()},
                 "semantics": {
                     "coverage": "Retained observations only, from explicitly enabled recording intervals.",
                     "wasip1": "Before/after snapshots, not proof of kernel consumption under shared-memory races.",
                     "ros": "Copied Host transfers, not proof of remote delivery; inspect the result.",
+                    "rosv2": "Completed registered operation and raw u32 result. When generation is nonzero, moduleName contains the complete verified caller label (1 to 255 bytes). Zero generation and an empty label indicate unavailable identity. Arguments and payloads are omitted. A timed row measures local elapsed time through the host return. rosv2-dropped counts cumulative losses.",
                     "integers": "64-bit quantities and ABI values are decimal strings to avoid JSON reader rounding.",
                     "bytes": "Concatenate chunks in offset order. Hex is lossless; utf8IfValid is per chunk.",
                     "timing": "durationNs is monotonic elapsed time, not a wall-clock timestamp.",
@@ -185,6 +238,7 @@ def save_host_trace(request, checkpoint, path, family="all"):
                         raise ValueError("out-of-order or retired host call")
                     if family != "all" and FAMILIES[call["family"]] != family:
                         raise ValueError("host call family differs from request")
+                    validate_selection(call, selected)
                     after = call["id"]
                     output.write("\n    " if first_call else ",\n    ")
                     first_call = False
@@ -268,15 +322,15 @@ def save_host_trace(request, checkpoint, path, family="all"):
                     raise ValueError("non-progressing or inconsistent host trace cursor")
                 if not more:
                     break
-                rows = query(f"trace host read family={family} after={after} count=8")
-            final = query(f"trace host read family={family} after={journal['newest']} count=1")
+                rows = query(f"trace host read family={family}{suffix} after={after} count=8")
+            final = query(f"trace host read family={family}{suffix} after={journal['newest']} count=1")
             if final != [f"host-calls next={journal['newest']} more=0"]:
                 raise ValueError("incomplete final host trace cursor")
             if checkpoint() != identity:
                 raise ValueError("guest stop changed during export; file not published")
             output.write('\n  ],\n  "summary": ')
-            summary["observationLossReported"] = any(journal[k] for k in
-                ("allocation-failures", "invalid-ranges", "sequence-failures"))
+            summary["observationLossReported"] = any(journal.get(k, 0) for k in
+                ("allocation-failures", "invalid-ranges", "sequence-failures", "rosv2-dropped"))
             write({k: str(v) if type(v) is int else v for k, v in summary.items()}, 2)
             output.write("\n}\n")
             output.flush()

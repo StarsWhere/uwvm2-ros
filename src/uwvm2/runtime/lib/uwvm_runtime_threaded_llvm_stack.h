@@ -46,7 +46,17 @@
         static constexpr bool native_stack_rela=false;
         static constexpr ::std::string_view native_printer{};
 #endif
+        // AArch64 rebinds the cached object through LLVM RuntimeDyld for each
+        // worker. Only x86-64 has a separately verified loaded-image plan.
+        static constexpr bool supports_group_object_cache =
+            native_object_arch == ::llvm::Triple::x86_64 || native_object_arch == ::llvm::Triple::aarch64;
         static constexpr unsigned native_address_bytes=sizeof(void*);
+#if defined(__linux__) && ((defined(__x86_64__) && __SIZEOF_POINTER__ == 8) || (defined(__i386__) && __SIZEOF_POINTER__ == 4))
+        // The SysV x86 backends realign fixed AVX and AVX-512 spill slots in the prologue.
+        static constexpr bool native_sysv_wide_vector_spills=true;
+#else
+        static constexpr bool native_sysv_wide_vector_spills=false;
+#endif
 #if defined(__arm__) && __SIZEOF_POINTER__ == 4
         // AAPCS stack alignment is eight; fixed v128 spills require sixteen.
         // The target's one downward alignment can consume at most 15 bytes.
@@ -54,10 +64,17 @@
 #else
         static constexpr bool native_fixed_v128_realign=false;
 #endif
+#if defined(__linux__) && defined(__arm__) && !defined(__ARM_DWARF_EH__) && defined(__GLIBC__) && \
+    defined(UWVM2_ENABLE_LINUX_ARM_EHABI_PRODUCT) && UWVM2_ENABLE_LINUX_ARM_EHABI_PRODUCT == 1 && \
+    defined(LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED) && LLVM_UWVM_ARM_TAILCC_UNWIND_FIXED == 1
+        static constexpr bool native_arm_bounded_call_frame=true;
+#else
+        static constexpr bool native_arm_bounded_call_frame=false;
+#endif
         struct native_frame_record
         {
             ::uwvm2::utils::container::std_string name;
-            ::std::uint64_t section{UINT64_MAX},offset{UINT64_MAX},bytes{},object_bytes{UINT64_MAX},alignment_slack{};
+            ::std::uint64_t section{UINT64_MAX},offset{UINT64_MAX},bytes{},object_bytes{UINT64_MAX},transient_bytes{};
         };
         struct native_call_edge {::std::size_t caller{},callee{};};
         struct acyclic_bound {bool valid{},acyclic{};::std::size_t bytes{};};
@@ -117,8 +134,8 @@
                 for(auto const& block:function)for(auto const& instruction:block)
                     if(auto const* call=::llvm::dyn_cast<::llvm::CallBase>(&instruction))
                     {
-                        if(call->isInlineAsm())continue; // Already restricted to the empty memory-clobber barrier.
-                        auto const* callee=::llvm::dyn_cast<::llvm::Function>(call->getCalledOperand()->stripPointerCasts());
+                        if(call->isInlineAsm())continue; // Control admission only allows the memory barrier and fixed scalar MOVs.
+                        auto const* callee=fixed_call_target(*call);
                         if(callee==nullptr){native_call_graph_known_=false;continue;}
                         if(callee->isDeclaration())continue; // Audited native host bridges have a separate stack boundary.
                         auto const found=indices.find(callee);
@@ -132,6 +149,24 @@
         ::uwvm2::utils::container::std_vector<native_frame_record> native_frames_{};
         ::std::size_t maximum_fixed_frame_{},guest_fixed_stack_charge_{};
         ::std::size_t guest_native_stack_usable_bytes_{},compiler_native_stack_usable_bytes_{};
+        void report_native_stack_budget(char const* scope) const noexcept
+        {
+            auto const mapping=world_->admission().limits().native_stack_bytes;
+            auto const guards=mapping-guest_native_stack_usable_bytes_;
+            ::fast_io::perrln("uwvm: [error] WASI Threads JIT requires ",guest_fixed_stack_charge_,
+                " bytes of proven Guest native frames; --wasi-threads native-stack-bytes provides ",
+                guest_native_stack_usable_bytes_," usable bytes. module=",module_index_," scope=",::fast_io::mnp::os_c_str(scope),
+                " guard-bytes=",guards," largest-frame-with-call-bytes=",maximum_fixed_frame_+native_call_push,
+                " call-depth-with-entry=",call_limit_+1u);
+            if(guest_fixed_stack_charge_<=SIZE_MAX-guards)
+            {
+                auto const minimum=guest_fixed_stack_charge_+guards;
+                // The CLI accepts stack mappings in multiples of 64 KiB.
+                constexpr ::std::size_t mask{65535u};
+                if(minimum<=SIZE_MAX-mask)
+                    ::fast_io::perrln("uwvm: [error] WASI Threads minimum CLI native-stack-bytes=", (minimum+mask)&~mask);
+            }
+        }
         bool machine_stack_valid_{true};
         // This pass is inserted immediately BEFORE the trusted native printer in
         // THIS private native pipeline. It observes final, post-PEI machine
@@ -158,19 +193,41 @@
                 auto const cap=owner.entries_.size()*2u+256u;
                 auto const name=function.getName();
                 if(!owner.machine_stack_valid_)return false;
+                auto const realigned=registers!=nullptr&&registers->hasStackRealignment(function);
+                auto const alignment=frame.getMaxAlign().value();
+                bool const wide_vector=native_sysv_wide_vector_spills&&realigned&&(alignment==32u||alignment==64u)&&
+                    lowering!=nullptr&&lowering->hasFP(function)&&lowering->getStackAlign().value()==16u;
+                bool const bounded_realign=(native_fixed_v128_realign&&alignment==16u)||wide_vector;
                 if(registers==nullptr||lowering==nullptr||name.empty()||name.size()>256u||
                    !function.getProperties().hasProperty(::llvm::MachineFunctionProperties::Property::NoVRegs)||
                    !function.getFunction().hasFnAttribute(::llvm::Attribute::NoRedZone)||
                    frame.hasVarSizedObjects()||frame.hasOpaqueSPAdjustment()||frame.getUnsafeStackSize()!=0u||
-                   frame.getMaxAlign().value()>16u||
-                   (registers->hasStackRealignment(function)&&(!native_fixed_v128_realign||frame.getMaxAlign().value()!=16u))||
-                   !lowering->hasReservedCallFrame(function)||
+                   (alignment>16u&&!wide_vector)||(realigned&&!bounded_realign)||
                    owner.native_frames_.size()==cap)
                 {owner.machine_stack_valid_=false;return false;}
+                ::std::uint64_t transient=realigned?alignment-1u:0u;
+                // X86FrameLowering::emitPrologue rounds the local area up after subtracting
+                // saved registers from the recorded frame size. It also rounds SP down
+                // after those pushes. Either operation may consume another alignment - 1.
+                if(wide_vector)transient+=alignment-1u;
+                if(!lowering->hasReservedCallFrame(function))
+                {
+                    // The pinned ARM EHABI backend emits fixed AAPCS call areas
+                    // below the FP-backed frame for normal callee-pop calls.
+                    // PEI's maximum precedes elimination of those setup pseudos.
+                    // Charge the target-rounded extent outside .stack_sizes.
+                    constexpr ::std::uint64_t call_alignment{8u};
+                    auto const outgoing=frame.getMaxCallFrameSize();
+                    if(!native_arm_bounded_call_frame||!frame.isMaxCallFrameSizeComputed()||
+                       !lowering->hasFP(function)||lowering->getStackAlign().value()!=call_alignment||
+                       outgoing>SIZE_MAX-transient-(call_alignment-1u))
+                    {owner.machine_stack_valid_=false;return false;}
+                    transient+=(outgoing+call_alignment-1u)&~(call_alignment-1u);
+                }
                 for(auto const& old:owner.native_frames_)if(old.name==name)
                 {owner.machine_stack_valid_=false;return false;}
                 owner.native_frames_.push_back({::uwvm2::utils::container::copy_string(name),UINT64_MAX,UINT64_MAX,frame.getStackSize(),UINT64_MAX,
-                    registers->hasStackRealignment(function)?frame.getMaxAlign().value()-1u:0u});
+                    transient});
                 return false;
             }
         };
@@ -182,6 +239,17 @@
             explicit observed_native_pass_manager(ThreadedLlvmChild& owner):owner_{owner}{}
             void add(::llvm::Pass* pass) override
             {
+                // Keep outgoing stack arguments in the fixed frame measured by
+                // the observer and .stack_sizes. The x86 size optimization can
+                // turn those argument stores into pushes around individual calls.
+                if constexpr(native_object_arch==::llvm::Triple::x86 || native_object_arch==::llvm::Triple::x86_64)
+                {
+                    if(pass->getPassName()=="X86 Optimize Call Frame")
+                    {
+                        delete pass; // The manager takes ownership in add().
+                        return;
+                    }
+                }
                 // Exact source-bound LLVM target pipeline stage, not a Guest name
                 // or external callback authority. An unknown/renamed pipeline
                 // fails coverage; no metadata-only success is manufactured.
@@ -216,10 +284,19 @@
             }
             return true;
         }
-        [[nodiscard]] bool check_static_stack_object(::llvm::object::ObjectFile const& object)
+        using native_frame_index=::llvm::SmallDenseMap<::llvm::StringRef,::std::size_t,8>;
+        struct object_stack_shape
+        {
+            ::std::size_t maximum_frame{},acyclic_bytes{SIZE_MAX};
+        };
+        [[nodiscard]] bool check_static_stack_object(::llvm::object::ObjectFile const& object,
+            native_frame_index& by_name,object_stack_shape& shape)
         {
             if(!machine_stack_valid_||native_frames_.empty())return false;
             auto cap=entries_.size()*2u+256u;
+            by_name.reserve(native_frames_.size());
+            for(::std::size_t i{};i<native_frames_.size();++i)
+                if(!by_name.try_emplace(::uwvm2::runtime::compiler::llvm_jit::fast_io_support::ref(native_frames_[i].name),i).second)return false;
             ::std::size_t actual_functions{};
             for(auto const& symbol:object.symbols())
             {
@@ -232,11 +309,11 @@
                 if(!section){::llvm::consumeError(section.takeError());return false;}
                 if(!value){::llvm::consumeError(value.takeError());return false;}
                 if(name->empty()||name->size()>256u||*section==object.section_end()||!(*section)->isText()||++actual_functions>cap)return false;
-                native_frame_record* found{};
-                for(auto& frame:native_frames_)if(frame.name==*name)
-                {if(found!=nullptr||frame.section!=UINT64_MAX)return false;found=::std::addressof(frame);}
-                if(found==nullptr)return false; // Every actual body must have a final MFI witness.
-                found->section=(*section)->getIndex();found->offset=*value;
+                auto const found=by_name.find(*name);
+                if(found==by_name.end())return false; // Every actual body must have a final MFI witness.
+                auto& frame=native_frames_[found->second];
+                if(frame.section!=UINT64_MAX)return false;
+                frame.section=(*section)->getIndex();frame.offset=*value;
             }
             if(actual_functions!=native_frames_.size())return false;
             for(auto const& frame:native_frames_)if(frame.section==UINT64_MAX)return false;
@@ -280,10 +357,11 @@
                     for(auto const& relocation:relocation_section.relocations())
                     {
                         if(relocation.getType()!=native_stack_relocation)return false;
-                        raw_record* record{};
-                        for(auto& candidate:parsed)if(candidate.offset==relocation.getOffset())
-                        {if(record!=nullptr)return false;record=&candidate;}
-                        if(record==nullptr||record->relocated)return false;
+                        // Decoding advances by one full record, so offsets are strictly increasing.
+                        auto const slot=relocation.getOffset();
+                        auto record=::std::lower_bound(parsed.begin(),parsed.end(),slot,
+                            [](raw_record const& row,::std::uint64_t wanted){return row.offset<wanted;});
+                        if(record==parsed.end()||record->offset!=slot||record->relocated)return false;
                         auto symbol=relocation.getSymbol();if(symbol==object.symbol_end())return false;
                         auto symbol_section=symbol->getSection();auto value=symbol->getValue();
                         if(!symbol_section){::llvm::consumeError(symbol_section.takeError());return false;}
@@ -301,7 +379,8 @@
                         auto offset=*value+addend;
                         if(offset>=(*symbol_section)->getSize())return false;
                         bool found{};
-                        for(auto& frame:native_frames_)if(frame.section==(*symbol_section)->getIndex()&&frame.offset==offset)
+                        auto const section_index=(*symbol_section)->getIndex();
+                        for(auto& frame:native_frames_)if(frame.section==section_index&&frame.offset==offset)
                         {
                             if(frame.object_bytes!=UINT64_MAX||frame.bytes!=record->bytes)return false;
                             frame.object_bytes=record->bytes;found=true;
@@ -312,27 +391,22 @@
                 if(relocation_sections!=1u)return false;
                 for(auto const& record:parsed)if(!record.relocated)return false;
             }
-            maximum_fixed_frame_=0u;
             for(auto const& frame:native_frames_)
             {
                 if(frame.object_bytes==UINT64_MAX||frame.bytes!=frame.object_bytes||frame.bytes>SIZE_MAX)return false;
-                if(frame.alignment_slack>SIZE_MAX-frame.bytes)return false;
-                maximum_fixed_frame_=(::std::max)(maximum_fixed_frame_,static_cast<::std::size_t>(frame.bytes+frame.alignment_slack));
+                if(frame.transient_bytes>SIZE_MAX-frame.bytes)return false;
+                shape.maximum_frame=(::std::max)(shape.maximum_frame,static_cast<::std::size_t>(frame.bytes+frame.transient_bytes));
             }
             // SysV x86 CALL pushes one native pointer (4/8 bytes). Arm BL
             // pushes nothing; saved LR bytes are already in the final MFI.
-            // ARM fixed 16-byte realignment is separately charged above by its
-            // maximum downward adjustment; it never changes the object witness.
-            // No red zone, unbounded realignment, dynamic alloca, unsafe stack or unreserved outgoing
-            // call-frame shape survived the actual final-machine observer.
+            // Fixed realignment and ARM outgoing call areas are charged above
+            // without changing the exact object witness. Unbounded stack shapes
+            // and unexpected outgoing call frames fail the machine observation.
             // enter() rejects depth > limit only after that callee's prologue:
             // charge limit+1, including its unsuccessful entry. Native Host/
             // run_entry/compiler stacks remain SEPARATE, unproven boundaries.
             constexpr ::std::size_t return_address=native_call_push;
-            if(maximum_fixed_frame_>SIZE_MAX-return_address||call_limit_==SIZE_MAX)return false;
-            auto const frame_charge=maximum_fixed_frame_+return_address;
-            guest_fixed_stack_charge_=frame_charge>SIZE_MAX/(call_limit_+1u)?
-                SIZE_MAX:frame_charge*(call_limit_+1u);
+            if(shape.maximum_frame>SIZE_MAX-return_address)return false;
             if(native_call_graph_known_&&native_call_names_.size()==native_frames_.size())
             {
                 ::uwvm2::utils::container::std_vector<::std::size_t> costs(native_call_names_.size());
@@ -344,28 +418,26 @@
                 {
                     auto const found=indices.find(::uwvm2::runtime::compiler::llvm_jit::fast_io_support::ref(frame.name));
                     if(found==indices.end()||seen[found->second])return false;
-                    if(frame.bytes>SIZE_MAX-frame.alignment_slack||
-                       frame.bytes+frame.alignment_slack>SIZE_MAX-return_address)return false;
-                    costs[found->second]=static_cast<::std::size_t>(frame.bytes+frame.alignment_slack)+return_address;
+                    if(frame.bytes>SIZE_MAX-frame.transient_bytes||
+                       frame.bytes+frame.transient_bytes>SIZE_MAX-return_address)return false;
+                    costs[found->second]=static_cast<::std::size_t>(frame.bytes+frame.transient_bytes)+return_address;
                     seen[found->second]=true;
                 }
                 auto const bound=prove_acyclic_stack(costs,native_call_edges_);
                 if(!bound.valid)return false;
-                if(bound.acyclic)guest_fixed_stack_charge_=(::std::min)(guest_fixed_stack_charge_,bound.bytes);
-            }
-            if(guest_fixed_stack_charge_==SIZE_MAX)return false;
-            // max_value_stack_bytes grants the interpreter's separate operand
-            // storage. The JIT's actual native frame/locals reservation is bounded
-            // by the explicitly admitted native mapping, excluding its guards.
-            // These are different resources; neither may borrow the other's quota.
-            if(guest_native_stack_usable_bytes_==0u||guest_fixed_stack_charge_>guest_native_stack_usable_bytes_)
-            {
-                ::fast_io::perrln("uwvm: [error] WASI Threads JIT requires ",guest_fixed_stack_charge_,
-                    " bytes of proven Guest native frames; --wasi-threads native-stack-bytes provides ",
-                    guest_native_stack_usable_bytes_," usable bytes. Increase that native stack quota, including guard pages.");
-                return false;
+                if(bound.acyclic)shape.acyclic_bytes=bound.bytes;
             }
             return true;
+        }
+        [[nodiscard]] bool apply_object_stack_shape(object_stack_shape const& shape) noexcept
+        {
+            maximum_fixed_frame_=shape.maximum_frame;
+            if(maximum_fixed_frame_>SIZE_MAX-native_call_push||call_limit_==SIZE_MAX)return false;
+            auto const frame_charge=maximum_fixed_frame_+native_call_push;
+            auto const depth=call_limit_+1u;
+            auto const depth_bound=frame_charge>SIZE_MAX/depth?SIZE_MAX:frame_charge*depth;
+            guest_fixed_stack_charge_=(::std::min)(depth_bound,shape.acyclic_bytes);
+            return guest_fixed_stack_charge_!=SIZE_MAX;
         }
 #pragma pop_macro("R_ARM_ABS32")
 #pragma pop_macro("R_AARCH64_ABS64")

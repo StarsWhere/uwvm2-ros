@@ -215,16 +215,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
         return ::uwvm2::parser::wasm::standard::wasm1::type::details::section_details_copy_literal(iter, ::uwvm2::parser::wasm::standard::wasm1::type::details::right_brace<char_type>());
     }
 
-    // The MVP root type remains unchanged. The layered type carries sharedness
-    // and Core 3 address width without narrowing the declared limits.
+    // The layered memory type retains its addressing and access semantics through linking.
     struct memory_type
     {
         memory_limits_type limits{};
         bool shared{};
-        // Core 3 validation uses the declared address type, independently of the
-        // memory's limits or sharedness. The current binary parser still rejects
-        // address64 declarations until all runtime translation paths are ready.
         bool address64{};
+        ::std::uint_least8_t adm_bits{};
+        bool memtag{};
+        ::std::uint_least8_t page_size_log2{16u};
     };
     struct memory_type_section_details_wrapper_t { memory_type memory{}; };
     inline constexpr memory_type_section_details_wrapper_t section_details(memory_type memory) noexcept { return {memory}; }
@@ -247,6 +246,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
         else if constexpr(::std::same_as<Char, char32_t>)
         { ::fast_io::operations::print_freestanding<false>(::std::forward<Stream>(stream), section_details(wrapper.memory.limits),
              U", shared: ", wrapper.memory.shared, ", address64: ", wrapper.memory.address64); }
+        if(wrapper.memory.page_size_log2 != 16u)
+        { ::fast_io::operations::print_freestanding<false>(::std::forward<Stream>(stream), ::fast_io::mnp::code_cvt(u8", page bytes: "), 1u << wrapper.memory.page_size_log2); }
+        if(wrapper.memory.adm_bits)
+        { ::fast_io::operations::print_freestanding<false>(::std::forward<Stream>(stream), ::fast_io::mnp::code_cvt(u8", WasmADM ignored bits: "), static_cast<unsigned>(wrapper.memory.adm_bits)); }
+        if(wrapper.memory.memtag)
+        { ::fast_io::operations::print_freestanding<false>(::std::forward<Stream>(stream), ::fast_io::mnp::code_cvt(u8", WasmMTE")); }
     }
 
     /// @brief wasm1.1 table type with funcref/externref reference type support.
@@ -451,7 +456,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
         ::std::byte const* begin{};
         ::std::byte const* end{};
 
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_const_expr_opcode_t> opcodes{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_const_expr_opcode_t> opcodes{};
     };
 }
 
@@ -700,18 +705,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
 
         inline constexpr wasm1p1_data_t() noexcept { ::new(::std::addressof(this->storage.segment)) decltype(this->storage.segment){}; }
 
-        inline constexpr wasm1p1_data_t(::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_data_t<Fs...> const& other) noexcept : type{other.type}
+        inline constexpr wasm1p1_data_t(::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_data_t<Fs...> const& other) : type{other.type}
         { ::new(::std::addressof(this->storage.segment)) decltype(this->storage.segment){other.storage.segment}; }
 
         inline constexpr wasm1p1_data_t(::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_data_t<Fs...>&& other) noexcept : type{other.type}
         { ::new(::std::addressof(this->storage.segment)) decltype(this->storage.segment){::std::move(other.storage.segment)}; }
 
         inline constexpr ::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_data_t<Fs...>&
-            operator= (::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_data_t<Fs...> const& other) noexcept
+            operator= (::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_data_t<Fs...> const& other)
         {
-            if(::std::addressof(other) == this) [[unlikely]] { return *this; }
-            this->type = other.type;
-            this->storage.segment = other.storage.segment;
+            if(this != &other) { *this = wasm1p1_data_t{other}; }
             return *this;
         }
 
@@ -874,8 +877,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
         ::uwvm2::parser::wasm::standard::wasm3::type::core_value_type core_type{};
         bool has_core_type{};
         ::uwvm2::parser::wasm::standard::wasm1::features::final_wasm_const_expr<Fs...> expr{};
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32> vec_funcidx{};
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::features::final_wasm_const_expr<Fs...>> vec_expr{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32> vec_funcidx{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::features::final_wasm_const_expr<Fs...>> vec_expr{};
     };
 
     /// @brief Section-details wrapper for a parsed wasm1.1 element segment payload.
@@ -973,7 +976,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
 
         inline constexpr wasm1p1_element_t() noexcept { ::new(::std::addressof(this->storage.segment)) decltype(this->storage.segment){}; }
 
-        inline constexpr wasm1p1_element_t(::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_element_t<Fs...> const& other) noexcept :
+        inline constexpr wasm1p1_element_t(::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_element_t<Fs...> const& other) :
             type{other.type}
         { ::new(::std::addressof(this->storage.segment)) decltype(this->storage.segment){other.storage.segment}; }
 
@@ -981,11 +984,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
         { ::new(::std::addressof(this->storage.segment)) decltype(this->storage.segment){::std::move(other.storage.segment)}; }
 
         inline constexpr ::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_element_t<Fs...>&
-            operator= (::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_element_t<Fs...> const& other) noexcept
+            operator= (::uwvm2::parser::wasm::standard::wasm1p1::features::wasm1p1_element_t<Fs...> const& other)
         {
-            if(::std::addressof(other) == this) [[unlikely]] { return *this; }
-            this->type = other.type;
-            this->storage.segment = other.storage.segment;
+            if(this != &other) { *this = wasm1p1_element_t{other}; }
             return *this;
         }
 

@@ -44,7 +44,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         ::std::size_t* setting{};
         if(stage==u8"parser")
         {
-            if(name==u8"input-bytes") { setting=&resource::module_file_bytes; }
+            auto& policy{resource::policies[static_cast<unsigned>(resource::pool::parser)]};
+            if(name==u8"single-bytes") { setting=&policy.single; }
+            else if(name==u8"live-bytes") { setting=&policy.live; }
+            else if(name==u8"input-bytes") { setting=&resource::module_file_bytes; }
+            else if(name==u8"input-live-bytes") { setting=&resource::policies[static_cast<unsigned>(resource::pool::parser_input)].live; }
             else if(name==u8"type-metadata-bytes") { setting=&resource::parser_metadata_bytes; }
             else if(name==u8"function-body-bytes") { setting=&resource::function_body_bytes; }
             else if(name==u8"module-code-bytes") { setting=&resource::module_code_bytes; }
@@ -56,7 +60,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
             else if(name==u8"live-bytes") { setting=&policy.live; }
         }
         else if(stage==u8"initializer")
-        { if(name==u8"allocation-bytes") { setting=&resource::initializer_allocation_bytes; } }
+        {
+            auto& policy{resource::policies[static_cast<unsigned>(resource::pool::initializer)]};
+            if(name==u8"allocation-bytes") { setting=&resource::initializer_allocation_bytes; }
+            else if(name==u8"metadata-single-bytes") { setting=&policy.single; }
+            else if(name==u8"metadata-live-bytes") { setting=&policy.live; }
+        }
         else if(stage==u8"runtime")
         {
             auto select{[&](resource::pool p,bool live) noexcept

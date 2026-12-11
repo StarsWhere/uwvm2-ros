@@ -96,12 +96,27 @@ namespace uwvm2::imported::ros::scene
         {
             using op=transform_contract::operation;required=0;
             auto status=preflight(who,action,capability,input.size(),capacity>=minimum(action));if(status!=error::success)return status;
-            transform_contract::request request;if(!transform_contract::decode(action,input,request))return error::invalid;
+            transform_contract::request_fields request;
+            if(action==op::publish)
+            {
+                std::array<transform_contract::transform,transform_contract::maximum_batch> batch;
+                if(!transform_contract::decode_into(action,input,request,batch))return error::invalid;
+                return invoke_decoded(who,action,capability,input,capacity,required,deliver,cancellation,request,{batch.data(),request.count});
+            }
+            if(!transform_contract::decode_into(action,input,request,{}))return error::invalid;
+            return invoke_decoded(who,action,capability,input,capacity,required,deliver,cancellation,request,{});
+        }
+    private:
+        error invoke_decoded(caller who,transform_contract::operation action,handle capability,bytes input,std::size_t capacity,
+                             std::size_t& required,sink deliver,cancelled cancellation,transform_contract::request_fields const& request,
+                             std::span<transform_contract::transform const> batch)
+        {
+            using op=transform_contract::operation;
             if(!deliver)return error::invalid;
             required=minimum(action);if(capacity<required)return error::too_large;
             if(cancellation&&cancellation())return error::cancelled;
             auto name=transform_contract::operations[static_cast<std::size_t>(action)].name;
-            lease origin;status=permissions_->admit(who,capability,name,0,origin,false);if(status!=error::success)return status;
+            lease origin;auto status=permissions_->admit(who,capability,name,0,origin,false);if(status!=error::success)return status;
             auto const& spec=origin.specification();if(!selected(spec))return error::denied;
             std::array<std::uint8_t,1024> output{};
             auto simple_emit=[&](bytes encoded)
@@ -136,8 +151,7 @@ namespace uwvm2::imported::ros::scene
             handle clock_capability=request.clock_capability,clock=request.clock;
             if(session)
             {
-                transforms::session_usage info;status=session->inspect(info);if(status!=error::success)return status;
-                clock_capability=info.clock_capability;clock=info.clock;
+                status=session->clock_binding(clock_capability,clock);if(status!=error::success)return status;
             }
             std::array<admission_claim,3> claims{};std::size_t count=2;
             claims[0]={capability,name,input.size()+minimum(action)};
@@ -209,7 +223,7 @@ namespace uwvm2::imported::ros::scene
             case op::publish:case op::submit:case op::clear:
             {
                 status=charge(160);if(status!=error::success)return status;transforms::receipt receipt;
-                if(action==op::publish)status=session->publish(key,digest,{request.transforms.data(),request.count},current,replace_static,receipt,request.expected_generation);
+                if(action==op::publish)status=session->publish(key,digest,batch,current,replace_static,receipt,request.expected_generation);
                 else if(action==op::submit)status=session->submit(key,digest,request.lookup,request.deadline,current,receipt);
                 else status=session->clear(key,digest,request.expected_generation,current,receipt);
                 if(status!=error::success)return status;
@@ -218,6 +232,7 @@ namespace uwvm2::imported::ros::scene
             default:return error::unsupported;
             }
         }
+    public:
         /** @brief The generic request carriers share this exact transform alias only. */
         error preflight_request(caller who,bool release,handle capability,std::size_t size,bool output_fits=true)
         {

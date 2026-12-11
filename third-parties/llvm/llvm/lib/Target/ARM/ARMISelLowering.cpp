@@ -2659,6 +2659,8 @@ ARMTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     MaybeAlign StackAlign = DAG.getDataLayout().getStackAlignment();
     assert(StackAlign && "data layout string is missing stack alignment");
     CalleePopBytes = alignTo(NumBytes, *StackAlign);
+    if (CalleePopBytes != 0 && !AFI->isThumb1OnlyFunction())
+      AFI->setHasTailCCStackCall();
   }
 
   Chain = DAG.getCALLSEQ_END(Chain, NumBytes, CalleePopBytes, InGlue, dl);

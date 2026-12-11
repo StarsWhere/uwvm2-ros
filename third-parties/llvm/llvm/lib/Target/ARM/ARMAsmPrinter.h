@@ -99,6 +99,7 @@ public:
   void emitConstantPool() override {
     // we emit constant pools customly!
   }
+  void emitFunctionBodyStart() override;
   void emitFunctionBodyEnd() override;
   void emitFunctionEntryLabel() override;
   void emitStartOfAsmFile(Module &M) override;

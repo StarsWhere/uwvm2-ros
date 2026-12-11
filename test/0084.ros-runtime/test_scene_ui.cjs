@@ -15,9 +15,26 @@ const session = {id:"scene", type:"uwvm-llvm-full", name:"robot", async customRe
   if (command === "uwvm/permissions") return {permissions:permission};
   if (command === "uwvm/diagnostics") return {text:`stopped: cooperative pause\nstop-id ${stop}\n`};
   if (command === "uwvm/hostInterfaces") return {builds:{u2rosv2:true}};
+  if (command === "uwvm/hostTrace") {
+    const expected={family:"rosv2",after:"0",ifStop:stop,count:8};
+    if (args.result !== undefined) Object.assign(expected,{module:"main",result:"13"});
+    assert.deepEqual(args,expected);
+    return {stopId:stop,journal:{enabled:"8","rosv2-dropped":"3","rosv2-dropped-capacity":"2","rosv2-dropped-busy":"1"},
+      calls:[{id:"9",function:"abi",result:"2",segments:"0",args:[]}],next:"9",more:false};
+  }
   if (command !== "uwvm/sceneState") throw Error("unexpected side effect route: " + command);
   assert.deepEqual(Object.keys(args).sort(), ["count","ifStop","selection","start"]);
   assert.equal(args.count,8); assert.equal(args.ifStop,stop);
+  if (args.selection === "policy") {
+    return {selection:"policy",available:true,status:"available",scope:"process-owned",stopId:stop,
+      start:0,total:1,next:1,more:false,payloadsRead:false,nativeOperationsIssued:false,
+      rows:[{kind:"policy",environment:label("robot"),operation:"permission.report",configured:"unset",effective:"allow",origin:"self-default"}]};
+  }
+  if (args.selection === "audit") {
+    return {selection:"audit",available:true,status:"available",scope:"process-owned",stopId:stop,
+      rows:[{configured:true,admitted:"1",limited:"18446744073709551615",busy:"0",clock_failed:"0",sink_failed:"1"}],
+      total:1,next:1,more:false,start:0};
+  }
   assert.ok(["authority","resources"].includes(args.selection));
   assert.ok(Number.isInteger(args.start) && args.start >= 0 && args.start <= 4096);
   const total = args.selection === "authority" ? 10 : 9, next = Math.min(total,args.start+8);
@@ -145,6 +162,25 @@ const vscode = {
     "lifecycle.open","lifecycle.state","lifecycle.transitions","lifecycle.submit","lifecycle.take","lifecycle.respond"])
     panel.receive({action,epoch:view().epoch,fields:{hex:"00",dumpPath:"/tmp/not-issued"}});
   await tick();assert.equal(queries.length,count,"scene messages cannot reach payload or effect requests");
+  panel.receive({action:"scene-group",group:"policy",epoch:view().epoch});await tick();
+  assert.equal(view().scene.view.rows[0].origin,"self-default");
+  assert.equal(queries.filter(q=>q.command==="uwvm/sceneState").at(-1).args.selection,"policy");
+  assert.ok(view().scene.view.columns.includes("effective"));
+  panel.receive({action:"scene-group",group:"audit",epoch:view().epoch});await tick();
+  assert.equal(queries.filter(q=>q.command==="uwvm/sceneState").at(-1).args.selection,"audit");
+  assert.equal(view().scene.view.rows[0].__raw.limited,"18446744073709551615");
+  panel.receive({action:"scene-group",group:"journal",epoch:view().epoch});await tick();
+  assert.equal(view().scene.active,"journal");
+  assert.equal(view().scene.view.journal["rosv2-dropped"],"3");
+  assert.equal(view().scene.view.journal["rosv2-dropped-capacity"],"2");
+  assert.equal(view().scene.view.calls[0].result,"2");
+  panel.receive({action:"scene-trace-filter",fields:{module:"main",result:"13"},epoch:view().epoch});await tick();
+  assert.deepEqual(view().scene.filters,{module:"main",result:"13"});
+  assert.equal(queries.filter(q=>q.command==="uwvm/hostTrace").at(-1).args.result,"13");
+  const beforePayload=queries.length;
+  panel.receive({action:"payload",fields:{call:"9",segment:"0",offset:"0",count:"8"},epoch:view().epoch});await tick();
+  assert.equal(queries.length,beforePayload,"metadata-only calls have no payload read route");
+  panel.receive({action:"scene-group",group:"resources",epoch:view().epoch});await tick();
   const beforeGroup=queries.length;
   panel.receive({action:"scene-group",group:"__proto__",epoch:view().epoch});await tick();
   assert.equal(queries.length,beforeGroup);

@@ -1042,6 +1042,9 @@ case static_cast<wasm1_code>(::uwvm2::extension::memtag::opcode_prefix):
        ::uwvm2::extension::memtag::find_instruction(subopcode) != nullptr)
     { fail_invalid_immediate(op_begin, u8"obsolete FC memtag encoding; regenerate with FF packed-u32"); }
     auto const numeric_code{static_cast<wasm1p1_numeric_code>(subopcode)};
+    if(*op_begin == ::std::byte{::uwvm2::extension::memtag::opcode_prefix})
+        threaded_host_emission_scope::observe_template_memtag(subopcode);
+    else threaded_host_emission_scope::observe_template_numeric_prefix(subopcode);
 
     auto const validate_nontrapping_float_to_int{
         [&](::uwvm2::utils::container::u8string_view op_name,
@@ -1217,6 +1220,8 @@ case static_cast<wasm1_code>(::uwvm2::extension::memtag::opcode_prefix):
         auto const memory_index{::uwvm2::validation::standard::wasm3::read_memory_index(
             code_curr, code_end, op_begin, !wasm1p1_para.disable_multi_memory, err)};
         check_memory_index(memory_index, u8"memtag");
+        if(!::uwvm2::extension::memtag::is_tagged_memory(memory_type_at(memory_index))) [[unlikely]]
+        { fail_invalid_immediate(op_begin, u8"memtag instruction requires a WasmMTE memory"); }
         auto const type{memory_address_type_at(memory_index) ==
             ::uwvm2::validation::standard::wasm3::storage_address_type::i64 ?
             curr_operand_stack_value_type::i64 : curr_operand_stack_value_type::i32};

@@ -41,8 +41,8 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
         ::std::size_t instruction_bytes{32uz << 20u};
         ::std::size_t functions{65536uz};
         ::std::size_t values{65536uz};
-        ::std::size_t controls{4096uz};
-        ::std::size_t calls{256uz};
+        ::std::size_t controls{8192uz};
+        ::std::size_t calls{1024uz};
         ::std::size_t host_bytes{65536uz};
         ::std::size_t exception_objects{1024uz};
         ::std::size_t exception_values{65536uz};

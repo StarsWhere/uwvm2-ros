@@ -17,6 +17,36 @@ After building, install into a host-owned destination with
 write authority. Installation does not configure a Gateway, grant guest
 permissions or authorize management.
 
+## Compact runtime with separate Linux debug information
+
+Compile and link the runtime with `-O3 -g` before preparing the distributable.
+Use GNU or LLVM `objcopy` with support for the executable's target. Give the
+packager the approved SHA-256 of the original runtime and the approved source
+identity recorded for the build.
+
+```sh
+python3 tools/runtime/split_linux_debug.py \
+  --image "$VM" --sha256 "$VM_SHA256" \
+  --source-identity "sha256:$SOURCE_SHA256" \
+  --objcopy "$OBJCOPY" --output "$NEW_PACKAGE"
+```
+
+The new directory contains `uwvm2-ros`, `uwvm2-ros.debug` and
+`producer-receipt.json`. The packager checks the prepared ELF's program headers,
+loader-visible bytes, detached DWARF and GNU debug link. Deployment can install
+the smaller executable through `tools/runtime/install.py` using the new
+artifact digest and the matching producer-receipt digest. Keep the original
+build and retain the companion for profiling and debugger use. Place the
+companion beside the executable or under the adjacent `.debug` directory for
+GDB. The debug file is data, and the debug link uses its basename and CRC.
+[GNU separate debug information](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Separate-Debug-Files.html)
+
+The smaller artifact has its own SHA-256. Apply the deployment's ordinary
+review and executable pinning to that identity before activation. This process
+reduces the executable's distribution size. The original loaded code, data and
+unwind information have matching fingerprints. Qualification receipts for
+running code still identify the executable used by each test.
+
 ## ROS build configuration
 
 Run the commands below from the repository root. Their option names come from
@@ -32,9 +62,9 @@ There are three independent build products:
 | ROS1 or ROS2 Gateway | Matching native Gateway CMake project | Yes; use the chosen distribution's headers, libraries and generated interfaces |
 | Guest application, normally a `.wasm` | Each SDK example's `xmake.lua` | Not for the Wasm build; execution needs the deployed Runtime and Gateway |
 
-Both ROS import families, WASI Preview 1 memory32/memory64, and socket
-implementations are mandatory. Disabling one at build time is rejected before
-dependency acquisition. Compiling an implementation neither exposes it to a
+ROSv2, WASI Preview 1 memory32/memory64, and socket implementations are
+mandatory build components. Deprecated ROSv1 imports and unisolated native
+preloading default to off. Compiling an implementation neither exposes it to a
 guest nor grants any operation: all such authority is runtime policy.
 
 ### Combined ROS runtime build
@@ -48,7 +78,7 @@ xmake f -y -c -m release -p linux -a x86_64 -o build/ros \
   --use-llvm-compiler=y --use-cxx-module=n --march=none \
   --execution-int=uwvm-int --execution-jit=llvm \
   --llvm-build-jobs=1 --llvm-build-targets=Native \
-  --import-ros1=y --import-ros2=y
+  --import-u2rosv2=y
 xmake -j1 uwvm2-ros
 ```
 
@@ -106,7 +136,7 @@ REGISTRY=/absolute/reviewed/abb/manifest.hpp
 xmake f -y -c -m release -p linux -a x86_64 -o build/ros2-abb \
   --use-llvm-compiler=y --use-cxx-module=n --march=none \
   --execution-int=uwvm-int --execution-jit=llvm \
-  --import-ros1=y --import-ros2=y \
+  --import-u2rosv1-ros1=y --import-u2rosv1-ros2=y \
   --ros-vendor-abb=y \
   --ros-vendor-abb-registry-header="$REGISTRY"
 xmake -j1 uwvm2-ros
@@ -123,7 +153,7 @@ REGISTRY=/absolute/reviewed/fanuc-kuka/manifest.hpp
 xmake f -y -c -m release -p linux -a x86_64 -o build/ros2-fanuc-kuka \
   --use-llvm-compiler=y --use-cxx-module=n --march=none \
   --execution-int=uwvm-int --execution-jit=llvm \
-  --import-ros1=y --import-ros2=y \
+  --import-u2rosv1-ros1=y --import-u2rosv1-ros2=y \
   --ros-vendor-fanuc=y --ros-vendor-fanuc-registry-header="$REGISTRY" \
   --ros-vendor-kuka=y --ros-vendor-kuka-registry-header="$REGISTRY" \
   --ros-registry-max-interfaces=256 --ros-registry-max-cells=32768
@@ -137,7 +167,7 @@ enabled another vendor, explicitly turn its switch off and reset its header to
 | Additional root option | Meaning and required configuration |
 | --- | --- |
 | `--ros-custom-registry-header=<path>` | Select a reviewed common registry directly; requires at least one ROS import. If vendor switches are also enabled, their registry path must agree. Default: `none`. |
-| `--ros-original-control-manifest-header=<path>` | Add the separate original ROS2 control schema; requires `--import-ros2=y`. It does not replace the vendor registry. Default: `none`. |
+| `--ros-original-control-manifest-header=<path>` | Add the separate original ROS2 control schema; requires `--import-u2rosv1-ros2=y`. It does not replace the vendor registry. Default: `none`. |
 | `--ros-registry-max-interfaces=<integer>` | Compiled Topic/Service/Action interface ceiling, `1..512`, default `128`. |
 | `--ros-registry-max-cells=<integer>` | Aggregate compiled schema-cell ceiling, `1..1048576`, default `16384`. Runtime byte, node, depth and capability limits remain separate. |
 | `--ros-platform-isaac-ros=y` | Select reviewed Isaac ROS schema source; requires ROS2 and `--ros-platform-isaac-ros-registry-header=<path>`. |
@@ -149,10 +179,10 @@ Registry and native-provider headers must be generated from the same reviewed
 interface definitions and identities. Compiling a vendor selection alone does
 not prove that its native driver, controller, model or firmware is supported.
 
-### Build the independent native Gateways
+### Build the historical ROSv1 native Gateways
 
-Native Gateway sources are maintained in the separate
-[SDK repository](https://github.com/UlteSoft/uwvm2-ros-sdk). Clone it with
+These Gateway commands use the
+[archived SDK v1 repository](https://github.com/UlteSoft/uwvm2-ros-sdk). Clone it with
 Git LFS and set `UWVM_ROS_SDK_ROOT` to that checkout before these commands.
 
 Use separate shells and build directories for different ROS distributions.
@@ -218,7 +248,7 @@ xmake f -y -c -m release -p linux -a arm64 -o build/ros2-arm64 \
   --sysroot="$TARGET_SYSROOT" \
   --llvm-cmake-toolchain=/absolute/toolchains/aarch64-linux-gnu/llvm.cmake \
   --execution-int=uwvm-int --execution-jit=llvm \
-  --import-ros1=y --import-ros2=y
+  --import-u2rosv2=y
 xmake -j1 uwvm2-ros
 ```
 
@@ -238,6 +268,11 @@ This checks only Runtime startup. Native ROS communication, custom codecs and
 Gateway behavior require their own executed peers and explicit deployment.
 
 ### Guest builds, deployment and diagnostics
+
+For ROSv2 guests, select a language and platform with the current installer,
+then build and run the installed example. [SDK v2 installation and examples](https://github.com/UlteSoft/uwvm2-ros-sdk-v2)
+
+The following commands apply to archived ROSv1 guests.
 
 Build each Guest from its SDK example directory with `xmake`. The SDK uses
 `set_language`, `set_ros_platform`, `ros1_version`/`ros2_version`, `set_arch` and

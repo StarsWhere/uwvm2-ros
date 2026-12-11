@@ -31,6 +31,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
         ::std::size_t error_offset{};
         ::std::size_t requested{}, limit{};
         bool type_count_limit{};
+        ::std::size_t metadata_bytes{};
     };
     namespace recursive_binary_details
     {
@@ -45,13 +46,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
             ::std::size_t maximum_metadata_bytes{512uz << 20u};
             ::std::size_t allocated_metadata_bytes{};
             ::std::size_t allocated_types{};
-            template<typename T> inline constexpr bool admit(::std::size_t count) noexcept
+            template<typename T> inline constexpr bool admit(::std::size_t count, ::std::size_t width = sizeof(T)) noexcept
             {
-                if(count > (maximum_metadata_bytes-allocated_metadata_bytes)/sizeof(T))
+                if(count > (maximum_metadata_bytes-allocated_metadata_bytes)/width)
                 {
                     fail(recursive_type_binary_error::resource_limit);
                     status.limit=maximum_metadata_bytes;
-                    status.requested=count > (SIZE_MAX-allocated_metadata_bytes)/sizeof(T) ? SIZE_MAX : allocated_metadata_bytes+count*sizeof(T);
+                    status.requested=count > (SIZE_MAX-allocated_metadata_bytes)/width ? SIZE_MAX : allocated_metadata_bytes+count*width;
                     return false;
                 }
                 if constexpr(::std::is_same_v<T, types::sub_type>)
@@ -64,7 +65,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
                 if constexpr(::std::is_same_v<T, types::recursive_group>)
                 { if(count > maximum_types) { fail(recursive_type_binary_error::resource_limit);
                     status.type_count_limit=true; status.limit=maximum_types; status.requested=count; return false; } }
-                allocated_metadata_bytes += count*sizeof(T);
+                allocated_metadata_bytes += count*width;
                 return true;
             }
             inline constexpr bool fail(recursive_type_binary_error error) noexcept
@@ -212,16 +213,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
                 result.mutable_ = mutability != 0u;
                 return true;
             }
-            template<typename T, typename Read>
-            inline constexpr bool list(::uwvm2::utils::container::vector<T>& values, ::std::size_t minimum_bytes, Read&& read) noexcept
+            template<typename Vector, typename Read>
+            inline constexpr bool list(Vector& values, ::std::size_t minimum_bytes, Read&& read, ::std::size_t width = sizeof(typename Vector::value_type))
             {
+                using T = typename Vector::value_type;
                 ::std::uint_least32_t count{};
                 if(!u32(count)) { return false; }
                 // Every element has a known nonzero minimum encoding size; reject hostile counts before allocating.
                 if(count > (input.size() - position) / minimum_bytes ||
                    count > static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()) / sizeof(T))
                 { return fail(recursive_type_binary_error::impossible_count); }
-                if(!admit<T>(static_cast<::std::size_t>(count))) { return false; }
+                if(!admit<T>(static_cast<::std::size_t>(count), width)) { return false; }
                 values.reserve(static_cast<::std::size_t>(count));
                 for(::std::uint_least32_t index{}; index != count; ++index)
                 {
@@ -231,7 +233,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
                 }
                 return true;
             }
-            inline constexpr bool subtype(types::sub_type& result) noexcept
+            inline constexpr bool subtype(types::sub_type& result)
             {
                 result.binary_offset = position;
                 unsigned prefix{};
@@ -256,13 +258,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
                         result.kind = types::composite_kind::array;
                         types::field_type item{};
                         if(!field(item)) { return false; }
+                        if(!admit<types::field_type>(1uz)) { return false; }
                         result.fields.push_back(::std::move(item));
                         return true;
                     }
                     default: return fail(recursive_type_binary_error::invalid_composite_type);
                 }
             }
-            inline constexpr bool group(types::recursive_group& result) noexcept
+            inline constexpr bool group(types::recursive_group& result)
             {
                 result.binary_offset = position;
                 if(position == input.size()) { return fail(recursive_type_binary_error::truncated); }
@@ -271,7 +274,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
                 {
                     unsigned ignored{};
                     if(!byte(ignored)) { return false; }
-                    return list(result.types, 2uz, [&](auto& type) constexpr noexcept { return subtype(type); });
+                    return list(result.types, 2uz, [&](auto& type) constexpr { return subtype(type); });
                 }
                 if(!admit<types::sub_type>(1uz)) { return false; }
                 types::sub_type item{};
@@ -286,7 +289,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
         ::std::byte const*& cursor, ::std::byte const* end,
         ::uwvm2::parser::wasm::standard::wasm3::type::recursive_type_section& output,
         ::std::size_t maximum_types = 262144uz,
-        ::std::size_t maximum_metadata_bytes = 512uz << 20u) noexcept
+        ::std::size_t maximum_metadata_bytes = 512uz << 20u)
     {
         namespace types = ::uwvm2::parser::wasm::standard::wasm3::type;
         // [cursor ... end) is the caller-proven section allocation; equal endpoints may both be null.
@@ -295,7 +298,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
         input.maximum_types = maximum_types;
         input.maximum_metadata_bytes = maximum_metadata_bytes;
         types::recursive_type_section temporary{};
-        if(!input.list(temporary.groups, 2uz, [&](types::recursive_group& group) constexpr noexcept
+        if(!input.list(temporary.groups, 2uz, [&](types::recursive_group& group) constexpr
         {
             group.first_type_index = temporary.type_count;
             if(!input.group(group)) { return false; }
@@ -313,7 +316,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::validation::standard::wasm3
         // [complete type-section payload] end
         // [safe                         ] unsafe (one-past)
         //                                 ^^ cursor: committed end is never dereferenced here.
-        return {};
+        return {.metadata_bytes = input.allocated_metadata_bytes};
     }
 }
 

@@ -15,7 +15,7 @@ Regenerate with `tools/documentation/generate_cli_reference.py --vm
 An existing exact help capture can instead be supplied with `--help-file`.
 The generator does not run a Guest or confer any permissions.
 
-Advertised primary commands: **87**.
+Advertised primary commands: **91**.
 
 ## `--ros-scene`
 
@@ -97,6 +97,14 @@ Reserve aggregate buffer bytes, object slots, read workspace and sealed leases; 
 
 Register an exact caller, callee and bounded message contract; no arbitrary export invocation.
 
+## `--ros-scene-call-audit`
+
+```text
+[--ros-scene-call-audit] <scope:str> <label:str> <mode:str> <records:u64> <bytes:u64> <rate-hz:u64> <burst:u64>
+```
+
+Audit completed ROSv2 imports to stderr with intersecting host-only limits. No guest payload is recorded.
+
 ## `--ros-scene-call-budget`
 
 ```text
@@ -104,6 +112,22 @@ Register an exact caller, callee and bounded message contract; no arbitrary expo
 ```
 
 Reserve cross-Wasm message storage; creates no authority.
+
+## `--ros-scene-call-buffer-capture`
+
+```text
+[--ros-scene-call-buffer-capture] <environment:str> <route:str> <submit|take|respond|result>
+```
+
+Persist the complete body of one successful registered message stage to the private host journal.
+
+## `--ros-scene-call-buffer-journal`
+
+```text
+[--ros-scene-call-buffer-journal] <fd:u32> <records:u64> <file-bytes:u64> <payload-bytes:u64>
+```
+
+Consume a private writable file descriptor for bounded host-only message capture.
 
 ## `--ros-scene-call-clear-input`
 
@@ -297,6 +321,14 @@ Require pinned mutual TLS 1.3 and provisioned peer clock evidence. Read the secr
 
 Require a compiled canonical operation shape for both driver request and reply.
 
+## `--ros-scene-dump-effective-policy`
+
+```text
+[--ros-scene-dump-effective-policy]
+```
+
+Validate and print bounded core scene authorization as JSON. Place last in a scene-only offline command.
+
 ## `--ros-scene-event-stream`
 
 ```text
@@ -351,7 +383,7 @@ Bind a finite local lifecycle graph; no native node or device authority.
 [--ros-scene-limit] <environment:str> <alias:str> <field:str> <value:str>
 ```
 
-Set a capacity or explicit attenuation field; finite window budgets require delivery=may-reject.
+Set a capacity or rate limit. Finite window budgets require delivery=may-reject.
 
 ## `--ros-scene-log-diagnostic-budget`
 
@@ -447,7 +479,7 @@ Reserve aggregate model sessions, requests, pinned inputs, outputs and workspace
 [--ros-scene-model-capacity] <environment:str> <alias:str> <sessions:u64> <requests:u64> <input-bytes:u64> <input-count:u64> <parameter-bytes:u64> <output-bytes:u64> <output-items:u64> <workspace:u64> <deadline-ns:u64>
 ```
 
-Set one model binding's finite reservations and deadline; independent of optional rate attenuation.
+Set one model binding's finite reservations and deadline independently of optional rate limits.
 
 ## `--ros-scene-model-channel`
 
@@ -663,7 +695,7 @@ Select a trusted inherited descriptor; activation requires a nonblocking read-on
 [--ros-scene-sensor-limit] <environment:str> <alias:str> <name:str> <value:u64>
 ```
 
-Set one mandatory finite sensor capacity after its definition; does not add rate attenuation.
+Set one mandatory finite sensor capacity after its definition. Configure rate limits separately.
 
 ## `--ros-scene-sensor-profile`
 

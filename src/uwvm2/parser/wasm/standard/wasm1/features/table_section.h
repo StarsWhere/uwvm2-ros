@@ -78,11 +78,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         unsigned reference_types_diagnostic_value{};
         ::uwvm2::parser::wasm::standard::wasm1::section::section_span_view sec_span{};
 
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::features::final_table_type<Fs...>> tables{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::features::final_table_type<Fs...>> tables{};
 
         // Definition-only expressions, parallel to tables when the extended handler is selected.
         // An empty expression selects the legacy implicit ref.null initializer. Imports never populate this vector.
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::features::final_wasm_const_expr<Fs...>> initializers{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::features::final_wasm_const_expr<Fs...>> initializers{};
     };
 
     /// @brief define handler for ::uwvm2::parser::wasm::standard::wasm1::type::table_type
@@ -283,6 +283,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             }
         }
 
+        check_encoded_count(table_count, 3uz, table_count_next, section_end, ::uwvm2::parser::wasm::base::wasm_parse_error_code::invalid_table_count, err);
+        count_section_storage(module_storage, fs_para, table_count, sizeof(typename decltype(tablesec.tables)::value_type), section_curr, err);
         tablesec.tables.reserve(static_cast<::std::size_t>(table_count));
 
         ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 table_counter{};  // use for check

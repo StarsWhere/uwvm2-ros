@@ -513,7 +513,8 @@ cannotEliminateFrame(const MachineFunction &MF) const {
   if (MF.getTarget().Options.DisableFramePointerElim(MF) && MFI.adjustsStack())
     return true;
   return MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken() ||
-         hasStackRealignment(MF);
+         hasStackRealignment(MF) ||
+         MF.getInfo<ARMFunctionInfo>()->hasTailCCStackCall();
 }
 
 Register

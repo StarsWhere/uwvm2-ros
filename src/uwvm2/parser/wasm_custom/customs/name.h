@@ -56,13 +56,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
     struct name_storage_t
     {
         ::uwvm2::utils::container::u8string_view module_name{};
-        ::uwvm2::utils::container::unordered_flat_map<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32, ::uwvm2::utils::container::u8string_view>
+        ::uwvm2::utils::container::parser_flat_map<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32, ::uwvm2::utils::container::u8string_view>
             function_name{};
-        ::uwvm2::utils::container::unordered_flat_map<
+        ::uwvm2::utils::container::parser_flat_map<
             ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32,
-            ::uwvm2::utils::container::unordered_flat_map<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32, ::uwvm2::utils::container::u8string_view>>
+            ::uwvm2::utils::container::parser_flat_map<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32, ::uwvm2::utils::container::u8string_view>>
             code_local_name{};
 
+        ::std::size_t diagnostic_count{};
+        bool diagnostics_truncated{};
         bool has_analyzed{};
     };
 
@@ -76,16 +78,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
         ::std::size_t max_name_sec_function_names{default_max_name_sec_function_names};
         ::std::size_t max_name_sec_code_local_functions{default_max_name_sec_code_local_functions};
         ::std::size_t max_name_sec_code_local_names_per_function{default_max_name_sec_code_local_names_per_function};
+        ::std::size_t max_local_names{::uwvm2::parser::wasm::standard::wasm1::features::saturating_cast_size_t(1048576u)};
+        ::std::size_t max_diagnostics{256uz};
     };
 
     struct name_parser_param_t
     { name_parser_limit_t name_parser_limit{}; };
 
+    template<typename Diagnostics>
     inline constexpr void parse_name_storage(name_storage_t & ns,
                                              ::std::byte const* const begin,
                                              ::std::byte const* const end,
-                                             ::uwvm2::utils::container::vector<::uwvm2::parser::wasm_custom::customs::name_err_t>& err,
-                                             name_parser_param_t const& param) noexcept
+                                             Diagnostics& diagnostics,
+                                             name_parser_param_t const& param)
     {
 #ifdef UWVM_TIMER
         ::uwvm2::utils::debug::timer parsing_timer{u8"parse custom section: name"};
@@ -99,9 +104,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
         // The name section should appear only once in a module
 
+        auto report_name_error = [&](::std::byte const* at, name_err_type_t type, name_err_storage_t detail = {})
+        {
+            auto const limit{param.name_parser_limit.max_diagnostics};
+            if(ns.diagnostic_count < limit)
+            {
+                diagnostics.emplace_back(at, type, detail);
+                ++ns.diagnostic_count;
+            }
+            else if(!ns.diagnostics_truncated)
+            {
+                ns.diagnostics_truncated = true;
+                auto const requested{limit == ::std::numeric_limits<::std::size_t>::max() ? limit : limit + 1uz};
+                diagnostics.emplace_back(at, name_err_type_t::exceed_the_max_name_parser_limit, name_err_storage_t{
+                    .exceed_the_max_name_parser_limit = {u8"custom_name_diagnostics", requested, limit}});
+            }
+        };
+        ::std::size_t local_names{};
+
         if(ns.has_analyzed)
         {
-            err.emplace_back(begin, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_name_section);
+            report_name_error(begin, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_name_section);
             return;
         }
 
@@ -148,7 +171,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
             // Each subsection may occur at most once, and in order of increasing id.
             if(section_id < max_section_id) [[unlikely]]
             {
-                err.emplace_back(curr,
+                report_name_error(curr,
                                  ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_section_canonical_order,
                                  ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{
                                      .u8arr{section_id, max_section_id}
@@ -175,7 +198,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
             if(name_map_length_err != ::fast_io::parse_code::ok) [[unlikely]]
             {
-                err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_name_map_length);
+                report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_name_map_length);
                 // The outermost structure has an error and cannot be parsed further, so everything must be terminated.
                 return;
             }
@@ -193,7 +216,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                 if(name_map_length > size_t_max) [[unlikely]]
                 {
                     // name map exceeds the platform maximum length (size_t), then pointer addition may have overflow undefined behavior and exit directly.
-                    err.emplace_back(curr,
+                    report_name_error(curr,
                                      ::uwvm2::parser::wasm_custom::customs::name_err_type_t::size_exceeds_the_maximum_value_of_size_t,
                                      ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u64 = static_cast<::std::uint_least64_t>(name_map_length)});
                     // The outermost layer has a structural error, which may cause an overflow and prevent further parsing, resulting in termination of the
@@ -211,7 +234,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
             if(static_cast<::std::size_t>(end - curr) < static_cast<::std::size_t>(name_map_length)) [[unlikely]]
             {
                 // name map exceeds the end - curr, then pointer addition may have overflow undefined behavior and exit directly.
-                err.emplace_back(curr,
+                report_name_error(curr,
                                  ::uwvm2::parser::wasm_custom::customs::name_err_type_t::illegal_name_map_length,
                                  ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = name_map_length});
                 // The outermost layer has a structural error, which may cause an overflow and prevent further parsing, resulting in termination of the entire
@@ -240,7 +263,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(!ns.module_name.empty()) [[unlikely]]
                     {
-                        err.emplace_back(section_id_ptr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_module_name);
+                        report_name_error(section_id_ptr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_module_name);
                         curr = map_end;
                         // Duplicate content, skip
                         // End of current map
@@ -261,7 +284,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(module_name_length_err != ::fast_io::parse_code::ok) [[unlikely]]
                     {
-                        err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_module_name_length);
+                        report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_module_name_length);
                         curr = map_end;
                         // Structural error, unable to continue parsing
                         // End of current map
@@ -278,7 +301,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                         // The size_t of current platforms is smaller than u32, in these platforms you need to do a size check before conversion
                         if(module_name_length > size_t_max) [[unlikely]]
                         {
-                            err.emplace_back(
+                            report_name_error(
                                 curr,
                                 ::uwvm2::parser::wasm_custom::customs::name_err_type_t::size_exceeds_the_maximum_value_of_size_t,
                                 ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u64 = static_cast<::std::uint_least64_t>(module_name_length)});
@@ -297,7 +320,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(static_cast<::std::size_t>(map_end - curr) < static_cast<::std::size_t>(module_name_length)) [[unlikely]]
                     {
-                        err.emplace_back(curr,
+                        report_name_error(curr,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_type_t::illegal_module_name_length,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = module_name_length});
                         curr = map_end;
@@ -339,7 +362,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(utf8err != ::uwvm2::utils::utf::utf_error_code::success) [[unlikely]]
                     {
-                        err.emplace_back(reinterpret_cast<::std::byte const*>(utf8pos),
+                        report_name_error(reinterpret_cast<::std::byte const*>(utf8pos),
                                          ::uwvm2::parser::wasm_custom::customs::name_err_type_t::illegal_char_sequence,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = static_cast<::std::uint_least32_t>(utf8err)});
                         curr = map_end;
@@ -353,7 +376,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(curr != map_end) [[unlikely]]
                     {
-                        err.emplace_back(curr,
+                        report_name_error(curr,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_data_exists,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.err_uz = static_cast<::std::size_t>(map_end - curr)});
                         curr = map_end;
@@ -370,7 +393,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(!ns.function_name.empty()) [[unlikely]]
                     {
-                        err.emplace_back(section_id_ptr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_function_name);
+                        report_name_error(section_id_ptr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_function_name);
                         curr = map_end;
                         // Duplicate content, skip
                         // End of current map
@@ -388,7 +411,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(name_count_err != ::fast_io::parse_code::ok) [[unlikely]]
                     {
-                        err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_name_count);
+                        report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_name_count);
                         curr = map_end;
                         // Structural error, unable to continue parsing
                         // End of current map
@@ -405,7 +428,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                         // The size_t of current platforms is smaller than u32, in these platforms you need to do a size check before conversion
                         if(name_count > size_t_max) [[unlikely]]
                         {
-                            err.emplace_back(curr,
+                            report_name_error(curr,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_type_t::size_exceeds_the_maximum_value_of_size_t,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u64 = static_cast<::std::uint_least64_t>(name_count)});
                             curr = map_end;
@@ -417,7 +440,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(name_count > param.name_parser_limit.max_name_sec_function_names) [[unlikely]]
                     {
-                        err.emplace_back(curr,
+                        report_name_error(curr,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_type_t::exceed_the_max_name_parser_limit,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{
                                              .exceed_the_max_name_parser_limit = {.name = u8"custom_name_funcnames",
@@ -429,9 +452,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                         continue;
                     }
 
-                    ns.function_name.reserve(name_count);
-
                     curr = reinterpret_cast<::std::byte const*>(name_count_next);
+                    // Each entry needs at least an index and a length.
+                    if(name_count > static_cast<::std::size_t>(map_end - curr) / 2uz) [[unlikely]]
+                    {
+                        report_name_error(curr, name_err_type_t::invalid_function_name_count);
+                        curr = map_end;
+                        continue;
+                    }
+                    ns.function_name.reserve(name_count);
 
                     // [...  name_count ...] ... (map_end)
                     // [       safe        ] unsafe (could be the map_end)
@@ -456,7 +485,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                         if(func_index_err != ::fast_io::parse_code::ok) [[unlikely]]
                         {
-                            err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_index);
+                            report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_index);
                             // Encountered error leb128, could not continue parsing, don't know if there is a problem with subsequent bytes
                             curr = map_end;
                             // End of current map
@@ -472,7 +501,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                         if(func_index < last_func_idx) [[unlikely]]
                         {
-                            err.emplace_back(curr,
+                            report_name_error(curr,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_index_order,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{
                                                  .u32arr{func_index, last_func_idx}
@@ -507,7 +536,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                         if(func_name_length_err != ::fast_io::parse_code::ok) [[unlikely]]
                         {
-                            err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_name_length);
+                            report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_name_length);
                             // Encountered error leb128, could not continue parsing, don't know if there is a problem with subsequent bytes
                             curr = map_end;
                             // End of current map
@@ -526,7 +555,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                             // The size_t of current platforms is smaller than u32, in these platforms you need to do a size check before conversion
                             if(func_name_length > size_t_max) [[unlikely]]
                             {
-                                err.emplace_back(
+                                report_name_error(
                                     curr,
                                     ::uwvm2::parser::wasm_custom::customs::name_err_type_t::size_exceeds_the_maximum_value_of_size_t,
                                     ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u64 = static_cast<::std::uint_least64_t>(func_name_length)});
@@ -547,7 +576,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                         if(static_cast<::std::size_t>(map_end - curr) < static_cast<::std::size_t>(func_name_length)) [[unlikely]]
                         {
-                            err.emplace_back(curr,
+                            report_name_error(curr,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_type_t::illegal_function_name_length,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = func_name_length});
                             curr = map_end;
@@ -593,24 +622,26 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                         if(utf8err != ::uwvm2::utils::utf::utf_error_code::success) [[unlikely]]
                         {
-                            err.emplace_back(reinterpret_cast<::std::byte const*>(utf8pos),
+                            report_name_error(reinterpret_cast<::std::byte const*>(utf8pos),
                                              ::uwvm2::parser::wasm_custom::customs::name_err_type_t::illegal_char_sequence,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = static_cast<::std::uint_least32_t>(utf8err)});
                             curr = map_end;
                             // End of current paragraph
-                            continue;
+                            ct_1 = true;
+                            break;
                         }
 
                         // check if unique index
                         // Use try_emplace to combine lookup and insertion operations, avoiding two hash lookups
                         if(!ns.function_name.try_emplace(func_index, func_name_tmp).second) [[unlikely]]
                         {
-                            err.emplace_back(func_index_ptr,
+                            report_name_error(func_index_ptr,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_func_idx,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = func_index});
                             curr = map_end;
                             // End of current paragraph
-                            continue;
+                            ct_1 = true;
+                            break;
                         }
                     }
 
@@ -625,7 +656,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(curr != map_end) [[unlikely]]
                     {
-                        err.emplace_back(curr,
+                        report_name_error(curr,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_data_exists,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.err_uz = static_cast<::std::size_t>(map_end - curr)});
                         curr = map_end;
@@ -641,7 +672,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(!ns.code_local_name.empty()) [[unlikely]]
                     {
-                        err.emplace_back(section_id_ptr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_local_name);
+                        report_name_error(section_id_ptr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_local_name);
                         curr = map_end;
                         // End of current map
                         continue;
@@ -658,7 +689,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(local_count_err != ::fast_io::parse_code::ok) [[unlikely]]
                     {
-                        err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_local_count);
+                        report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_local_count);
                         curr = map_end;
                         // End of current map
                         continue;
@@ -674,7 +705,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                         // The size_t of current platforms is smaller than u32, in these platforms you need to do a size check before conversion
                         if(local_count > size_t_max) [[unlikely]]
                         {
-                            err.emplace_back(curr,
+                            report_name_error(curr,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_type_t::size_exceeds_the_maximum_value_of_size_t,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u64 = static_cast<::std::uint_least64_t>(local_count)});
                             curr = map_end;
@@ -685,7 +716,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(local_count > param.name_parser_limit.max_name_sec_code_local_functions) [[unlikely]]
                     {
-                        err.emplace_back(curr,
+                        report_name_error(curr,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_type_t::exceed_the_max_name_parser_limit,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{
                                              .exceed_the_max_name_parser_limit = {.name = u8"custom_name_codelocal_funcs",
@@ -697,9 +728,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                         continue;
                     }
 
-                    ns.code_local_name.reserve(local_count);
-
                     curr = reinterpret_cast<::std::byte const*>(local_count_next);
+                    // Each entry needs at least an index and a length.
+                    if(local_count > static_cast<::std::size_t>(map_end - curr) / 2uz) [[unlikely]]
+                    {
+                        report_name_error(curr, name_err_type_t::invalid_local_count);
+                        curr = map_end;
+                        continue;
+                    }
+                    ns.code_local_name.reserve(local_count);
                     // [...  local_count ...] ... (map_end)
                     // [        safe        ] unsafe (could be the map_end)
                     //                        ^^ curr
@@ -721,7 +758,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                         if(function_index_err != ::fast_io::parse_code::ok) [[unlikely]]
                         {
-                            err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_index);
+                            report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_index);
                             curr = map_end;
                             // End of current map
                             // Non-structural error -> skip this subsection to avoid cascading errors
@@ -735,7 +772,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                         if(function_index < last_function_idx) [[unlikely]]
                         {
-                            err.emplace_back(curr,
+                            report_name_error(curr,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_index_order,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{
                                                  .u32arr{function_index, last_function_idx}
@@ -765,7 +802,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                         if(function_local_count_err != ::fast_io::parse_code::ok) [[unlikely]]
                         {
-                            err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_local_count);
+                            report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_local_count);
                             curr = map_end;
                             // End of current map
                             // Non-structural error -> skip this subsection to avoid cascading errors
@@ -783,7 +820,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                             // The size_t of current platforms is smaller than u32, in these platforms you need to do a size check before conversion
                             if(function_local_count > size_t_max) [[unlikely]]
                             {
-                                err.emplace_back(
+                                report_name_error(
                                     curr,
                                     ::uwvm2::parser::wasm_custom::customs::name_err_type_t::size_exceeds_the_maximum_value_of_size_t,
                                     ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u64 = static_cast<::std::uint_least64_t>(function_local_count)});
@@ -801,13 +838,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                         // [                      safe                      ] unsafe (could be the map_end)
                         //                                                    ^^ curr
 
-                        ::uwvm2::utils::container::unordered_flat_map<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32,
+                        ::uwvm2::utils::container::parser_flat_map<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32,
                                                                       ::uwvm2::utils::container::u8string_view>
                             ns_code_local_name_function_index{};
 
                         if(function_local_count > param.name_parser_limit.max_name_sec_code_local_names_per_function) [[unlikely]]
                         {
-                            err.emplace_back(
+                            report_name_error(
                                 curr,
                                 ::uwvm2::parser::wasm_custom::customs::name_err_type_t::exceed_the_max_name_parser_limit,
                                 ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{
@@ -817,9 +854,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                             });
                             curr = map_end;
                             // End of current map
-                            continue;
+                            ct_1 = true;
+                            break;
                         }
 
+                        if(function_local_count > static_cast<::std::size_t>(map_end - curr) / 2uz) [[unlikely]]
+                        {
+                            report_name_error(curr, name_err_type_t::invalid_function_local_count);
+                            curr = map_end;
+                            ct_1 = true;
+                            break;
+                        }
+                        auto const limit{param.name_parser_limit.max_local_names};
+                        if(function_local_count > limit - local_names) [[unlikely]]
+                        {
+                            auto const requested{function_local_count > size_t_max - local_names ? size_t_max : local_names + function_local_count};
+                            report_name_error(curr, name_err_type_t::exceed_the_max_name_parser_limit,
+                                name_err_storage_t{.exceed_the_max_name_parser_limit = {u8"custom_name_local_names", requested, limit}});
+                            curr = map_end;
+                            ct_1 = true;
+                            break;
+                        }
+                        local_names += function_local_count;
                         ns_code_local_name_function_index.reserve(function_local_count);
 
                         bool ct_2{};
@@ -841,7 +897,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                             if(function_local_index_err != ::fast_io::parse_code::ok) [[unlikely]]
                             {
-                                err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_local_index);
+                                report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_local_index);
                                 curr = map_end;
                                 // Structural error, unable to continue parsing
                                 // End of current map
@@ -856,7 +912,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                             if(function_local_index < last_function_local_index) [[unlikely]]
                             {
-                                err.emplace_back(curr,
+                                report_name_error(curr,
                                                  ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_local_index_order,
                                                  ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{
                                                      .u32arr{function_local_index, last_function_local_index}
@@ -887,7 +943,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                             if(function_local_name_length_err != ::fast_io::parse_code::ok) [[unlikely]]
                             {
-                                err.emplace_back(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_local_name_length);
+                                report_name_error(curr, ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_function_local_name_length);
                                 curr = map_end;
                                 // Structural error, unable to continue parsing
                                 // End of current map
@@ -905,7 +961,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                                 // The size_t of current platforms is smaller than u32, in these platforms you need to do a size check before conversion
                                 if(function_local_name_length > size_t_max) [[unlikely]]
                                 {
-                                    err.emplace_back(curr,
+                                    report_name_error(curr,
                                                      ::uwvm2::parser::wasm_custom::customs::name_err_type_t::size_exceeds_the_maximum_value_of_size_t,
                                                      ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{
                                                          .u64 = static_cast<::std::uint_least64_t>(function_local_name_length)});
@@ -926,7 +982,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                             if(static_cast<::std::size_t>(map_end - curr) < static_cast<::std::size_t>(function_local_name_length)) [[unlikely]]
                             {
-                                err.emplace_back(curr,
+                                report_name_error(curr,
                                                  ::uwvm2::parser::wasm_custom::customs::name_err_type_t::illegal_function_local_name_length,
                                                  ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = function_local_name_length});
                                 curr = map_end;
@@ -974,26 +1030,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                             if(utf8err != ::uwvm2::utils::utf::utf_error_code::success) [[unlikely]]
                             {
-                                err.emplace_back(reinterpret_cast<::std::byte const*>(utf8pos),
+                                report_name_error(reinterpret_cast<::std::byte const*>(utf8pos),
                                                  ::uwvm2::parser::wasm_custom::customs::name_err_type_t::illegal_char_sequence,
                                                  ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = static_cast<::std::uint_least32_t>(utf8err)});
                                 curr = map_end;
                                 // Non-structural error, all structures are intact, discard this content, and continue parsing subsequent content.
                                 // End of current paragraph
-                                continue;
+                                ct_2 = true;
+                                break;
                             }
 
                             // check has unique index
                             // Use try_emplace to combine lookup and insertion operations, avoiding two hash lookups
                             if(!ns_code_local_name_function_index.try_emplace(function_local_index, function_local_name_begin_tmp).second) [[unlikely]]
                             {
-                                err.emplace_back(function_local_index_ptr,
+                                report_name_error(function_local_index_ptr,
                                                  ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_code_local_name_function_index,
                                                  ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = function_local_index});
                                 curr = map_end;
                                 // Non-structural error, all structures are intact, discard this content, and continue parsing subsequent content.
                                 // End of current paragraph
-                                continue;
+                                ct_2 = true;
+                                break;
                             }
                         }
 
@@ -1009,13 +1067,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                         // Use try_emplace to combine lookup and insertion operations, avoiding two hash lookups
                         if(!ns.code_local_name.try_emplace(function_index, ::std::move(ns_code_local_name_function_index)).second) [[unlikely]]
                         {
-                            err.emplace_back(function_index_ptr,
+                            report_name_error(function_index_ptr,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_type_t::duplicate_code_function_index,
                                              ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u32 = function_index});
                             curr = map_end;
                             // Non-structural error, all structures are intact, discard this content, and continue parsing subsequent content.
                             // End of current paragraph
-                            continue;
+                            ct_1 = true;
+                            break;
                         }
                     }
 
@@ -1030,7 +1089,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
 
                     if(curr != map_end) [[unlikely]]
                     {
-                        err.emplace_back(curr,
+                        report_name_error(curr,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_type_t::invalid_data_exists,
                                          ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.err_uz = static_cast<::std::size_t>(map_end - curr)});
                         curr = map_end;
@@ -1062,7 +1121,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm_custom::customs
                 {
 #if 0
                     // unknown subsection IDs are supposed to be ignored/skipped for forward compatibility
-                    err.emplace_back(section_id_ptr,
+                    report_name_error(section_id_ptr,
                                      ::uwvm2::parser::wasm_custom::customs::name_err_type_t::illegal_section_id,
                                      ::uwvm2::parser::wasm_custom::customs::name_err_storage_t{.u8 = section_id});
 #endif

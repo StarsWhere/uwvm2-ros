@@ -38,6 +38,8 @@
 # include <uwvm2/uwvm/utils/ansies/uwvm_color_push_macro.h>
 // import
 # include <fast_io.h>
+# include <span>
+# include <uwvm2/extension/memtag/globals.h>
 # include <uwvm2/utils/container/impl.h>
 # include <uwvm2/utils/ansies/impl.h>
 # include <uwvm2/utils/debug/impl.h>
@@ -64,8 +66,45 @@
 
 UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 {
+    namespace source_input = ::uwvm2::uwvm::wasm::storage::input;
     namespace details
     {
+        // Check guest metadata as soon as the declaration types are available.
+        // The initializer later checks ranges against the actual linked owner.
+        template<::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
+        [[nodiscard]] inline constexpr bool admit_memtag_globals(
+            ::uwvm2::parser::wasm::binfmt::ver1::wasm_binfmt_ver1_module_extensible_storage_t<Fs...> const& module,
+            ::uwvm2::parser::wasm::standard::wasm1p1::features::wasm_binfmt1p1_feature_parameter const& policy) noexcept
+        {
+            namespace mt = ::uwvm2::extension::memtag;
+            namespace ops = ::uwvm2::parser::wasm::concepts::operation;
+            namespace features = ::uwvm2::parser::wasm::standard::wasm1::features;
+            auto const& customs{ops::get_first_type_in_tuple<features::custom_section_storage_t>(module.sections)};
+            bool seen{};
+            for(auto const& section : customs.customs)
+            {
+                if(section.custom_name == mt::obsolete_globals_section_name) { return false; }
+                if(section.custom_name != mt::linear_globals_section_name) { continue; }
+                if(seen || policy.disable_memtag_extension || policy.disable_adm_extension) { return false; }
+                seen = true;
+                auto const& imported{ops::get_first_type_in_tuple<features::import_section_storage_t<Fs...>>(module.sections).importdesc.index_unchecked(2uz)};
+                auto const& local{ops::get_first_type_in_tuple<features::memory_section_storage_t<Fs...>>(module.sections).memories};
+                auto const payload{::std::span<::std::byte const>{reinterpret_cast<::std::byte const*>(section.custom_begin),
+                                                                  reinterpret_cast<::std::byte const*>(section.sec_span.sec_end)}};
+                auto const result{mt::validate_linear_globals(payload, [&](::std::uint32_t index, ::std::uint64_t& extent) noexcept
+                {
+                    // Linked imports and the owner's configured initial size can
+                    // exceed the declared minimum. Check the actual extent at link.
+                    extent = UINT64_MAX;
+                    if(index < imported.size()) { return mt::is_tagged_memory(imported.index_unchecked(index)->imports.storage.memory); }
+                    auto const local_index{index - imported.size()};
+                    return local_index < local.size() && mt::is_tagged_memory(local.index_unchecked(local_index));
+                })};
+                if(!result) { return false; }
+            }
+            return true;
+        }
+
         template<typename Color>
         [[nodiscard]] inline constexpr auto diagnostic_color(Color&& color) noexcept
         {
@@ -89,33 +128,55 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
         wasm_parser_error
     };
 
-    inline constexpr load_wasm_file_rtl load_wasm_file(::uwvm2::uwvm::wasm::type::wasm_file_t & wf,
+    inline constexpr load_wasm_file_rtl load_wasm_file(::uwvm2::uwvm::wasm::type::wasm_file_t & output,
                                                        ::uwvm2::utils::container::u8cstring_view load_file_name,
                                                        ::uwvm2::utils::container::u8string_view rename_module_name,
                                                        ::uwvm2::uwvm::wasm::type::wasm_parameter_t para,
                                                        ::uwvm2::utils::control::owned_file_image::owner image = {}) noexcept
+#ifdef UWVM_CPP_EXCEPTIONS
+    try
+#endif
     {
         // Never reload a parsed immutable image through mutable native file
         // borrows. Its actual owner must retire after all source users drain.
-        if(wf.has_owned_source_image()) { return load_wasm_file_rtl::load_error; }
+        if(output.has_owned_source_image()) { return load_wasm_file_rtl::load_error; }
+        // Native custom handlers receive the final file address. On rejection
+        // release all candidate borrows/backing and restore the previous file.
+        using file_type = ::uwvm2::uwvm::wasm::type::wasm_file_t;
+        auto& wf{output};
+        file_type previous{::std::move(wf)};
+        wf = file_type{};
+        struct restore_on_failure
+        {
+            file_type& file;
+            file_type& previous;
+            bool committed{};
+            constexpr ~restore_on_failure() { if(!committed) { file = ::std::move(previous); } }
+        } transaction{wf, previous};
+        source_input::input_policy const input{para, load_file_name, rename_module_name};
+        auto const input_refusal = [] {
+            ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                u8"uwvm: [error] parser: input refused by file extent, input-bytes, input-live-bytes or parser.limit.input-bytes.");
+            return load_wasm_file_rtl::load_error;
+        };
         wf.secure_required_ = ::uwvm2::utils::security::wsea::module_selected(
             ::std::string_view{reinterpret_cast<char const*>(load_file_name.cbegin()), load_file_name.size()});
+        if(wf.secure_required_ && !image)
+        {
+            auto snapshot{source_input::read_wasm_image({load_file_name.cbegin(), load_file_name.size()}, rename_module_name,
+                para, source_input::input_image::maximum_bytes)};
+            if(!snapshot)
+            {
+                if(snapshot.error == ::uwvm2::utils::control::owned_image_error::quota_exceeded) { return input_refusal(); }
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                    u8"uwvm: [SIG_001] DENIED: unable to retain immutable secure WASM input.");
+                return load_wasm_file_rtl::load_error;
+            }
+            image = ::std::move(snapshot.image);
+        }
+        if(image && !source_input::admit_owned_input(image, input)) { return input_refusal(); }
         if(wf.secure_required_)
         {
-            // A selected module's verification and every parser/compiler borrow
-            // use the same private immutable snapshot, never a reopened path.
-            if(!image)
-            {
-                auto snapshot{::uwvm2::utils::control::owned_file_image::read(
-                    ::uwvm2::utils::container::std_u8string{load_file_name.cbegin(), load_file_name.size()}, ::uwvm2::utils::allocator::resource::module_file_bytes)};
-                if(!snapshot)
-                {
-                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
-                        u8"uwvm: [SIG_001] DENIED: unable to retain immutable secure WASM input.");
-                    return load_wasm_file_rtl::load_error;
-                }
-                image = ::std::move(snapshot.image);
-            }
             auto authorization{::uwvm2::utils::security::wsea::verify_module(
                 ::std::string_view{reinterpret_cast<char const*>(load_file_name.cbegin()), load_file_name.size()},
                 reinterpret_cast<::std::byte const*>(image->cbegin()), image->size())};
@@ -128,12 +189,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
             }
             wf.execution_authorization_ = ::std::move(authorization.authorization);
         }
-        if(image && !wf.adopt_unparsed_source_image(::std::move(image)))
-        { return load_wasm_file_rtl::load_error; }
-
         wf.file_name = load_file_name;
-
         wf.wasm_parameter = para;
+        // This exact image was admitted above against its resolved scope.
+        wf.source_image_ = ::std::move(image);
 
         // verbose
         if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
@@ -177,6 +236,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 
         if(!wf.has_owned_source_image())
         {
+        auto open = [&](auto&&... path)
+        {
+            ::fast_io::native_file file{::std::forward<decltype(path)>(path)...,
+                ::fast_io::open_mode::in | ::fast_io::open_mode::follow | ::fast_io::open_mode::no_write_attributes};
+            return wf.wasm_file.load(file, input.initial_limit(),
+                [&](::std::size_t extent, auto& read_at) { return input.probe(extent, read_at); });
+        };
 #if defined(_WIN32) && !defined(_WIN32_WINDOWS)
         if(load_file_name.starts_with(u8"::NT::"))
         {
@@ -228,9 +294,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 
                 // On platforms where CHAR_BIT is greater than 8, there is no need to clear the utf-8 non-low 8 bits here
                 // allow symlink
-                wf.wasm_file =
-                    ::fast_io::native_file_loader{::fast_io::io_kernel, load_file_name_nt_subview,
-                                                 ::fast_io::open_mode::in | ::fast_io::open_mode::follow | ::fast_io::open_mode::no_write_attributes};
+                if(!open(::fast_io::io_kernel, load_file_name_nt_subview)) { return input_refusal(); }
             }
 # ifdef UWVM_CPP_EXCEPTIONS
             catch(::fast_io::error e)
@@ -268,8 +332,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 
                 // On platforms where CHAR_BIT is greater than 8, there is no need to clear the utf-8 non-low 8 bits here
                 // allow symlink
-                wf.wasm_file = ::fast_io::native_file_loader{load_file_name,
-                                                           ::fast_io::open_mode::in | ::fast_io::open_mode::follow | ::fast_io::open_mode::no_write_attributes};
+                if(!open(load_file_name)) { return input_refusal(); }
             }
 # ifdef UWVM_CPP_EXCEPTIONS
             catch(::fast_io::error e)
@@ -306,8 +369,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 
             // On platforms where CHAR_BIT is greater than 8, there is no need to clear the utf-8 non-low 8 bits here
             // allow symlink
-            wf.wasm_file = ::fast_io::native_file_loader{load_file_name,
-                                                           ::fast_io::open_mode::in | ::fast_io::open_mode::follow | ::fast_io::open_mode::no_write_attributes};
+            if(!open(load_file_name)) { return input_refusal(); }
         }
 # ifdef UWVM_CPP_EXCEPTIONS
         catch(::fast_io::error e)
@@ -338,12 +400,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 
         }
 
-        if(wf.source_size() > ::uwvm2::utils::allocator::resource::module_file_bytes)
+#if CHAR_BIT > 8
+        // Since files are either private page mapped or memory allocated and read, they can be modified directly.
+        // Prevents invalid content in non-low eight bits of char_bit not equal to 8 from causing an unknown error in the parser.
+        if(!wf.has_owned_source_image())
         {
-            ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
-                u8"uwvm: [error] parser: input exceeds --wasm-set-resource-limit parser input-bytes.");
-            return load_wasm_file_rtl::load_error;
+        auto const wf_wasm_file_end{wf.wasm_file.end()};
+        for(auto wf_wasm_file_curr{wf.wasm_file.begin()}; wf_wasm_file_curr != wf_wasm_file_end; ++wf_wasm_file_curr) { *wf_wasm_file_curr &= 0xFFu; }
         }
+#endif
+
+        if(!input.accepts(wf.source_cbegin(), wf.source_size())) { return input_refusal(); }
 
         // binfmt_ver has to be modified by the change_binfmt_ver function.
         wf.change_binfmt_ver(::uwvm2::parser::wasm::binfmt::detect_wasm_binfmt_version(reinterpret_cast<::std::byte const*>(wf.source_cbegin()),
@@ -381,16 +448,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
         if(!wf.has_owned_source_image())
         { ::uwvm2::utils::madvise::my_madvise(wf.source_cbegin(), wf.source_size(), ::uwvm2::utils::madvise::madvise_flag::willneed); }
 
-#if CHAR_BIT > 8
-        // Since files are either private page mapped or memory allocated and read, they can be modified directly.
-        // Prevents invalid content in non-low eight bits of char_bit not equal to 8 from causing an unknown error in the parser.
-        if(!wf.has_owned_source_image())
-        {
-        auto const wf_wasm_file_end{wf.wasm_file.end()};
-        for(auto wf_wasm_file_curr{wf.wasm_file.begin()}; wf_wasm_file_curr != wf_wasm_file_end; ++wf_wasm_file_curr) { *wf_wasm_file_curr &= 0xFFu; }
-        }
+#ifdef UWVM_CPP_EXCEPTIONS
+        ::uwvm2::utils::allocator::resource::recoverable_parser_allocations recoverable{};
 #endif
-
         switch(wf.binfmt_ver)
         {
             [[unlikely]] case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>(0u):
@@ -427,6 +487,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
             {
                 // handle exec (main) module
                 {
+                    ::uwvm2::utils::container::u8string_view policy_identity{};
+                    if(para.resolve_module_policy)
+                    {
+                        namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
+                        policy_identity = rename_module_name;
+                        if(policy_identity.empty() && (!policy::singles.empty() || !policy::membership.empty()))
+                        {
+                            policy_identity = source_input::policy_module_name(reinterpret_cast<char8_t const*>(wf.source_cbegin()),
+                                reinterpret_cast<char8_t const*>(wf.source_cend()), load_file_name);
+                        }
+                        policy::resolve(policy_identity, wf.wasm_parameter);
+                    }
+
                     // storage wasm err
                     ::uwvm2::parser::wasm::base::error_impl execute_wasm_binfmt_ver1_storage_wasm_err{};
 
@@ -626,6 +699,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                     }
 
                     // handle custom section
+                    if(!details::admit_memtag_globals(wf.wasm_module_storage.wasm_binfmt_ver1_storage,
+                        ::uwvm2::uwvm::wasm::feature::wasm_binfmt_ver1_wasm1p1_parameter(wf.wasm_parameter.binfmt1_para)))
+                    {
+                        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                            u8"uwvm: [error] Invalid or disabled WasmMTE global metadata in ", load_file_name,
+                            u8". Use uwvm.memtag.linear.globals version 2 with admitted ADM-tagged memory indices.");
+                        return load_wasm_file_rtl::wasm_parser_error;
+                    }
                     ::uwvm2::uwvm::wasm::custom::handle_binfmtver1_custom_section(wf, ::uwvm2::uwvm::wasm::custom::custom_handle_funcs);
 
                     ::fast_io::unix_timestamp custom_section_end_time{};
@@ -812,6 +893,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                     {
                         wf.module_name = rename_module_name;
                         if(!check_module_name(wf.module_name)) [[unlikely]] { return load_wasm_file_rtl::wasm_parser_error; }
+                    }
+
+                    if(!policy_identity.empty() && wf.module_name != policy_identity)
+                    {
+                        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                            u8"uwvm: [error] Ambiguous Wasm policy identity. Supply an explicit module name for ", load_file_name);
+                        return load_wasm_file_rtl::wasm_parser_error;
                     }
 
                     // Check whether the final result is an empty module. Whether this is an error is determined by conceptual manipulation.
@@ -1074,8 +1162,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                                 details::diagnostic_color(UWVM_COLOR_U8_RST_ALL));
         }
 
+        transaction.committed = true;
         return load_wasm_file_rtl::ok;
     }
+#ifdef UWVM_CPP_EXCEPTIONS
+    catch(::std::bad_alloc const&)
+    {
+        // Unwinding restores the original file and returns all candidate input
+        // and parser reservations before a private reparse reports failure.
+        try
+        {
+            ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                u8"uwvm: [error] parser: native metadata or validation scratch allocation refused. Check parser and validation single-bytes/live-bytes and available host memory.");
+        }
+        catch(::fast_io::error) {}
+        return load_wasm_file_rtl::wasm_parser_error;
+    }
+#endif
 
     } // global C++ linkage: shared with the type module's private friend
 }  // namespace uwvm2::uwvm::wasm::loader

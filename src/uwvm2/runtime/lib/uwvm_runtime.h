@@ -726,6 +726,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::lib
         // Real precreated OS workers held with private roots/TLS. No guest entry.
         ::std::size_t maximum_private_closed_workers{256u};
     };
+    struct llvm_jit_checkpoint_engine_location
+    {
+        enum class stage : unsigned char { module, parse, lower, verify, optimize, qualify, emit, resolve, freeze };
+        stage operation{stage::module};
+        ::std::size_t module{SIZE_MAX}, function{SIZE_MAX};
+        [[nodiscard]] constexpr char const* operation_name() const noexcept
+        {
+            switch(operation)
+            {
+                case stage::module: return "module";
+                case stage::parse: return "parse";
+                case stage::lower: return "lower";
+                case stage::verify: return "verify";
+                case stage::optimize: return "optimize";
+                case stage::qualify: return "qualify";
+                case stage::emit: return "emit";
+                case stage::resolve: return "resolve";
+                case stage::freeze: return "freeze";
+            }
+            return "unknown";
+        }
+    };
     struct llvm_jit_checkpoint_prepare_result
     {
         llvm_jit_checkpoint_prepare_status status{llvm_jit_checkpoint_prepare_status::not_selected};
@@ -784,6 +806,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::lib
         // BEFORE old retirement. These counts confer no execution authority.
         ::std::size_t started_private_closed_workers{}, held_private_closed_workers{};
         bool private_closed_worker_cohort_held{};
+        llvm_jit_checkpoint_engine_location engine_location{};
     };
     struct llvm_jit_checkpoint_native_retirement_result
     {
@@ -1429,7 +1452,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::lib
     // wait_milliseconds is clamped to 50; 0 is a nonwaiting actual-state query.
     // Timeout keeps admission closed and ALL actual owners retained. The state
     // resources_quiescent means admitted entry TLS/GC/native cleanup completed
-    // and actual full compiler workers/cache native worker physically retired.
+    // and full compiler, cache and published checkpoint workers physically retired.
     // Cache retirement uses the qualified FastIO native-owner join; timeout or
     // unsupported provider remains pending with its true native owner retained.
     // It is NOT caller guest-thread join, external service destruction or all
@@ -1564,6 +1587,25 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::lib
     extern "C++" bool preload_memory_range_host_api(::std::size_t memory_index, ::std::uint_least64_t offset, ::std::size_t size) noexcept;
     extern "C++" bool preload_memory_read_host_api(::std::size_t memory_index, ::std::uint_least64_t offset, void* destination, ::std::size_t size) noexcept;
     extern "C++" bool preload_memory_write_host_api(::std::size_t memory_index, ::std::uint_least64_t offset, void const* source, ::std::size_t size) noexcept;
+
+    // Host-only checked carrier for synchronous ROSv2 records. Offsets are
+    // guest addresses. No view or authority lease survives any of these calls.
+    struct rosv2_memory_span
+    {
+        ::std::uint64_t offset{};
+        ::std::size_t size{};
+    };
+    extern "C++" bool rosv2_validate_record_host_api(::std::size_t memory_index, rosv2_memory_span request,
+        rosv2_memory_span output, ::std::uint64_t length_offset, bool disjoint_request_output) noexcept;
+    // Validate all three ranges before copying the request into host-owned storage.
+    extern "C++" bool rosv2_read_record_host_api(::std::size_t memory_index, rosv2_memory_span request,
+        rosv2_memory_span output, ::std::uint64_t length_offset, void* destination) noexcept;
+    extern "C++" bool rosv2_memory_read_host_api(::std::size_t memory_index, ::std::uint64_t offset, void* destination, ::std::size_t size) noexcept;
+    extern "C++" bool rosv2_memory_write_host_api(::std::size_t memory_index, ::std::uint64_t offset, void const* source, ::std::size_t size) noexcept;
+    // Publish the eight-byte little-endian length before the optional payload.
+    extern "C++" bool rosv2_memory_write_result_host_api(::std::size_t memory_index, ::std::uint64_t length_offset,
+        ::std::uint64_t output_offset, void const* source, ::std::size_t size) noexcept;
+
     class ros_exchange_memory_access;
     using ros_exchange_memory_callback = ::std::uint32_t (*)(void*,ros_exchange_memory_access&) noexcept;
     /** @brief Authenticate one ROSv2 carrier invocation; never cache authority across calls.

@@ -8,6 +8,7 @@
   <button type="button" data-action="navigate-back" title="Back (Alt+Left)" aria-label="Back" disabled>←</button>
   <button type="button" data-action="navigate-forward" title="Forward (Alt+Right)" aria-label="Forward" disabled>→</button>
   <div id="identity">Wasm instructions</div>
+  <div id="search-box"><input id="search" type="search" placeholder="Find (Ctrl+F)…" spellcheck="false" aria-label="Find Wasm instruction"><span id="search-count"></span></div>
   <form id="jump"><label for="address">Offset</label><input id="address" placeholder="0x…" spellcheck="false" aria-label="Wasm byte offset in this function"><button type="submit">Go</button></form>
 </header>
 <div id="status" role="status">Waiting for the current stopped frame…</div>

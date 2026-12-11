@@ -6,6 +6,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm-c/ExecutionEngine.h>
 #include <llvm-c/Core.h>
+#include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <uwvm2/utils/container/unique.h>
@@ -21,7 +22,13 @@ namespace uwvm2::runtime::compiler::llvm_jit::fast_io_support
     using context_owner=::std::unique_ptr<::llvm::LLVMContext,context_deleter>;
     using module_owner=::std::unique_ptr<::llvm::Module,module_deleter>;
     [[nodiscard]] inline context_owner make_context()
-    { return context_owner{::llvm::unwrap(::LLVMContextCreate())}; }
+    {
+        context_owner ctx{::llvm::unwrap(::LLVMContextCreate())};
+#if !defined(UWVM_TEST)
+        if(ctx) { ctx->setDiscardValueNames(true); }
+#endif
+        return ctx;
+    }
     [[nodiscard]] inline module_owner make_module(::llvm::StringRef name,::llvm::LLVMContext& context)
     {
         auto module=module_owner{::llvm::unwrap(::LLVMModuleCreateWithNameInContext("",::llvm::wrap(&context)))};

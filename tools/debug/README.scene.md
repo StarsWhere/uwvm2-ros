@@ -449,3 +449,98 @@ No row contains PID, FD, payload or native path. Inspection performs no I/O,
 restart, termination, lease refresh or physical safety determination. The IDE
 footer explains this boundary. Component rows remain parseable for archived
 packets; current imports do not expose component process lifecycle.
+
+## Completed host calls
+
+While stopped with full debugger permission, run `trace host on family=rosv2`.
+Continue the guest, stop again, and use `trace host read family=rosv2` or
+**Recorded calls** in the VS Code Robot scene inspector. A read-only session
+can read existing records. Neovim accepts `:UwvmHostTrace rosv2`; JetBrains
+provides the same filter in its Host calls panel. DAP clients can request
+`uwvm/hostTrace` or `uwvm/exportHostTrace` with `family: "rosv2"`. The export
+writes a private JSON file on the debug host and requires a stable cooperative
+stop. Reading or exporting the journal leaves recording and guest grants unchanged.
+
+Each entry records the registered namespace, import name, sequence and raw
+32-bit return value at completion. For example, the `abi` import returns the
+ABI version. Interpret other values using the named operation's contract.
+A verified nonzero module generation accompanies the complete caller label when
+available. Missing identity is represented by generation zero and an empty label.
+Arguments, capability handles, guest data and timing are unavailable for this
+family. An unused numeric module ID does not identify the caller. The journal does not attest remote delivery or physical effects.
+
+Filter by exact `function`, host import `namespace`, Wasm caller `module`, or
+unsigned `result`. Filters combine by intersection before pagination. For example,
+`trace host read family=rosv2 module=main function=capability.open result=13 after=0 count=8 if-stop=7`
+lists completed denied opens at debugger stop 7. DAP accepts the same selectors
+and `ifStop` in `uwvm/hostTrace` and `uwvm/exportHostTrace`; list pages also accept
+`after` and `count`. The IDE applies the same selectors when exporting. A generic
+result filter compares the raw return value; interpreting error semantics depends
+on the registered operation. Resource aliases and session IDs are unavailable.
+
+At most 4096 ROSv2 completions are retained between journal clears. A busy
+journal, allocation failure or exhausted limit can discard an observation.
+The cumulative `rosv2-dropped` field reports losses, including after a clear.
+`trace host off family=rosv2` stops collection. `trace host clear` clears all
+families. Older ROS1 and ROS2 host imports use the separate `ros1` and `ros2`
+filters. This debugger export carries no replay or restore authority.
+
+When a call began with the debugger trace enabled and both monotonic clock
+samples are available and ordered, its row carries `timed=1` and
+`duration-ns`. A clock that is unavailable or goes backwards produces
+`timed=0 duration-ns=0`. The interval covers the local operation, including
+time waiting inside it. Later device execution and journal delivery lie outside
+the measured interval. With both journals disabled, the wrapper reads no clock.
+
+### Inspecting audit losses after the last call
+
+At a cooperative stop, run `info scene audit` or select **Audit counters** in
+the scene inspector. DAP clients use `uwvm/sceneState` with `selection` set
+to `audit`. The reply contains one process-wide row even when the result
+journal is disabled. The optional stop and pagination parameters work as for
+resource pages. Environment and alias selectors are rejected because a
+process-wide counter cannot attribute a loss to a particular resource.
+
+`configured` reports whether the operator installed any result-audit rule.
+`admitted` counts reserved record sequences. `limited` includes observations
+that exhausted a record, byte or rate budget or exceeded a representation
+bound. `busy` counts producer lock contention, `clock_failed` counts clock
+failures and `sink_failed` counts writes that failed after admission. Counts
+saturate at the maximum unsigned 64-bit value. Concurrent sink completions can
+appear on a later read. A busy snapshot returns an unavailable status.
+
+This view also works when the first observation exhausted a zero budget, or
+when the last attempted write failed and no later event can carry the loss
+count. Reading the counters never drains a queue, replenishes a budget, reads
+a body or writes another audit record. These counters describe the operator's
+call-result journal. The debugger's independently enabled call trace has its
+own drop count. Its console header, DAP journal and JSON export carry a saturating
+`rosv2-dropped` total and separate lifetime counters for lock contention (busy),
+reaching the retained-record ceiling (capacity), oversized operation labels,
+sequence exhaustion and failure to allocate record storage. Each lost completion
+has one cause. Clearing the debugger's retained calls preserves the counters.
+
+## Effective interface policy
+
+Use `info scene policy environment=robot operation=permission.report` to find
+the exact registered operation in a configured environment. Omit `operation`
+to enumerate the environment's imports in name order. Use `first` and
+`count` to page through the list, and pass the same `if-stop` on subsequent
+pages. In DAP, send `uwvm/sceneState` with `selection: "policy"`, optional
+`environment` and `operation`, and the existing `start`, `count` and
+`ifStop` fields. The page holds up to eight rows. Scope a large deployment
+to an individual environment when the bounded scan limit is reached.
+
+Each row shows `configured` (hidden, deny, allow, or unset), `effective`
+(hidden, deny, or allow), and `origin`. An explicit decision takes
+precedence. In an environment without that rule, `permission.report`
+and `abi` have self-default allow. Ordinary interfaces default to hidden.
+A retired deployment overrides the effective decision to hidden while
+preserving the configured value. These decisions apply to bound modules.
+An unbound module has no parent scene authority. Permission-report scope,
+resource grants, revocation and call-specific constraints can narrow what
+an exposed import can actually do. The Authority and Resources pages display
+their own state independently. Reading policy leaves all three unchanged.
+
+Select **Import policy** in the VS Code Robot scene window, **policy** in the
+JetBrains ROSv2 scene tab, or run `:UwvmScene policy` in Neovim.

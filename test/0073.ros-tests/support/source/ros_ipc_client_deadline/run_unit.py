@@ -124,7 +124,7 @@ def main():
                 command = [args.compiler, '-std=' + standard, '-stdlib=' + library, '-O1', '-g',
                            '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie', '-no-pie',
                            '-MMD', '-MF', str(dep), '-I', str(source / 'src'),
-                           str(source / 'test/0073.ros-tests/support/source/ros_ipc_client_deadline/unit.cc'), '-pthread', '-o', str(binary)]
+                           str(source / 'test/0073.ros-tests/support/source/ros_ipc_client_deadline/unit.cc'), '-Wl,--wrap=malloc', '-pthread', '-o', str(binary)]
                 build = run(command, label + '-build', dependency=dep)
                 runs = []
                 for mode in ('queue-expired', 'queue-remaining', 'encode-expired', 'encode-remaining'):

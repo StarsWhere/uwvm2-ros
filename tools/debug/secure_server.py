@@ -443,6 +443,18 @@ def serve(arguments):
 
 
 def connect(arguments):
+    if getattr(arguments, "tui", False) and not arguments.commands:
+        from tui_client import DebuggerTransport, TuiDebuggerApp
+        transport = DebuggerTransport(
+            socket_dir=arguments.socket_dir,
+            startup_timeout=getattr(arguments, "startup_timeout", None) or 30.0,
+        )
+        try:
+            transport.start()
+            app = TuiDebuggerApp(transport, source_dir=getattr(arguments, "source_dir", None))
+            return app.run_interactive()
+        finally:
+            transport.close()
     directory, _ = private_directory(arguments.socket_dir)
     path = directory / CAPABILITY_NAME
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -514,10 +526,37 @@ def main():
     client = subcommands.add_parser("connect", help="send commands through a running host server")
     client.add_argument("--socket-dir", required=True, type=Path)
     client.add_argument("--command", dest="commands", action="append", default=[])
+    client.add_argument("--tui", action="store_true", help="open the full-screen interactive TUI client on this broker")
+    client.add_argument("--source-dir", type=Path, help="optional directory to locate DWARF source files in TUI mode")
     client.add_argument("--startup-timeout", type=startup_timeout_seconds, help="optional first-reply deadline in seconds")
+    tui_cmd = subcommands.add_parser("tui", help="launch UWVM directly inside the authenticated full-screen TUI debugger")
+    tui_cmd.add_argument("--uwvm", type=Path, help="UWVM binary to launch directly")
+    tui_cmd.add_argument("--socket-dir", type=Path, help="existing owner-only broker directory to attach to")
+    tui_cmd.add_argument("--wasi-preset", choices=("minimal", "standard", "tour"), help="optional WASIp1 capability preset")
+    tui_cmd.add_argument("--source-dir", type=Path, help="optional directory to locate DWARF source files")
+    tui_cmd.add_argument("--no-auto-start", action="store_true")
+    tui_cmd.add_argument("--startup-timeout", type=startup_timeout_seconds)
+    tui_cmd.add_argument("vm_args", nargs=argparse.REMAINDER)
     arguments = parser.parse_args()
     if sys.platform != "linux" or not hasattr(os, "pidfd_open"):
         parser.error("secure debugger server requires Linux pidfd support")
+    if arguments.mode == "tui":
+        if bool(arguments.uwvm) == bool(arguments.socket_dir):
+            parser.error("tui mode requires either --uwvm or --socket-dir")
+        from tui_client import DebuggerTransport, TuiDebuggerApp
+        transport = DebuggerTransport(
+            uwvm=arguments.uwvm,
+            vm_args=arguments.vm_args,
+            socket_dir=arguments.socket_dir,
+            wasi_preset=arguments.wasi_preset,
+            startup_timeout=arguments.startup_timeout or 30.0,
+        )
+        try:
+            transport.start()
+            app = TuiDebuggerApp(transport, source_dir=arguments.source_dir, auto_start=not arguments.no_auto_start)
+            return app.run_interactive()
+        finally:
+            transport.close()
     if arguments.mode == "serve":
         # A requested shutdown must run the socket/capability and child cleanup
         # in serve()'s finally block, including when a terminal sends SIGTERM.

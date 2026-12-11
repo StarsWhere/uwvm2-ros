@@ -10,6 +10,7 @@ import copy
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
@@ -18,6 +19,7 @@ sys.path.insert(0, str(ROOT / "tools/ros_distro"))
 import profile as profiles
 import matrix
 from environment import classify_setup
+from probe import distribution_entry
 
 
 class ProfileContracts(unittest.TestCase):
@@ -33,12 +35,14 @@ class ProfileContracts(unittest.TestCase):
     def test_example_is_configuration_only(self):
         self.assertIs(profiles.validate(self.value), self.value)
 
-    def test_all_twenty_six_named_targets(self):
+    def test_all_named_targets(self):
         catalog = json.loads((ROOT / "tools/ros_distro/distributions.json").read_text())
         actual = {(row["backend"], row["distro"]) for row in catalog["distributions"]}
         expected = {(1, name) for name in profiles.ROS1} | {(2, name) for name in profiles.ROS2}
         self.assertEqual(actual, expected)
-        self.assertEqual(len(catalog["distributions"]), 26)
+        self.assertEqual(len(catalog["distributions"]), len(expected))
+        self.assertEqual({r["distro"] for r in catalog["distributions"] if r.get("source_lock_required")},
+                         set(profiles.ROS1_HISTORICAL + profiles.ROS2_PRERELEASE))
         self.assertTrue(all(row["sdk_availability"] == "UNVERIFIED" for row in catalog["distributions"]))
 
     def test_all_indexed_names_remain_configuration_selections(self):
@@ -49,7 +53,7 @@ class ProfileContracts(unittest.TestCase):
                     value.update(backend=backend, distro=name)
                     value["runtime"].update(rmw="" if backend == 1 else "rmw_fastrtps_cpp",
                                             master_uri="http://127.0.0.1:11384" if backend == 1 else "")
-                    if name in profiles.ROS1_HISTORICAL:
+                    if name in profiles.ROS1_HISTORICAL + profiles.ROS2_PRERELEASE:
                         value["sdk"]["source_lock"] = "/reviewed/historical-sdk-source-lock.json"
                     self.assertIs(profiles.validate(value), value)
 
@@ -73,13 +77,15 @@ class ProfileContracts(unittest.TestCase):
         self.value["sdk"]["source_lock"] = "/reviewed/source-lock.json"
         self.assertIs(profiles.validate(self.value), self.value)
 
-    def test_named_historical_targets_need_locked_source(self):
-        for name in profiles.ROS1_HISTORICAL:
-            value = copy.deepcopy(self.value)
-            value.update(backend=1, distro=name)
-            value["runtime"].update(rmw="", master_uri="http://127.0.0.1:11384")
-            with self.subTest(distro=name), self.assertRaises(ValueError):
-                profiles.validate(value)
+    def test_named_historical_and_prerelease_targets_need_locked_source(self):
+        for backend, names in ((1, profiles.ROS1_HISTORICAL), (2, profiles.ROS2_PRERELEASE)):
+            for name in names:
+                value = copy.deepcopy(self.value)
+                value.update(backend=backend, distro=name)
+                if backend == 1:
+                    value["runtime"].update(rmw="", master_uri="http://127.0.0.1:11384")
+                with self.subTest(distro=name), self.assertRaisesRegex(ValueError, "source lock"):
+                    profiles.validate(value)
 
     def test_historical_absence_is_recorded_and_mismatches_still_refuse(self):
         value = copy.deepcopy(self.value)
@@ -92,6 +98,29 @@ class ProfileContracts(unittest.TestCase):
             classify_setup(value, {"ROS_DISTRO": "noetic"})
         with self.assertRaises(ValueError):
             classify_setup(self.value, {})
+
+    def test_prerelease_identity_binds_source_and_checks_index_and_setup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index = Path(directory) / "index.yaml"
+            lock = Path(directory) / "source.lock"
+            lock.write_text("reviewed fixture source")
+            index.write_text("version: 4\ndistributions:\n")
+            self.value["sdk"]["source_lock"] = str(lock)
+            for name in profiles.ROS2_PRERELEASE:
+                with self.subTest(distro=name):
+                    self.value["distro"] = name
+                    result = distribution_entry(index, self.value)
+                    self.assertEqual(result["index_v4_presence"], "NOT_LISTED")
+                    self.assertEqual(result["source_lock"]["path"], str(lock))
+                    self.assertIsNone(classify_setup(self.value, {})["sourced_ros_distro"])
+                    with self.assertRaises(ValueError):
+                        classify_setup(self.value, {"ROS_DISTRO": "jazzy"})
+            index.write_text("version: 4\ndistributions:\n  beta3:\n    distribution_type: ros1\n    distribution_status: end-of-life\n")
+            with self.assertRaises(ValueError):
+                distribution_entry(index, self.value)
+            self.value["sdk"]["source_lock"] = None
+            with self.assertRaises(ValueError):
+                distribution_entry(index, self.value)
 
     def test_architecture_cannot_be_a_label_only(self):
         self.rejected(lambda p: p["target"].update(architecture="loongarch64"))

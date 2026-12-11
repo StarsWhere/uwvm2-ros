@@ -54,18 +54,19 @@ def main():
     }
     for mode, workers in (("sync", 1), ("software-async", 1)):
         command = [*args.runtime_prefix, str(runtime), "--runtime-" + args.engine,
-                   "--runtime-compile-threads", "0", "-WFE-threads",
-                   "--wasm-feature-enable-memory64", "--wasm-feature-enable-multi-memory",
+                   "--runtime-compile-threads", "0", "--wasm-policy-global", "parser.threads", "on",
+                   "--wasm-policy-global", "parser.memory64", "on", "--wasm-policy-global", "parser.multi-memory", "on",
                    *m.mode_flags(mode), 
                    "--wasi-threads", "3", "3", "1048576", "16777216", "67108864", "131072",
                    "--wasm-set-main-module-name", "main", "--wasip1-single-create", "main",
                    "--wasip1-single-enable", "main",
                    "--wasip1-single-interface", "main", "proc_exit", "allow",
                    "--wasip1-single-grant", "main", "proc-exit",
-                   "--wasip1-single-interface", "main", "thread-spawn", "deny",
+                   "--wasithread-single-create", "main", "--wasithread-single-enable", "main",
+                   "--wasithread-single-interface", "main", "thread-spawn", "deny",
                    "--wasm-preload-library", str(owner), "env"]
         if args.engine == "aot":
-            command += ["--runtime-llvm-jit-cache-path", "disable", "--runtime-llvm-jit-policy", "debug"]
+            command += ["--runtime-llvm-jit-cache-path", "disable", "--wasm-policy-global", "runtime.llvm.policy", "debug"]
         command += ["--run", str(guest)]
         label = mode + "-" + str(workers)
         stdout_path, stderr_path = out / (label + ".stdout"), out / (label + ".stderr")
@@ -80,7 +81,7 @@ def main():
                 code = "timeout"
         elapsed = time.monotonic() - begin
         output = stdout_path.read_text(errors="replace") + stderr_path.read_text(errors="replace")
-        refused = output.count("[host_denied_wasip1.thread-spawn]")
+        refused = output.count("[host_denied_wasithread.thread-spawn]")
         row = {"mode": mode, "workers": workers, "command": command, "exit": code,
                "seconds": elapsed, "timeout_seconds": args.timeout, "exact_denied_attempts": refused,
                "fault": human_fault(output), "stdout": str(stdout_path), "stderr": str(stderr_path),

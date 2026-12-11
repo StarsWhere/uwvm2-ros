@@ -37,6 +37,64 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         if(parsed==0u||parsed==maximum)return false;
         value=parsed;return true;
     }
+    [[nodiscard]] inline constexpr bool wasi_threads_parse_code_budget(
+        ::uwvm2::utils::container::u8string_view text, ::std::size_t& code,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_ir_limits& ir_limits) noexcept
+    {
+        auto const separator{text.find_character(u8':')};
+        auto const has_limit{separator < text.size()};
+        ::std::size_t parsed_code{};
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_ir_limits parsed_ir{};
+        if(!wasi_threads_parse_positive(has_limit ? text.subview(0u,separator) : text, parsed_code)) { return false; }
+        if(has_limit && (!wasi_threads_parse_positive(text.subview(separator+1u),parsed_ir.instructions) ||
+                         !parsed_ir.valid())) { return false; }
+        code=parsed_code;ir_limits=parsed_ir;
+        return true;
+    }
+    [[nodiscard]] inline constexpr bool wasi_threads_parse_code_budget(
+        ::uwvm2::utils::container::u8string_view text, ::std::size_t& code,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits& limits) noexcept
+    {
+        using module_limits = ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits;
+        auto const last_separator{text.rfind_character(u8':')};
+        auto const first_separator{text.find_character(u8':')};
+        if(last_separator == first_separator)
+        {
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_ir_limits instructions{};
+            if(!wasi_threads_parse_code_budget(text,code,instructions)) { return false; }
+            limits={instructions.instructions,module_limits::default_blocks};
+            return true;
+        }
+        ::std::size_t bytes{};
+        module_limits requested{};
+        if(!wasi_threads_parse_positive(text.subview(0u,first_separator),bytes) ||
+           !wasi_threads_parse_positive(text.subview(first_separator+1u,last_separator-first_separator-1u),requested.instructions) ||
+           !wasi_threads_parse_positive(text.subview(last_separator+1u),requested.blocks) || !requested.valid(bytes)) { return false; }
+        code=bytes;
+        limits=requested;
+        return true;
+    }
+    [[nodiscard]] inline constexpr bool wasi_threads_parse_code_budget(
+        ::uwvm2::utils::container::u8string_view text, ::std::size_t& code,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_limits& limits) noexcept
+    {
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_limits parsed{};
+        auto const comma{text.find_character(u8',')};
+        if(comma < text.size())
+        {
+            constexpr ::uwvm2::utils::container::u8string_view key{u8"relocations="};
+            auto const field{text.subview(comma+1u)};
+            ::std::size_t count{};
+            if(!field.starts_with(key) || !wasi_threads_parse_positive(field.subview(key.size()),count))
+            { return false; }
+            parsed.relocations=count;
+            text=text.subview(0u,comma);
+        }
+        ::std::size_t bytes{};
+        if(!wasi_threads_parse_code_budget(text,bytes,parsed.ir) || !parsed.valid(bytes)) { return false; }
+        code=bytes;limits=parsed;
+        return true;
+    }
     [[nodiscard]] inline bool wasi_threads_derive_limits(::std::array<::std::size_t,6> const& numbers,
         ::uwvm2::runtime::wasm_threads::threaded_profile_limits& output) noexcept
     {
@@ -62,9 +120,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         value.max_live_native_stack_bytes=unlimited_active?maximum:native_slots*stack;
         if((!unlimited_active&&value.max_live_native_stack_bytes==maximum)||!multiply(storage,value.max_live_storage_bytes)||
            !multiply(code,value.max_live_code_bytes))return false;
-        value.max_value_stack_bytes=(::std::min)(storage/16u,static_cast<::std::size_t>(1048576u))&~static_cast<::std::size_t>(7u);
-        value.max_control_frames=(::std::min)(storage/4096u,static_cast<::std::size_t>(4096u));
-        value.max_call_frames=(::std::min)(storage/65536u,static_cast<::std::size_t>(256u));
+        value.max_value_stack_bytes=(::std::min)(storage/16u,static_cast<::std::size_t>(4194304u))&~static_cast<::std::size_t>(7u);
+        value.max_control_frames=(::std::min)(storage/4096u,static_cast<::std::size_t>(8192u));
+        value.max_call_frames=(::std::min)(storage/65536u,static_cast<::std::size_t>(2048u));
         value.max_table_elements=(::std::min)(storage/128u,static_cast<::std::size_t>(65536u));
         value.max_local_memory_bytes=storage;value.max_shared_memory_bytes=shared;
         value.max_total_segment_bytes=(::std::min)(storage/8u,static_cast<::std::size_t>(64u*1024u*1024u));
@@ -155,14 +213,25 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
     {
         using kind=::uwvm2::utils::cmdline::parameter_parsing_results_type;
         auto usage=[]() noexcept
-        {::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,u8"uwvm: [error] --wasi-threads requires max-active/max-spawns (positive decimal or unlimited), followed by four positive finite storage capacities. Usage: ",
+        {::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,u8"uwvm: [error] --wasi-threads requires max-active/max-spawns (positive decimal or unlimited), followed by four positive finite byte capacities. The code capacity accepts CODE[:INSTRUCTIONS[:BLOCKS]][,relocations=N], with instructions in 1..",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits::maximum_instructions,u8" and basic blocks in 1..",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits::maximum_blocks,u8". The default relocation limit is ",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_limits::default_relocations,u8". An explicit N must be positive. Above ",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_limits::maximum_unreserved_relocations,u8" it requires at least ",
+            ::uwvm2::runtime::wasm_threads::threaded_llvm_limits::bytes_per_relocation,u8" code bytes per requested relocation. Usage: ",
             ::uwvm2::utils::cmdline::print_usage(::uwvm2::uwvm::cmdline::params::wasi_threads),u8"\n\n");};
         ::std::array<::std::size_t,6> numbers{};auto next=current+1u;
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_limits llvm_limits{};
         for(::std::size_t i{};i<numbers.size();++i)
         {
             if(next==end||(next->type!=kind::arg&&next->type!=kind::occupied_arg))
             {usage();return ::uwvm2::utils::cmdline::parameter_return_type::return_m1_imme;}
             if(i<2u&&next->str==u8"unlimited") { numbers[i]=(::std::numeric_limits<::std::size_t>::max)(); }
+            else if(i==4u)
+            {
+                if(!wasi_threads_parse_code_budget(next->str,numbers[i],llvm_limits))
+                {usage();return ::uwvm2::utils::cmdline::parameter_return_type::return_m1_imme;}
+            }
             else if(!wasi_threads_parse_positive(next->str,numbers[i]))
             {usage();return ::uwvm2::utils::cmdline::parameter_return_type::return_m1_imme;}
             ++next;
@@ -173,7 +242,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         {usage();return ::uwvm2::utils::cmdline::parameter_return_type::return_m1_imme;}
         // Exactly one actual cold Runtime policy publication. A parsed value,
         // caller bool or explicit CLI token alone grants no source/child lease.
-        if(!::uwvm2::runtime::lib::runtime_threaded_profile_configure_cli_host_api(limits))
+        if(!::uwvm2::runtime::lib::runtime_threaded_profile_configure_cli_with_llvm_limits_host_api(limits,llvm_limits))
         {
             ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
                 u8"uwvm: [error] Cannot configure WASI Threads limits for the actual quiescent Runtime.\n\n");

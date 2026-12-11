@@ -8,6 +8,7 @@ namespace g = c::graph;
 struct native_source : g::source
 {
     bool active{true};
+    c::error result{c::error::ok};
     unsigned calls{};
     ::uwvm2::utils::container::std_vector<g::entity> rows;
 
@@ -22,8 +23,9 @@ struct native_source : g::source
         ++calls;
         try
         {
+            assert(output.empty());
             output = rows;
-            return c::error::ok;
+            return result;
         }
         catch(...)
         {
@@ -40,6 +42,7 @@ struct capture
     std::optional<c::handle> cursor;
     bool accept{};
     std::size_t count{};
+    ::uwvm2::utils::container::std_string last_endpoint;
 };
 
 static bool copy_page(void* ptr, g::page const& page)
@@ -48,6 +51,7 @@ static bool copy_page(void* ptr, g::page const& page)
     out.revision = page.revision;
     out.cursor = page.cursor;
     out.count = page.entities.size();
+    if(!page.entities.empty()) { out.last_endpoint = page.entities.back().endpoint; }
     return out.accept;
 }
 
@@ -128,11 +132,28 @@ int main()
     auto pinned = copied.cursor;
     native->rows.pop_back();
     assert(snapshot.observe({1, 2, 1}, observed, ready) == c::error::ok && observed == 4 && ready);
-    assert(read(pinned, 2) == c::error::ok && copied.count == 1 && copied.revision == 3);
+    auto original_endpoint=native->rows[1].endpoint;
+    native->rows[1].endpoint="/scene/changed";
+    assert(snapshot.observe({1, 2, 1}, observed, ready) == c::error::ok && observed == 5 && ready);
+    native->rows[1].endpoint=original_endpoint;
+    assert(snapshot.observe({1, 2, 1}, observed, ready) == c::error::ok && observed == 6 && ready);
+    native->result=c::error::again;
+    for(unsigned i{};i<8;++i) { assert(read({}, 2) == c::error::again); }
+    native->result=c::error::ok;
+    native->rows[0].node="/unselected";
+    assert(read({}, 2) == c::error::invalid);
+    assert(snapshot.cached_observation({1, 2, 1}, observed, ready) == c::error::ok && observed == 6 && ready);
+    native->rows[0].node="/scene/node";
+    copied.accept=false;
+    assert(read(pinned, 2) == c::error::io && copied.revision == 3 && copied.last_endpoint == "/scene/new");
+    native->rows.clear();
+    assert(snapshot.observe({1, 2, 1}, observed, ready) == c::error::ok && observed == 7 && ready);
+    copied.accept=true;
+    assert(read(pinned, 2) == c::error::ok && copied.count == 1 && copied.revision == 3 && copied.last_endpoint == "/scene/new");
     assert(snapshot.observe({1, 2, 1}, observed, ready) == c::error::ok && ready);  // unread revision survives old page acknowledgement
-    assert(read({}, 2) == c::error::ok && copied.revision == 4);
+    assert(read({}, 2) == c::error::ok && copied.revision == 7 && copied.count == 0);
     assert(snapshot.observe({1, 2, 1}, observed, ready) == c::error::ok && !ready);
-    native->rows[0].node = "/secret/node";
+    native->rows.push_back({g::kind::node, "/secret/node", "", ""});
     assert(read({}, 2) == c::error::invalid);
     native->rows[0].node = "/scene/node";
     native->active = false;

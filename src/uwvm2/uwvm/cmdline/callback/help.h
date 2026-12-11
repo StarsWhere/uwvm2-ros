@@ -271,7 +271,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
             output_category_hint(u8"<wasm>", u8"wasm");
             output_category_hint(u8"<secure>", u8"secure");
             output_category_hint(u8"<runtime>", u8"runtime");
-            output_category_hint(u8"<wasithread I1T>", u8"wasithread");
+            output_category_hint(u8"<wasithread>", u8"wasithread");
             output_category_hint(u8"<log>", u8"log");
 #if defined(UWVM_IMPORT_ROS1)
             output_category_hint(u8"<ros1 deprecated>", u8"ros1");

@@ -80,6 +80,13 @@ namespace uwvm2::runtime::lib
     extern "C++" bool preload_memory_normalize_range_host_api(::std::size_t, ::std::uint_least64_t, ::std::size_t, ::std::uint64_t& out) noexcept { out=0u; return false; }
     extern "C++" bool preload_memory_range_host_api(::std::size_t, ::std::uint_least64_t, ::std::size_t) noexcept { return false; }
 
+    extern "C++" bool rosv2_validate_record_host_api(::std::size_t, rosv2_memory_span, rosv2_memory_span, ::std::uint64_t, bool) noexcept { return false; }
+    extern "C++" bool rosv2_read_record_host_api(::std::size_t, rosv2_memory_span, rosv2_memory_span, ::std::uint64_t, void*) noexcept { return false; }
+    extern "C++" bool rosv2_memory_read_host_api(::std::size_t, ::std::uint64_t, void*, ::std::size_t) noexcept { return false; }
+    extern "C++" bool rosv2_memory_write_host_api(::std::size_t, ::std::uint64_t, void const*, ::std::size_t) noexcept { return false; }
+    extern "C++" bool rosv2_memory_write_result_host_api(::std::size_t, ::std::uint64_t, ::std::uint64_t, void const*, ::std::size_t) noexcept
+    { return false; }
+
     extern "C++" bool preload_memory_read_host_api(::std::size_t memory_index,
                                                    ::std::uint_least64_t offset,
                                                    void* destination,

@@ -46,6 +46,8 @@
 # include <uwvm2/utils/macro/push_macros.h>
 // import
 # include <fast_io.h>
+# include <uwvm2/extension/adm/types.h>
+# include <uwvm2/extension/memtag/instruction.h>
 # include <uwvm2/utils/container/impl.h>
 # include <uwvm2/utils/debug/impl.h>
 # include <uwvm2/parser/wasm/base/impl.h>
@@ -74,10 +76,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
         namespace t = ::uwvm2::parser::wasm::standard::wasm3::type;
         template<typename Signatures>
         [[nodiscard]] inline constexpr bool equivalent_function_types(
-            ::std::size_t first, ::std::size_t second, Signatures const& signatures) noexcept
+            ::std::size_t first, ::std::size_t second, Signatures const& signatures)
         {
             using pair = ::std::pair<::std::size_t, ::std::size_t>;
-            ::uwvm2::utils::container::vector<pair> pending{}, seen{};
+            ::uwvm2::utils::container::parser_scratch_vector<pair> pending{}, seen{};
             pending.push_back({first, second});
             while(!pending.empty())
             {
@@ -92,7 +94,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
                 auto const& left{signatures.index_unchecked(current.first)};
                 auto const& right{signatures.index_unchecked(current.second)};
                 if(left.parameters.size() != right.parameters.size() || left.results.size() != right.results.size()) { return false; }
-                auto const compare_value{[&](t::core_value_type a, t::core_value_type b) noexcept
+                auto const compare_value{[&](t::core_value_type a, t::core_value_type b)
                 {
                     if(a.kind != b.kind) { return false; }
                     if(a.kind != t::value_kind::reference) { return true; }
@@ -113,7 +115,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
         template<typename Signatures>
         [[nodiscard]] inline constexpr bool reference_matches(t::core_value_type actual, t::core_value_type expected,
             Signatures const& signatures,
-            ::uwvm2::validation::standard::wasm3::recursive_type_context const* context = nullptr) noexcept
+            ::uwvm2::validation::standard::wasm3::recursive_type_context const* context = nullptr)
         {
             using heap = t::abstract_heap_type;
             if(actual.kind != t::value_kind::reference || expected.kind != t::value_kind::reference) { return false; }
@@ -314,8 +316,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         ::std::size_t maximum_types{262144uz};
         if constexpr((::std::same_as<wasm1, Fs> || ...))
         { maximum_types = ::uwvm2::parser::wasm::concepts::get_curr_feature_parameter<wasm1>(parameters).parser_limit.max_type_sec_types; }
-        ::std::size_t maximum_metadata_bytes{512uz << 20u};
-        if !consteval { maximum_metadata_bytes=::uwvm2::utils::allocator::resource::parser_metadata_bytes; }
+        auto const maximum_metadata_bytes{remaining_type_storage(module_storage, parameters)};
         auto const& options{::uwvm2::parser::wasm::standard::wasm1p1::features::get_wasm1p1_parameter(parameters)};
         if(options.disable_gc)
         {
@@ -410,8 +411,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             err.err_curr = section_begin == section_end ? section_begin : section_begin + decoded.error_offset;
             if(decoded.error == v3::recursive_type_binary_error::resource_limit)
             {
+                if(!decoded.type_count_limit)
+                { count_type_storage(module_storage, parameters, decoded.requested, 1uz, err.err_curr, err); }
                 err.err_code = base::wasm_parse_error_code::exceed_the_max_parser_limit;
-                err.err_selectable.exceed_the_max_parser_limit.name = decoded.type_count_limit ? ::fast_io::u8string_view{u8"max_type_sec_types"} : ::fast_io::u8string_view{u8"type-metadata-bytes"};
+                err.err_selectable.exceed_the_max_parser_limit.name = u8"typesec_types";
                 err.err_selectable.exceed_the_max_parser_limit.value = decoded.requested;
                 err.err_selectable.exceed_the_max_parser_limit.maxval = decoded.limit;
                 base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
@@ -424,6 +427,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             err.err_selectable.u8 = 0u;
             base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
         }
+        count_type_storage(module_storage, parameters, decoded.metadata_bytes, 1uz, section_begin, err);
+        count_type_storage(module_storage, parameters, static_cast<::std::size_t>(definitions.type_count), sizeof(v3::recursive_type_record), section_begin, err);
         v3::recursive_type_context context{};
         auto const valid{v3::validate_core3_type_section(definitions, context)};
         if(valid.error != v3::recursive_type_validation_error::ok) [[unlikely]]
@@ -471,6 +476,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             // [safe                                        ] offset < section_size precedes this read.
             return ::std::to_integer<unsigned>(section_begin[offset]);
         };
+        // Each flat record also owns an ABI carrier sentinel, including non-function composites.
+        constexpr auto projection_bytes{sizeof(typename decltype(section.types)::value_type) +
+            sizeof(typename decltype(section.owned_signatures)::value_type) + sizeof(t3::composite_kind) + sizeof(final_value_type_t<Fs...>)};
+        count_type_storage(module_storage, parameters, flat_count, projection_bytes, section_begin, err);
         section.types.reserve(flat_count);
         section.owned_signatures.reserve(flat_count);
         section.core3_type_kinds.reserve(flat_count);
@@ -567,6 +576,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
                         err.err_code = base::wasm_parse_error_code::wasm1p1_feature_required;
                         base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
                     }
+                    constexpr auto value_bytes{sizeof(t3::core_value_type) + sizeof(carrier_t)};
+                    count_type_storage(module_storage, parameters, definition.parameters.size(), value_bytes, section_begin + definition.binary_offset, err);
+                    count_type_storage(module_storage, parameters, definition.results.size(), value_bytes, section_begin + definition.binary_offset, err);
                     signature.parameters = definition.parameters;
                     signature.results = definition.results;
                     for(auto value : signature.parameters)
@@ -702,7 +714,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
                 base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
             }
         }
-        section.types.reserve(section.types.size() + count);
+        auto const required{section.types.size() + count};
+        if(required > section.types.capacity())
+        {
+            count_type_storage(module_storage, parameters, required - section.types.capacity(), sizeof(typename decltype(section.types)::value_type), cursor, err);
+            section.types.reserve(required);
+        }
         // All group members are syntactically required below to be function composites. The
         // owned signature scanner may therefore provisionally resolve their flat type indices.
         section.active_recursive_group_visible_types = section.types.size() + count;
@@ -791,6 +808,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         // [safe] unsafe (could be end)
         //        ^^ begin borrows cursor; the transactional decoder proves each consumed byte.
         auto const begin{cursor};
+        count_type_storage(module_storage, parameters, 1uz, sizeof(signature), begin, err);
         auto const decoded{w3::scan_core3_function_signature(cursor, end,
             {.simd = !options.disable_simd, .reference_types = !options.disable_reference_types,
              .function_references = !options.disable_function_references,
@@ -799,7 +817,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
              .multi_value = !(options.disable_multi_value || options.controllable_allow_multi_result_vector),
              .function_type_context = true,
              .current_function_type_index = section.active_recursive_group_visible_types ?
-                 section.active_recursive_group_visible_types - 1uz : section.types.size()}, signature)};
+                 section.active_recursive_group_visible_types - 1uz : section.types.size()}, signature, remaining_type_storage(module_storage, parameters))};
         // [0x60][complete vectors] ... end on success; cursor is unchanged on any decoding/policy failure.
         // [safe                 ] unsafe (could be end)
         //                         ^^ cursor after success; no partial signature has been published.
@@ -809,6 +827,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             // [safe                     ] offset <= end - begin, including a truncation exactly at end.
             //            ^^ err_curr: diagnostic only; this assignment never dereferences an endpoint.
             err.err_curr = begin + decoded.error_offset;
+            if(decoded.binary_error == w3::recursive_type_binary_error::resource_limit)
+            { count_type_storage(module_storage, parameters, decoded.metadata_bytes, 1uz, err.err_curr, err); }
             if(decoded.error == w3::function_signature_error::rich_type_not_integrated)
             {
                 err.err_code = error::wasm3_rich_signature_not_integrated;
@@ -851,6 +871,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             }
             ::uwvm2::parser::wasm::base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
         }
+        count_type_storage(module_storage, parameters, decoded.metadata_bytes, 1uz, begin, err);
         section.requires_function_references |= signature.requires_function_references;
         section.requires_exceptions |= signature.requires_exceptions;
         section.requires_simd |= signature.requires_simd;
@@ -1009,7 +1030,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         // ^^ begin borrows curr; the transactional decoder checks each consumed byte.
         auto const begin{curr};
         auto const decoded{w3::scan_address_limits(curr, end, w3::address_limits_kind::memory,
-            !options.disable_memory64, !options.disable_threads, !options.disable_memory64)};
+            !options.disable_memory64, !options.disable_threads, !options.disable_memory64,
+            !options.disable_adm_extension, !options.disable_memtag_extension, !options.disable_custom_page_sizes)};
         // [flags min max?] ... (end) on success, or unchanged begin on failure.
         // [safe          ] unsafe (could be end)
         //                  ^^ curr on success; no partially decoded type is published.
@@ -1044,9 +1066,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
                     // [safe          ] complete bounded limits; point at their flag.
                     // ^^ err_curr borrows begin, without advancing or dereferencing end.
                     err.err_curr = begin;
-                    auto const maximum{w3::address_limit_maximum(w3::address_limits_kind::memory, decoded.limits.address_type)};
+                    auto const maximum{w3::address_limit_maximum(w3::address_limits_kind::memory, decoded.limits.address_type, decoded.limits.adm_bits, decoded.limits.memtag, decoded.limits.page_size_log2)};
                     auto const actual{decoded.limits.min > maximum ? decoded.limits.min : decoded.limits.max};
-                    if(!options.disable_memory64)
+                    if(!options.disable_memory64 || decoded.limits.adm_bits || decoded.limits.page_size_log2 != 16u)
                     {
                         err.err_code = error::wasm3_memory_limit_out_of_range;
                         err.err_selectable.u64arr[0] = actual;
@@ -1073,6 +1095,33 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
                         .feature = ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads,
                         .subject = ::uwvm2::parser::wasm::base::wasm1p1_error_subject::memory_type};
                     break;
+                case w3::address_limits_error::memtag_disabled:
+                    err.err_code = error::wasm1p1_feature_required;
+                    err.err_selectable.wasm1p1_feature_required = {
+                        .value = ::uwvm2::extension::memtag::memory_type_flag,
+                        .feature = ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension,
+                        .subject = ::uwvm2::parser::wasm::base::wasm1p1_error_subject::memory_type};
+                    break;
+                case w3::address_limits_error::adm_disabled:
+                    err.err_code = error::wasm1p1_feature_required;
+                    err.err_selectable.wasm1p1_feature_required = {
+                        .value = ::uwvm2::extension::adm::memory_type_flag,
+                        .feature = ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::adm_extension,
+                        .subject = ::uwvm2::parser::wasm::base::wasm1p1_error_subject::memory_type};
+                    break;
+                case w3::address_limits_error::invalid_page_size:
+                    err.err_code = error::invalid_memory_page_size;
+                    break;
+                case w3::address_limits_error::custom_pages_disabled:
+                    err.err_code = error::wasm1p1_feature_required;
+                    err.err_selectable.wasm1p1_feature_required = {
+                        .value = 8u,
+                        .feature = ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::custom_page_sizes,
+                        .subject = ::uwvm2::parser::wasm::base::wasm1p1_error_subject::memory_type};
+                    break;
+                case w3::address_limits_error::invalid_adm_bits:
+                    err.err_code = error::invalid_adm_memory_type;
+                    break;
                 default:
                     err.err_code = error::limit_type_illegal_flag;
                     // A missing flag was handled above; every remaining error
@@ -1088,6 +1137,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         memory.limits.present_max = decoded.limits.present_max;
         memory.shared = decoded.limits.shared;
         memory.address64 = decoded.limits.address_type == w3::storage_address_type::i64;
+        memory.adm_bits = decoded.limits.adm_bits;
+        memory.memtag = decoded.limits.memtag;
+        memory.page_size_log2 = decoded.limits.page_size_log2;
         return curr;
     }
 
@@ -1189,6 +1241,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             ::uwvm2::parser::wasm::standard::wasm1::features::memory_section_storage_t<Fs...>>(module_storage.sections)};
         section.requires_memory64 |= memory.address64;
         section.requires_threads |= memory.shared;
+        // An explicit zero is an ordinary memory type, but its binary syntax still requires WasmADM admission.
+        section.requires_adm |= (::std::to_integer<unsigned>(*curr) & ::uwvm2::extension::adm::memory_type_flag) != 0u;
+        section.requires_memtag |= memory.memtag;
+        section.requires_custom_pages |= (::std::to_integer<unsigned>(*curr) & 8u) != 0u;
         // [complete checked limits] next ... end
         // [safe                   ] ^^ checked_end is within the original span or exactly one-past; no read follows.
         return checked_end;
@@ -1546,7 +1602,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         using core_type = ::uwvm2::parser::wasm::standard::wasm3::type::core_value_type;
         using core_kind = ::uwvm2::parser::wasm::standard::wasm3::type::value_kind;
         using core_heap = ::uwvm2::parser::wasm::standard::wasm3::type::abstract_heap_type;
-        ::uwvm2::utils::container::vector<core_type> constant_types{};
+        ::uwvm2::utils::container::parser_scratch_vector<core_type> constant_types{};
         auto const& const_para{::uwvm2::parser::wasm::standard::wasm1p1::features::get_wasm1p1_parameter(fs_para)};
         auto const& declared_globals{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<
             global_section_storage_t<Fs...>>(module_storage.sections).local_globals};
@@ -1554,7 +1610,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         using value_type = ::uwvm2::parser::wasm::standard::wasm1p1::type::value_type;
         using wasm_u32 = ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32;
         using char8_t_const_may_alias_ptr UWVM_GNU_MAY_ALIAS = char8_t const*;
-        auto const type_matches{[&](core_type actual, core_type expected) constexpr noexcept
+        auto const type_matches{[&](core_type actual, core_type expected) constexpr
         {
             if(actual.kind != expected.kind) { return false; }
             return actual.kind != core_kind::reference ||
@@ -1600,6 +1656,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
                 ++section_curr;
                 break;
             }
+
+            // Each instruction retains one opcode and pushes at most one scratch stack value.
+            count_const_expr_opcode(module_storage, fs_para, section_curr, err);
 
             // Core 3 GC constructors are constant instructions in their own
             // right. They may consume earlier constant operands even when the
@@ -2387,6 +2446,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         auto& tablesec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<table_section_storage_t<Fs...>>(module_storage.sections)};
         // The original typed initializer has fully succeeded before this scalar publication.
         tablesec.requires_table_initializer |= explicit_initializer;
+        count_section_storage(module_storage, fs_para, 1uz, sizeof(expr), section_curr, err);
         tablesec.initializers.push_back(::std::move(expr));
         return section_curr;
     }

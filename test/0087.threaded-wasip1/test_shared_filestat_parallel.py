@@ -15,11 +15,11 @@ for case in (0,1):
  for engine in ['int','aot']:
   for disabled in [False,True]:
    name='case'+str(case)+'-'+engine+('-disabled' if disabled else '-enabled')
-   cmd=[str(a.vm.resolve()),'-R'+engine,'-Rct','0','-Rllvm-cache-path','disable','-WFE-threads','--wasi-threads','3','3','1048576','16777216','67108864','262144','--wasm-set-main-module-name','main','--wasip1-single-create','main','--wasip1-single-enable','main','--wasip1-single-grant','main','thread-spawn']
-   for interface in ['thread-spawn','fd_filestat_get','fd_fdstat_set_rights','fd_renumber']:cmd+=['--wasip1-single-interface','main',interface,'allow']
+   cmd=[str(a.vm.resolve()),'-R'+engine,'-Rct','0','-Rllvm-cache-path','disable','--wasm-policy-global', 'parser.threads', 'on','--wasi-threads','3','3','1048576','16777216','67108864','262144','--wasm-set-main-module-name','main','--wasip1-single-create','main','--wasip1-single-enable','main','--wasithread-single-create','main','--wasithread-single-enable','main','--wasithread-single-interface','main','thread-spawn','allow']
+   for interface in ['fd_filestat_get','fd_fdstat_set_rights','fd_renumber']:cmd+=['--wasip1-single-interface','main',interface,'allow']
    cmd+=['--wasip1-single-mount-dir','main','/sandbox',str(mount),'--wasip1-single-mount-dir-rights','main','/sandbox','2097152','0','--wasm-preload-library',str(owner.with_suffix('.wasm')),'env']
    if case==1:cmd+=['--wasip1-single-grant','main','stdout.write','--wasip1-single-grant','main','stdio.metadata']
-   if disabled:cmd+=['--runtime-disable-memtag']
+   if disabled:cmd+=['--wasm-policy-global', 'runtime.memtag', 'unchecked']
    cmd+=['--run',str(wasm)];start=time.monotonic()
    try:r=subprocess.run(cmd,capture_output=True,timeout=120);code=r.returncode;out=r.stdout;err=r.stderr
    except subprocess.TimeoutExpired as e:code=None;out=e.stdout or b'';err=e.stderr or b''

@@ -972,7 +972,7 @@ namespace uwvm2::imported::ros::scene::communication::ros2
             std::lock_guard lock{storage->mutex};
             if(storage->retired) { return {error::cancelled, effect::none}; }
             auto row = storage->find(id);
-            if(!row) { return storage->last_abandoned == id ? native_result{error::ok, effect::unknown} : native_result{error::bad_handle, effect::none}; }
+            if(!row) { return storage->last_abandoned == id ? native_result{error::ok, effect::locally_accepted} : native_result{error::bad_handle, effect::none}; }
             if(row->state == phase::delivering||(storage->reservation.nonce&&storage->reservation.sequence==row->sequence)) { return {error::busy, effect::none}; }
             try
             {
@@ -984,7 +984,9 @@ namespace uwvm2::imported::ros::scene::communication::ros2
             }
             state::clear(*row);
             storage->last_abandoned = id;
-            return {error::ok, effect::unknown};
+            // The callback checks this correlation under the same mutex. Once cleared,
+            // the client has retired its interest even if the server still sends a reply.
+            return {error::ok, effect::locally_accepted};
         }
 
         bool occupied() noexcept override

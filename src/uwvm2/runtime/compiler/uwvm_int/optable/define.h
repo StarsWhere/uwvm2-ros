@@ -453,6 +453,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         // Immutable host-selected emission policy; normal accesses remain untagged
         // unless their resolved native memory owner has an enabled shadow.
         bool execute_memtag{true};
+        bool use_module_memory_policy{};
     };
 
     template <uwvm_int_stack_top_type... Type>

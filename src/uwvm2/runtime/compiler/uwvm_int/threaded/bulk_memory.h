@@ -41,7 +41,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
         auto copy{[&](::std::span<::std::byte> destination_bytes,::std::span<::std::byte> source_bytes) noexcept
         {
             auto untag=[](memory_type const& memory,::std::uint64_t address) noexcept
-            {return !memory.memtag_shadow.enabled()?address:address&(memory64(memory)?UINT64_C(0x00ffffffffffffff):UINT64_C(0x0fffffff));};
+            {return memory.memtag_shadow.canonical_address(address);};
             auto const destination_offset=untag(dst_memory,dst);
             auto const source_offset=src_memory?untag(*src_memory,src):0u;
             bool const backwards=src_memory==&dst_memory&&destination_offset>source_offset&&destination_offset-source_offset<n;
@@ -49,7 +49,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
             {
                 // A cancelled bulk instruction may have an already-written
                 // prefix/suffix. The whole Group stops and requires reset.
-                if((i&1023uz)==0u && lease.cancellation().stop_requested()) { cancelled=true;return; }
+                if((i&1023uz)==0u && lease.stop_requested()) { cancelled=true;return; }
                 auto const at{backwards?n-1uz-i:i};
                 byte_type value{};
                 if(sub==8u) { value=static_cast<byte_type>(payload[at]); }
@@ -69,7 +69,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
         }
         else if(!memory_span(dst_memory,dst,0u,n,[&](::std::span<::std::byte> destination_bytes) noexcept
             { copy(destination_bytes,{}); })) { return false; }
-        return (!cancelled && !lease.cancellation().stop_requested()) || fail(status::cancelled);
+        return (!cancelled && !lease.stop_requested()) || fail(status::cancelled);
     }
 
     template<typename Memory>
@@ -91,21 +91,21 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
             auto value=threads::journal_memory_grow(memory_address(memory,delta),memory.get_page_size(),maximum,[&]() noexcept -> ::std::uint64_t
             {
                 auto const pages=memory_address(memory,delta);
-                if(pages>SIZE_MAX||!world_->charge_memory_growth(memory,pages))return UINT64_MAX;
+                if(pages>SIZE_MAX||!world_->charge_memory_growth(memory,pages,maximum))return UINT64_MAX;
                 last_grow_=memory.grow_threaded_profile(static_cast<::std::size_t>(pages),maximum,lease.cancellation());
                 switch(last_grow_.status)
                 {
                     case phase::success:return last_grow_.old_pages;
                     case phase::limit:case phase::commit_failed:return UINT64_MAX;
                     case phase::cancelled:
-                        failed=true;(void)(lease.cancellation().stop_requested()?fail(status::cancelled):record_failure(phase::invalid,false));break;
+                        failed=true;(void)(lease.stop_requested()?fail(status::cancelled):record_failure(phase::invalid,false));break;
                     case phase::rollback_failed:failed=true;(void)record_failure(phase::rollback_failed,true);break;
                     case phase::invalid:failed=true;(void)record_failure(phase::invalid,last_grow_.tainted);break;
                 }
                 return UINT64_MAX;
             });
             if(failed)return false;
-            if(lease.cancellation().stop_requested())return fail(status::cancelled);
+            if(lease.stop_requested())return fail(status::cancelled);
             return push(memory_address(memory,value));
         }
         return record_failure(phase::invalid,false);

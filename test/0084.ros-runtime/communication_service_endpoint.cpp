@@ -163,6 +163,32 @@ static void service_server_flow()
     assert(input.u64(native)&&native==9002&&native!=correlation);f.mutation_reply();f.complete();assert(!f.endpoint->occupied());
     assert(respond()==c::error::ok&&f.charges==calls);
 }
+static void qos_then_independent_readiness()
+{
+    service_environment f;
+    s::handle observer{};
+    assert(f.permissions.open(f.who,"service",observer)==s::error::success&&observer!=f.caps[0]);
+    auto qos=f.token(c::permission::qos_describe);
+    auto readiness=f.token(c::permission::service_available);
+    readiness.capability=observer;
+    readiness.origins[0].capability=observer;
+    c::qos actual{};
+    bool ready{};
+    assert(f.endpoint->inspect(actual,qos)==c::error::again);
+    f.send(rpc::operation::service_qos);
+    std::array<std::uint8_t,128> bytes{};
+    s::wire::writer out{bytes};
+    assert(contract::qos_body(out,f.quality)&&out.blob({}));
+    f.reply(c::error::ok,c::effect::none,out.written());
+    assert(f.registry.service_available(f.owner,f.service_id,ready,&readiness)==c::error::busy);
+    assert(f.endpoint->inspect(actual,qos)==c::error::ok&&actual.depth==f.quality.depth&&f.charges==1);
+    f.caps[0]=observer;
+    assert(f.registry.service_available(f.owner,f.service_id,ready,&readiness)==c::error::again&&f.charges==2);
+    f.send(rpc::operation::service_available);
+    std::array<std::uint8_t,8> answer{1};
+    f.reply(c::error::ok,c::effect::none,answer);
+    assert(f.registry.service_available(f.owner,f.service_id,ready,&readiness)==c::error::ok&&ready&&f.charges==2);
+}
 static void service_cancel_and_failures()
 {
     for(unsigned fault{};fault!=5;++fault)
@@ -209,7 +235,7 @@ int communication_service_fixture_entry()
 int main()
 #endif
 {
-    service_client_flow();service_server_flow();service_cancel_and_failures();exact_native_closure();
+    service_client_flow();service_server_flow();qos_then_independent_readiness();service_cancel_and_failures();exact_native_closure();
     std::puts("PASS isolated typed service endpoint: actual registry adoption, complete per-call authority, separate native correlations, ACK before response, detached copy recovery, independent local abandonment, bounded queues and unknown retention");
     return 0;
 }

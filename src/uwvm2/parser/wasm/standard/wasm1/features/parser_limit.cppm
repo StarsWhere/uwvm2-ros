@@ -23,10 +23,12 @@
  ****************************************/
 
 module;
+#include <uwvm2/utils/allocator/resource_limit.h>
 
 // std
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <climits>
 #include <concepts>
 #include <type_traits>
@@ -41,6 +43,8 @@ module;
 export module uwvm2.parser.wasm.standard.wasm1.features:parser_limit;
 
 import fast_io;
+import :feature_def;
+import uwvm2.parser.wasm.base;
 import uwvm2.utils.container;
 import uwvm2.utils.hash;
 import uwvm2.utils.debug;

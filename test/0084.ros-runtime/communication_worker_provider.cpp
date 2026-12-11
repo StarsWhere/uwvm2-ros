@@ -27,7 +27,7 @@ struct peer
             {manifest.bound.profile_bytes=image.bytes;manifest.configuration.sha256=image.sha256;bytes data(image.bytes);assert(::pread(image.source,data.data(),data.size(),0)==static_cast<ssize_t>(data.size()));assert(cfg::decode(data,16u*1024u*1024u,definition)==s::error::success);}
             manifest.files.emplace_back(std::move(image));
         }
-        assert(manifest.configuration.identity.assign("qualified-factory-peer")&&manifest.ros_prefix.assign("/opt/ros/jazzy"));auto profile=manifest.bound.profile_bytes;
+        assert(manifest.configuration.identity.assign("qualified-factory-peer")&&select_image_prefix(manifest));auto profile=manifest.bound.profile_bytes;
         manifest.bound={images,2ull*1024*1024*1024,30,4096,manifest.files.size()+64,65536,0,request,response,65536,10000000000ull,1000000,1024u*1024u,profile,threads};
     }
 };
@@ -50,6 +50,12 @@ struct environment
         if(graph)for(auto name:{"context.describe","graph.snapshot"})assert(permissions.expose(name,s::exposure::allow)==s::error::success);
         if(topics)for(auto name:{"type.describe","topic.open","topic.publish","qos.describe","qos.liveliness.assert","qos.acknowledgements.wait",
             "topic.reserve","topic.acknowledge","topic.release"})assert(permissions.expose(name,s::exposure::allow)==s::error::success);
+        if(services&&canonical)
+        {
+            s::grant observer;observer.alias="readiness";observer.resource="service.0";observer.kind=s::purpose::service;
+            observer.binding="service-observer";observer.actions.emplace("service.available");
+            assert(permissions.configure(std::move(observer))==s::error::success);
+        }
         if(services)for(auto name:{"type.describe","service.open","service.submit","service.respond","service.available","service.abandon","qos.describe",
             "service.reserve","service.acknowledge","service.release"})assert(permissions.expose(name,s::exposure::allow)==s::error::success);
         if(canonical)for(auto name:{"communication.open.take","communication.open.cancel","request.describe","request.release"})

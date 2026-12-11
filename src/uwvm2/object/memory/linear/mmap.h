@@ -24,6 +24,7 @@
 # include <uwvm2/utils/allocator/fast_io_strict/object.h>
 #endif
 #include <uwvm2/utils/allocator/resource_limit.h>
+#include <uwvm2/object/memory/linear/mmap_reservation.h>
 #include <uwvm2/utils/allocator/sanitizer_mapping.h>
 
 #ifndef UWVM_MODULE
@@ -34,6 +35,7 @@
 # include <limits>
 # include <memory>
 # include <new>
+# include <optional>
 # include <atomic>
 # include <bit>
 # include <utility>
@@ -97,18 +99,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
     }
 # endif
 
-    // max_full_protection_wasm64_length not supported
-
-    inline constexpr unsigned max_partial_protection_wasm64_index{40u};
     inline constexpr unsigned max_full_protection_wasm32_index{33u};
-    inline constexpr unsigned max_partial_protection_wasm32_index{28u};
-
-    inline constexpr ::std::uint_least64_t max_partial_protection_wasm64_length{static_cast<::std::uint_least64_t>(1u)
-                                                                                << max_partial_protection_wasm64_index};  // 1 TB
-    inline constexpr ::std::uint_least64_t max_full_protection_wasm32_length{static_cast<::std::uint_least64_t>(1u)
-                                                                             << max_full_protection_wasm32_index};  // 8 GB
-    inline constexpr ::std::uint_least32_t max_partial_protection_wasm32_length{static_cast<::std::uint_least32_t>(1u)
-                                                                                << max_partial_protection_wasm32_index};  // 256 MB
+    inline constexpr auto max_full_protection_wasm32_length{mmap_reservation::full_wasm32_window};
 
     // wasm32 full-protection layout (64-bit host only):
     //   | 4GiB usable window (u32 address space) | 4GiB back guard |
@@ -122,7 +114,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
     inline constexpr ::std::uint_least64_t wasm32_full_protection_front_guard_u64{0ull};
     inline constexpr ::std::uint_least64_t wasm32_full_protection_usable_u64{1ull << 32u};       // 4 GiB
     inline constexpr ::std::uint_least64_t wasm32_full_protection_back_guard_u64{1ull << 32u};   // 4 GiB
-    inline constexpr ::std::size_t mmap_guard_max_access_size{64uz};
+    inline constexpr ::std::size_t mmap_guard_max_access_size{static_cast<::std::size_t>(mmap_reservation::max_access_size)};
     inline constexpr ::std::uint_least64_t wasm32_max_effective_offset{0x1fffffffeull};
     static_assert(wasm32_full_protection_front_guard_u64 + wasm32_full_protection_usable_u64 + wasm32_full_protection_back_guard_u64 ==
                   max_full_protection_wasm32_length);
@@ -146,9 +138,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
     ///            - When the custom page size is smaller than the platform page size, the base address is still stable, but page protection alone cannot
     ///              distinguish all intra-page overflows. In this mode, the `check_memory_bounds_*` helpers perform explicit `(offset, size)` range checks
     ///              using the atomically updated `memory_length_p`.
-    ///            - Because growth never relocates `memory_begin`, this backend does not require per-operation locks; concurrency is handled by the mutex used
-    ///              in `grow()` together with acquire/release operations on `memory_length_p`, unlike allocator-backed memories where multi-threaded `realloc`
-    ///              would otherwise require a double-atom guard.
+    ///            - Growth keeps `memory_begin` stable. The grow mutex and acquire/release operations on `memory_length_p` publish newly committed pages.
     ///            - WebAssembly linear memory is grow-only: once a given `(offset, size)` range has been validated against some length, that range remains
     ///              valid after subsequent grows, so callers do not need to re-run bounds checks for the same range after a successful grow.
 
@@ -159,10 +149,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
     {
         inline static constexpr ::uwvm2::utils::container::u8string_view name{u8"mmap"};
 
-        using allocator_t = ::fast_io::native_global_allocator;
-        using atomic_size_allcator_t = ::fast_io::typed_generic_allocator_adapter<allocator_t, ::std::atomic_size_t>;
-        using mutex_allcator_t = ::fast_io::typed_generic_allocator_adapter<allocator_t, ::uwvm2::utils::mutex::mutex_t>;
-
+        // Both addresses are retained by native code or signal readers across owner moves.
+        struct owner_metadata
+        {
+            ::std::atomic_size_t length{};
+            ::uwvm2::utils::mutex::mutex_t growing{};
+        };
         // `reserved_begin` is the base address of the entire reserved VMA (including guard windows).
         // `memory_begin` is the base address of the *usable* window visible to wasm memory accesses.
         ::std::byte* reserved_begin{};
@@ -187,12 +179,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
         // This lock is used to prevent multithreaded growth.
         ::uwvm2::utils::mutex::mutex_t* growing_mutex_p{};
 
-        // A 32-bit host cannot reserve a fixed 256 MiB for every small memory instance.
-        // A declared maximum may bound the reservation instead. Such instances ALWAYS use
-        // software bounds checks: the old fixed partial-guard escape threshold is invalid.
-        // SIZE_MAX retains the original full/partial guard layout. This is immutable during execution.
-        // Keep this instantiation/growth field after the access metadata so it
-        // does not displace the original scalar load/store policy operands.
+        // Maximum logical byte length for this owner. Growth and memtag never
+        // enter the guard, even when a caller supplies a larger maximum.
         ::std::size_t reservation_limit_bytes{::std::numeric_limits<::std::size_t>::max()};
 
         // Immutable owner index for cold software-fault diagnostics, matching
@@ -204,6 +192,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
         ::uwvm2::extension::memtag::shadow_storage memtag_shadow{};
         ::uwvm2::utils::allocator::resource::reservation<::uwvm2::utils::allocator::resource::pool::memory> allocation_charge{};
 
+
+        // Cold configuration and exact ownership extent, after all pre-existing hot fields.
+        mmap_reservation::bytes_type reservation_budget_bytes{mmap_reservation::maximum_bytes};
+        ::std::size_t mapped_reservation_bytes{};
+        bool allow_reservation_fallback{true};
+        bool use_planned_reservation{};
+        ::std::uint_least8_t reservation_adm_bits{};
+        bool reservation_tagged{}, reservation_manual{}, full_protection{};
+        ::std::size_t reservation_alias_count{};
+
+        ::std::unique_ptr<owner_metadata, ::uwvm2::utils::allocator::resource::initializer_object_deleter<owner_metadata>> metadata{};
 
         /// @brief This macro is used to control the behavior of the non-img compiler.
         inline static constexpr bool can_mmap{true};
@@ -223,91 +222,54 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
         inline static constexpr bool support_multi_thread{true};
 
         struct fallible_construction_t { explicit fallible_construction_t() = default; };
-        inline mmap_memory_t(fallible_construction_t) noexcept
+        explicit mmap_memory_t(fallible_construction_t) noexcept
+            : custom_page_size_log2{static_cast<unsigned>(::std::countr_zero(
+                  static_cast<::std::size_t>(::uwvm2::object::memory::wasm_page::default_wasm32_page_size)))},
+              metadata{::uwvm2::utils::allocator::resource::try_initializer_object<owner_metadata>(
+                  [](owner_metadata* raw) noexcept { return ::new(static_cast<void*>(raw)) owner_metadata{}; })}
         {
-            using atomic_alloc=::uwvm2::utils::allocator::fast_io_strict::native_strict_typed_global_allocator<::std::atomic_size_t>;
-            using mutex_alloc=::uwvm2::utils::allocator::fast_io_strict::native_strict_typed_global_allocator<::uwvm2::utils::mutex::mutex_t>;
-            this->memory_length_p=atomic_alloc::allocate(1u);
-            if(this->memory_length_p)::new(this->memory_length_p)::std::atomic_size_t{};
-            this->growing_mutex_p=mutex_alloc::allocate(1u);
-            if(this->growing_mutex_p)::new(this->growing_mutex_p)::uwvm2::utils::mutex::mutex_t{};
-            this->custom_page_size_log2=16u;this->status=mmap_memory_status_t::wasm32;
-            auto const [page,okay]=::uwvm2::object::memory::platform_page::get_platform_page_size();
-            this->require_dynamic_determination_memory_size_cached=!okay||page==0u||page>65536u;
-        }
-
-        /// @brief      Default constructor.
-        /// @note       The default page size is 65536 bytes.
-        inline constexpr mmap_memory_t() noexcept
-        {
-            this->memory_length_p = atomic_size_allcator_t::allocate(1uz);
-            ::new(this->memory_length_p)::std::atomic_size_t{};
-
-            this->growing_mutex_p = mutex_allcator_t::allocate(1uz);
-            ::new(this->growing_mutex_p)::uwvm2::utils::mutex::mutex_t{};
-
-            constexpr ::std::size_t default_wasm_page_size{static_cast<::std::size_t>(::uwvm2::object::memory::wasm_page::default_wasm32_page_size)};
-            constexpr unsigned default_wasm_page_size_log2{static_cast<unsigned>(::std::countr_zero(default_wasm_page_size))};
-            this->custom_page_size_log2 = default_wasm_page_size_log2;
-
-            this->status = mmap_memory_status_t::wasm32;
-
-            // storage page size
-            if UWVM_IF_NOT_CONSTEVAL
+            if(metadata)
             {
-                auto const [page_size, success]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
-                if(!success) [[unlikely]] { ::fast_io::fast_terminate(); }
-                if(page_size == 0uz) [[unlikely]] { ::fast_io::fast_terminate(); }
-
-                auto const custom_page_size{1uz << this->custom_page_size_log2};
-                this->require_dynamic_determination_memory_size_cached = custom_page_size < page_size;
+                memory_length_p = ::std::addressof(metadata->length);
+                growing_mutex_p = ::std::addressof(metadata->growing);
             }
+            auto const [page, known]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
+            require_dynamic_determination_memory_size_cached = !known || page == 0uz || (1uz << custom_page_size_log2) < page;
         }
 
-        inline constexpr mmap_memory_t(::std::size_t custom_page_size, mmap_memory_status_t memory_status) noexcept
+        mmap_memory_t() noexcept : mmap_memory_t(fallible_construction_t{})
         {
-            this->memory_length_p = atomic_size_allcator_t::allocate(1uz);
-            ::new(this->memory_length_p)::std::atomic_size_t{};
+            if(!metadata) [[unlikely]] { ::uwvm2::utils::allocator::resource::initializer_metadata_limit(); }
+        }
 
-            this->growing_mutex_p = mutex_allcator_t::allocate(1uz);
-            ::new(this->growing_mutex_p)::uwvm2::utils::mutex::mutex_t{};
-
-            // The same method as set_custom_page_size, but without adding a lock.
-
-            // Check if it is a power of 2
+        mmap_memory_t(::std::size_t custom_page_size, mmap_memory_status_t memory_status) noexcept : mmap_memory_t()
+        {
             if(!::std::has_single_bit(custom_page_size)) [[unlikely]] { ::fast_io::fast_terminate(); }
-
-            // Since there is only one pop, directly counting the number of zeros suffices to calculate log2
-            this->custom_page_size_log2 = ::std::countr_zero(custom_page_size);
-
-            this->status = memory_status;
-
-            if UWVM_IF_NOT_CONSTEVAL
-            {
-                auto const [page_size, success]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
-                if(!success) [[unlikely]] { ::fast_io::fast_terminate(); }
-                if(page_size == 0uz) [[unlikely]] { ::fast_io::fast_terminate(); }
-
-                this->require_dynamic_determination_memory_size_cached = custom_page_size < page_size;
-            }
+            custom_page_size_log2 = ::std::countr_zero(custom_page_size);
+            status = memory_status;
+            auto const [page, known]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
+            if(!known || page == 0uz) [[unlikely]] { ::fast_io::fast_terminate(); }
+            require_dynamic_determination_memory_size_cached = custom_page_size < page;
         }
 
         // Configure only after native initialization and before guest publication.
         [[nodiscard]] inline ::uwvm2::extension::memtag::storage_error enable_memtag(
-            ::uwvm2::extension::memtag::address_width width, bool shared) noexcept
+            ::uwvm2::extension::memtag::address_width width, bool shared, unsigned ignored_bits = 4u,
+            ::uwvm2::extension::memtag::owner_backend backend = ::uwvm2::extension::memtag::default_owner_backend,
+            ::std::optional<unsigned> saved_tag_start = {}) noexcept
         {
             namespace mt = ::uwvm2::extension::memtag;
             if(this->memory_begin == nullptr) { return mt::storage_error::invalid_configuration; }
             if(this->memory_length_p == nullptr ||
                (width == mt::address_width::i32) != (this->status == mmap_memory_status_t::wasm32))
             { return mt::storage_error::invalid_configuration; }
-            ::std::uint64_t maximum_bytes;
-            if constexpr(sizeof(::std::size_t) >= 8u)
-            { maximum_bytes = this->status == mmap_memory_status_t::wasm32 ? (::std::uint64_t{1u} << 32u) : (::std::uint64_t{1u} << 40u); }
-            else { maximum_bytes = ::std::uint64_t{1u} << 28u; }
-            if(maximum_bytes > this->reservation_limit_bytes) { maximum_bytes = this->reservation_limit_bytes; }
+            if constexpr(mmap_reservation::host_bits > 48u)
+            {
+                if(width == mt::address_width::i64 && static_cast<mmap_reservation::bytes_type>(this->mapped_reservation_bytes) >
+                    mmap_reservation::tagged_wasm64_span_limit) { return mt::storage_error::capacity_exceeded; }
+            }
             return this->memtag_shadow.enable(width, shared, mt::storage_backend::reserved,
-                this->memory_length_p->load(::std::memory_order_acquire), maximum_bytes);
+                this->memory_length_p->load(::std::memory_order_acquire), this->reservation_limit_bytes, ignored_bits, backend, saved_tag_start);
         }
 
         inline constexpr bool require_dynamic_determination_memory_size() const noexcept
@@ -320,349 +282,215 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
 
         inline constexpr bool is_full_page_protection() const noexcept
         {
-            if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
-            {
-                // 64bit platform
-                switch(this->status)
-                {
-                    case mmap_memory_status_t::wasm32:
-                    {
-                        // full protection
-                        return true;
-                    }
-                    case mmap_memory_status_t::wasm64:
-                    {
-                        // partial protection
-                        return false;
-                    }
-                    [[unlikely]] default:
-                    {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                        ::uwvm2::utils::debug::trap_and_inform_bug_pos();
-# endif
-                        ::std::unreachable();
-                    }
-                }
-            }
-            else if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t))
-            {
-                // 32bit platform
-                // both wasm64 and wasm32 are partial protection.
-                return false;
-            }
-            else
-            {
-                static_assert(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t), "mmap unsupported platform");
-            }
+            return this->full_protection;
         }
 
-        // Query the exact backend ceiling without reserving, committing or
-        // shifting a user-supplied page count. Startup configuration validates
-        // against this same bound before entering the low-level invariant guard.
+        [[nodiscard]] inline constexpr bool reservation_participates() const noexcept
+        { return mmap_reservation::host_bits < 64u || this->status == mmap_memory_status_t::wasm64 || this->reservation_adm_bits; }
+
+        [[nodiscard]] inline constexpr mmap_reservation::layout planned_layout(::std::size_t maximum_pages, ::std::size_t os_page,
+            mmap_reservation::bytes_type retry_cap = mmap_reservation::maximum_bytes) const noexcept
+        {
+            if(this->custom_page_size_log2 >= ::std::numeric_limits<::std::size_t>::digits) { return {}; }
+            auto cap{(::std::min)(this->reservation_budget_bytes, retry_cap)};
+            if(!this->use_planned_reservation)
+            {
+                // Standalone owners also share the process pool with all live generations.
+                auto const state{mmap_reservation::available_pool()};
+                if(!state.valid) { return {}; }
+                if(!state.remaining.full_address64) { cap = (::std::min)(cap, state.remaining.bytes); }
+            }
+            auto const data_quota{static_cast<mmap_reservation::bytes_type>(this->reservation_limit_bytes)};
+            auto const maximum_data_pages{this->reservation_manual ? maximum_pages :
+                (::std::min)(maximum_pages, this->reservation_limit_bytes >> this->custom_page_size_log2)};
+            auto layout{mmap_reservation::make_layout(mmap_reservation::host_bits, this->status == mmap_memory_status_t::wasm64,
+                cap, maximum_data_pages, ::std::size_t{1} << this->custom_page_size_log2, os_page, this->reservation_tagged,
+                this->reservation_adm_bits, 0u, this->reservation_manual ? &data_quota : nullptr)};
+            if(layout && retry_cap == mmap_reservation::maximum_bytes && this->use_planned_reservation)
+            {
+                if(this->reservation_budget_bytes > SIZE_MAX || this->reservation_budget_bytes % os_page) { return {}; }
+                layout.reserved = this->reservation_budget_bytes;
+            }
+            return layout;
+        }
+
         [[nodiscard]] inline constexpr ::std::size_t maximum_initial_page_count() const noexcept
         {
             if(this->custom_page_size_log2 >= ::std::numeric_limits<::std::size_t>::digits) { return 0uz; }
-            ::std::uint_least64_t bytes{max_partial_protection_wasm32_length};
-            if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
-            {
-                switch(this->status)
-                {
-                    case mmap_memory_status_t::wasm32: bytes = wasm32_full_protection_usable_u64; break;
-                    case mmap_memory_status_t::wasm64: bytes = max_partial_protection_wasm64_length; break;
-                    default: ::fast_io::fast_terminate(); // Internal owner-state corruption.
-                }
-            }
-            auto const pages{static_cast<::std::size_t>(bytes >> this->custom_page_size_log2)};
-            return ::std::min(pages, this->reservation_limit_bytes >> this->custom_page_size_log2);
+            if(this->reserved_begin != nullptr) { return this->reservation_limit_bytes >> this->custom_page_size_log2; }
+            auto const [page, success]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
+            return success ? static_cast<::std::size_t>(this->planned_layout(SIZE_MAX, page).data >> this->custom_page_size_log2) : 0uz;
         }
 
-        /// @brief      Initialize the memory.
-        /// @note       Maximum value checks are not provided; maximum value checks should be performed outside of memory management.
-        /// @note       You can use it after clear().
-        template<bool Fallible>
-        [[nodiscard]] inline constexpr bool initialize_pages(::std::size_t init_page_count,
-                                                 ::std::size_t declared_max_pages = ::std::numeric_limits<::std::size_t>::max(),
-                                                 ::std::size_t memory_index = 0uz) noexcept
+        enum class initialization_result
         {
-            if constexpr(Fallible)
+            initialized, invalid_state, invalid_capacity, memory_limit, reservation_limit, mapping_failure, registry_limit, handler_unavailable
+        };
+
+        [[nodiscard]] static constexpr char const* initialization_error(initialization_result error) noexcept
+        {
+            switch(error)
             {
-                if(memory_begin||reserved_begin||!memory_length_p||!growing_mutex_p||init_page_count>declared_max_pages)return false;
+                case initialization_result::invalid_state: return "uwvm: [error] initializer: invalid native linear-memory initialization state.\n";
+                case initialization_result::invalid_capacity: return "uwvm: [error] initializer: invalid linear memory reservation or insufficient data capacity.\n";
+                case initialization_result::memory_limit:
+                    return ::uwvm2::utils::allocator::resource::initializer_memory_limit_message;
+                case initialization_result::reservation_limit:
+                    return "uwvm: [error] initializer: live linear memory mappings exceed the configured process reservation pool or participant count.\n";
+                case initialization_result::mapping_failure:
+                    return ::uwvm2::utils::allocator::resource::initializer_memory_mapping_message;
+                case initialization_result::registry_limit:
+                    return "uwvm: [error] initializer: mmap fault registry allocation refused; check --wasm-set-resource-limit initializer metadata-single-bytes/metadata-live-bytes and available host memory.\n";
+                case initialization_result::handler_unavailable: return "uwvm: [error] initializer: cannot install the native mmap fault handler.\n";
+                case initialization_result::initialized: break;
             }
-            if constexpr(sizeof(::std::size_t) == sizeof(::std::uint_least32_t))
+            ::std::unreachable();
+        }
+
+        [[nodiscard]] inline constexpr initialization_result initialize_pages(::std::size_t init_page_count,
+            ::std::size_t declared_max_pages, ::std::size_t memory_index) noexcept
+        {
+            if(memory_begin || reserved_begin || !metadata || init_page_count > declared_max_pages) { return initialization_result::invalid_state; }
+            auto const [platform_page, known_page]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
+            auto layout{this->planned_layout(declared_max_pages, platform_page)};
+            if(!known_page || !layout || init_page_count > (layout.data >> this->custom_page_size_log2)) [[unlikely]]
             {
-                if(this->memory_begin == nullptr)
-                {
-                    auto const platform_max_pages{static_cast<::std::size_t>(max_partial_protection_wasm32_length >> this->custom_page_size_log2)};
-                    // The minimum is bounded by the existing partial-reservation ceiling before shifting.
-                    this->reservation_limit_bytes = ::std::min(declared_max_pages, platform_max_pages) << this->custom_page_size_log2;
-                    auto const [platform_page, success]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
-                    if(!success || platform_page == 0uz) [[unlikely]] { ::fast_io::fast_terminate(); }
-                    this->require_dynamic_determination_memory_size_cached =
-                        (1uz << this->custom_page_size_log2) < platform_page ||
-                        this->reservation_limit_bytes < max_partial_protection_wasm32_length;
-                }
+                return initialization_result::invalid_capacity;
             }
-            else if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
+            auto const custom_page_size{1uz << this->custom_page_size_log2};
+            auto const memory_length{init_page_count << this->custom_page_size_log2};
+            auto const committed_bytes{charged_memory_bytes(memory_length)};
+            if(memory_length > ::uwvm2::utils::allocator::resource::initializer_allocation_bytes ||
+               !this->allocation_charge.resize(committed_bytes))
             {
-                if(this->memory_begin == nullptr && this->status == mmap_memory_status_t::wasm64)
-                {
-                    // A smaller declared maximum cannot use the fixed 1 TiB
-                    // partial-guard escape threshold. Select software bounds
-                    // before translation; clamp before shifting to avoid overflow.
-                    auto const platform_max_pages{static_cast<::std::size_t>(max_partial_protection_wasm64_length >> this->custom_page_size_log2)};
-                    this->reservation_limit_bytes = ::std::min(declared_max_pages, platform_max_pages) << this->custom_page_size_log2;
-                    this->require_dynamic_determination_memory_size_cached =
-                        this->require_dynamic_determination_memory_size_cached ||
-                        this->reservation_limit_bytes < max_partial_protection_wasm64_length;
-                }
+                return initialization_result::memory_limit;
             }
-            // Memory32 on 64-bit hosts retains its full unsigned guard domain.
 
-            auto const max_init_page_count{this->maximum_initial_page_count()};
-
-            // Page Protection
-            if(init_page_count > max_init_page_count) [[unlikely]]
-            { if constexpr(Fallible)return false;else ::fast_io::fast_terminate(); }
-
-            if(this->memory_begin == nullptr) [[likely]]
+            auto reserve_native{[](::std::size_t bytes) noexcept -> ::std::byte*
             {
-                this->diagnostic_owner_memory_index = memory_index;
-                // UB will never appear; it has been preemptively checked.
-                auto const custom_page_size{1uz << this->custom_page_size_log2};
-
-                auto const memory_length{init_page_count << this->custom_page_size_log2};
-                if(memory_length > ::uwvm2::utils::allocator::resource::initializer_allocation_bytes ||
-                    !this->allocation_charge.resize(charged_memory_bytes(memory_length)))
-                {
-                    if constexpr(Fallible)return false;
-                    else ::uwvm2::utils::allocator::resource::initializer_memory_limit();
-                }
-
-                if(this->memory_length_p == nullptr) [[unlikely]] { ::fast_io::fast_terminate(); }
-
-                // Reserve max space
-
-                ::std::size_t max_protection_space;
-
-                if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
-                {
-                    // 64bit platform
-                    switch(this->status)
-                    {
-                        case mmap_memory_status_t::wasm32:
-                        {
-                            // full protection
-                            max_protection_space = max_full_protection_wasm32_length;
-                            break;
-                        }
-                        case mmap_memory_status_t::wasm64:
-                        {
-                            // partial protection
-                            max_protection_space = max_partial_protection_wasm64_length;
-                            break;
-                        }
-                        [[unlikely]] default:
-                        {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                            ::uwvm2::utils::debug::trap_and_inform_bug_pos();
-# endif
-                            ::std::unreachable();
-                        }
-                    }
-                }
-                else if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t))
-                {
-                    // 32bit platform
-                    // On 32-bit platforms, both wasm64 and wasm32 use 32-bit versions.
-                    // partial protection
-                    max_protection_space = max_partial_protection_wasm32_length;
-                }
-                else
-                {
-                    static_assert(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t), "mmap unsupported platform");
-                }
-
-                max_protection_space = ::std::min(max_protection_space, this->reservation_limit_bytes);
-
-                if(custom_page_size > ::std::numeric_limits<::std::size_t>::max() - max_protection_space) [[unlikely]] { ::fast_io::fast_terminate(); }
-
-                // Provides a 64-byte type protection mechanism (no foreseeable future type will exceed this size) to prevent custom page sizes (arbitrary
-                // sizes) from being smaller than the type size.
-                constexpr ::std::size_t max_type_size{mmap_guard_max_access_size};
-
-                // Does checking the size of custom_page cause subsequent calculations to overflow
-                // max_protection_space + max_type_size never overflow
-                auto const max_protection_space_plus_max_type_size{max_protection_space + max_type_size};
-                if(custom_page_size > ::std::numeric_limits<::std::size_t>::max() - max_protection_space_plus_max_type_size) [[unlikely]]
-                {
-                    ::fast_io::fast_terminate();
-                }
-
-                // Reserve the full guard domain first. Only ISA32 may fall back
-                // to a smaller stable reservation: translating that owner must
-                // then use explicit bounds rather than the fixed 256 MiB escape
-                // threshold. A small/zero memory must not consume a fixed large
-                // window when many instances share a 32-bit address space.
-                auto reserve_native{[](::std::size_t bytes) noexcept -> ::std::byte*
-                {
 # if defined(_WIN32) || defined(__CYGWIN__)
 #  if !defined(__CYGWIN__) && !defined(__WINE__) && !defined(__BIONIC__) && defined(_WIN32_WINDOWS)
-                    return reinterpret_cast<::std::byte*>(::fast_io::win32::VirtualAlloc(
-                        nullptr, bytes, 0x00002000u /*MEM_RESERVE*/, 0x01u /*PAGE_NOACCESS*/));
+                return reinterpret_cast<::std::byte*>(::fast_io::win32::VirtualAlloc(
+                    nullptr, bytes, 0x00002000u /*MEM_RESERVE*/, 0x01u /*PAGE_NOACCESS*/));
 #  else
-                    ::std::byte* address{};
-                    auto length{bytes};
-                    auto const result{::fast_io::win32::nt::nt_allocate_virtual_memory<false>(
-                        reinterpret_cast<void*>(-1), reinterpret_cast<void**>(::std::addressof(address)),
-                        0u, ::std::addressof(length), 0x00002000u, 0x01u)};
-                    return result ? nullptr : address;
+                ::std::byte* address{};
+                auto length{bytes};
+                auto const result{::fast_io::win32::nt::nt_allocate_virtual_memory<false>(
+                    reinterpret_cast<void*>(-1), reinterpret_cast<void**>(::std::addressof(address)),
+                    0u, ::std::addressof(length), 0x00002000u, 0x01u)};
+                return result ? nullptr : address;
 #  endif
 # else
-                    // Use the nonthrowing OS API, including exception-disabled
-                    // builds. Address-space exhaustion is a resource refusal,
-                    // not a broken VM invariant.
-                    constexpr auto flags{MAP_PRIVATE | MAP_ANONYMOUS
+                // Use the nonthrowing OS API, including exception-disabled
+                // builds. Address-space exhaustion is a resource refusal,
+                // not a broken VM invariant.
+                constexpr auto flags{MAP_PRIVATE | MAP_ANONYMOUS
 #  if defined(MAP_NORESERVE)
-                        | MAP_NORESERVE
+                    | MAP_NORESERVE
 #  endif
-                    };
+                };
 # if defined(__linux__)
-                    auto* address{::uwvm2::utils::allocator::sanitizer_mapping::reserve(bytes,flags)};
+                auto* address{::uwvm2::utils::allocator::sanitizer_mapping::reserve(bytes,flags)};
 # else
-                    auto* address{::mmap(nullptr, bytes, PROT_NONE, flags, -1, 0)};
+                auto* address{::mmap(nullptr, bytes, PROT_NONE, flags, -1, 0)};
 # endif
-                    return address == MAP_FAILED ? nullptr : static_cast<::std::byte*>(address);
+                return address == MAP_FAILED ? nullptr : static_cast<::std::byte*>(address);
 # endif
-                }};
-                for(;;)
+            }};
+            for(;;)
+            {
+                auto const bytes{static_cast<::std::size_t>(layout.reserved)};
+                bool const charged{mmap_reservation::acquire(bytes, this->reservation_participates())};
+                if(charged)
                 {
-                    auto const max_space{max_protection_space + max_type_size + custom_page_size};
-                    this->reserved_begin = reserve_native(max_space);
-                    if(this->reserved_begin != nullptr) { break; }
-                    if constexpr(sizeof(::std::size_t) == sizeof(::std::uint_least32_t))
+                    this->reserved_begin = reserve_native(bytes);
+                    if(this->reserved_begin != nullptr)
                     {
-                        if(max_protection_space > memory_length)
-                        {
-                            auto const smaller{(max_protection_space / 2uz) & ~(custom_page_size - 1uz)};
-                            max_protection_space = ::std::max(smaller, memory_length);
-                            this->reservation_limit_bytes = max_protection_space;
-                            this->require_dynamic_determination_memory_size_cached = true;
-                            continue;
-                        }
+                        this->mapped_reservation_bytes = bytes;
+                        auto const full{mmap_reservation::full_window(mmap_reservation::host_bits, this->status == mmap_memory_status_t::wasm64,
+                            this->reservation_adm_bits, custom_page_size, platform_page)};
+                        this->full_protection = !this->require_dynamic_determination_memory_size_cached && full && bytes >= full;
+                        break;
                     }
-                    if constexpr(Fallible){this->clear();return false;}
-                    else ::uwvm2::utils::allocator::resource::initializer_memory_mapping_failure();
+                    mmap_reservation::release(bytes, this->reservation_participates());
                 }
-
-                // The Wasm base starts at the reservation base for every layout. In full wasm32 mode, the unsigned
-                // widened address domain occupies the usable window plus the back guard, not a signed front window.
-                if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
+                // A 64-bit host can have less user virtual address space than
+                // the default pool. A plain memory64 owner can use a smaller
+                // partial window when the OS declines its automatic reservation.
+                bool const retry_automatic_memory64{charged && !this->reservation_manual && this->status == mmap_memory_status_t::wasm64};
+                if(this->allow_reservation_fallback && (mmap_reservation::host_bits < 64u || this->reservation_adm_bits || retry_automatic_memory64))
                 {
-                    if(this->status == mmap_memory_status_t::wasm32 && !this->require_dynamic_determination_memory_size())
+                    // A smaller guard can still cover the entire manual data quota.
+                    // An automatic quota can shrink to the initial page count.
+                    auto const range{mmap_reservation::layout_bounds(mmap_reservation::host_bits,
+                        this->status == mmap_memory_status_t::wasm64, init_page_count, declared_max_pages, custom_page_size,
+                        platform_page, this->reservation_manual ? &layout.data : nullptr, this->reservation_tagged, this->reservation_adm_bits)};
+                    if(range && layout.reserved > range.minimum_span)
                     {
-                        this->memory_begin = this->reserved_begin + static_cast<::std::size_t>(wasm32_full_protection_front_guard_u64);
-                    }
-                    else
-                    {
-                        this->memory_begin = this->reserved_begin;
-                    }
-                }
-                else
-                {
-                    this->memory_begin = this->reserved_begin;
-                }
-
-                // Register the reserved range so SIGSEGV/SIGBUS (or VEH) can be translated to a wasm memory fault report.
-                // init/clear/destroy are only called outside guest execution, so structural updates are safe here.
-                if UWVM_IF_NOT_CONSTEVAL
-                {
-                    auto const reserved_space_for_signal{get_acquire_reserved_space_ceil()};
-                    // [reserved_begin, reserved_begin + reserved_space_for_signal) is this instance's
-                    // complete page-rounded reservation. The end is one-past and is never dereferenced.
-                    // Report the owner's module memory index, including the import prefix. Imported
-                    // aliases retain their provider instance's ownership, just like the allocation.
-                    ::uwvm2::object::memory::signal::register_protected_segment(this->reserved_begin,
-                                                                                this->reserved_begin + reserved_space_for_signal,
-                                                                                this->memory_length_p,
-                                                                                memory_index);
-                }
-
-                // Set pages according to the initialized size. A zero-page Wasm memory is valid and already has its
-                // inaccessible reservation; Windows commit APIs reject a zero region size, and POSIX does not require
-                // mprotect(addr, 0, ...) to succeed, so there is deliberately no OS commit call in that case.
-                // The minimum allocation unit for mmap is a page. Even if you request a size smaller than a page, the kernel will ultimately manage and
-                // map the memory in page-sized units.
-                if(memory_length != 0uz)
-                {
-
-# if defined(_WIN32) || defined(__CYGWIN__)                                                          // Windows
-#  if !defined(__CYGWIN__) && !defined(__WINE__) && !defined(__BIONIC__) && defined(_WIN32_WINDOWS)  // WIN32
-                {
-                    auto const vamemory2{reinterpret_cast<::std::byte*>(
-                        ::fast_io::win32::VirtualAlloc(this->memory_begin, memory_length, 0x00001000u /*MEM_COMMIT*/, 0x04u /*PAGE_READWRITE*/))};
-                    if(vamemory2 == nullptr) [[unlikely]] { if constexpr(Fallible){this->clear();return false;}
-                    else ::uwvm2::utils::allocator::resource::initializer_memory_mapping_failure(); }
-                    if(vamemory2 != this->memory_begin) [[unlikely]] { ::fast_io::fast_terminate(); }
-                }
-#  else  // NT
-                {
-                    ::std::byte* vamemory2{this->memory_begin};
-                    ::std::size_t memory_length_tmp{memory_length};
-                    constexpr bool zw{false};
-                    auto const status{::fast_io::win32::nt::nt_allocate_virtual_memory<zw>(reinterpret_cast<void*>(-1),
-                                                                                           reinterpret_cast<void**>(::std::addressof(vamemory2)),
-                                                                                           0,
-                                                                                           ::std::addressof(memory_length_tmp),
-                                                                                           0x00001000u /*MEM_COMMIT*/,
-                                                                                           0x04u /*PAGE_READWRITE*/)};
-
-                    if(status) [[unlikely]] { if constexpr(Fallible){this->clear();return false;}
-                    else ::uwvm2::utils::allocator::resource::initializer_memory_mapping_failure(); }
-                    if(vamemory2 != this->memory_begin) [[unlikely]] { ::fast_io::fast_terminate(); }
-                }
-#  endif
-
-# elif !defined(__NEWLIB__) && !(defined(__MSDOS__) || defined(__DJGPP__)) && (!defined(__wasm__) || (defined(__wasi__) && defined(_WASI_EMULATED_MMAN))) &&   \
-     __has_include(<sys/mman.h>)  // POSIX
-                {
-
-                    // sys_mprotect may throw ::fast_io::error
-
-                    {
-                        // The length argument must be a multiple of the page size as returned by sysconf(_SC_PAGE_SIZE).
-                        // Since custom_page may appear, it must be aligned to the top here.
-
-                        auto const [page_size, success]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
-                        if(!success) [[unlikely]] { ::fast_io::fast_terminate(); }
-                        if(page_size == 0uz) [[unlikely]] { ::fast_io::fast_terminate(); }
-
-                        auto const page_size_minus_1{(page_size - 1uz)};
-                        if(memory_length > ::std::numeric_limits<::std::size_t>::max() - page_size_minus_1) [[unlikely]] { ::fast_io::fast_terminate(); }
-                        auto const memory_length_ceil{(memory_length + page_size_minus_1) & ~page_size_minus_1};
-
-                        if(::mprotect(this->memory_begin, memory_length_ceil, PROT_READ | PROT_WRITE) != 0) [[unlikely]]
-                        { if constexpr(Fallible){this->clear();return false;}
-                    else ::uwvm2::utils::allocator::resource::initializer_memory_mapping_failure(); }
+                        auto const smaller{(::std::max)(range.minimum_span, layout.reserved / 2u)};
+                        layout = this->planned_layout(declared_max_pages, platform_page, smaller);
+                        if(layout && init_page_count <= (layout.data >> this->custom_page_size_log2)) { continue; }
                     }
                 }
-# endif
-                }
-
-                // Publish initialized length only after pages are successfully committed
-# if defined(__linux__)
-                ::uwvm2::utils::allocator::sanitizer_mapping::accessible(this->memory_begin,memory_length);
-# endif
-                this->memory_length_p->store(memory_length, this->sequentially_consistent_size ? ::std::memory_order_seq_cst : ::std::memory_order_release);
+                this->clear_unregistered_mapping();
+                return charged ? initialization_result::mapping_failure : initialization_result::reservation_limit;
             }
-            return true;
+            this->memory_begin = this->reserved_begin;
+
+            // A zero-page owner only needs the inaccessible reservation. Windows
+            // rejects a zero commit size and POSIX need not accept mprotect(...,0,...).
+            if(memory_length != 0uz)
+            {
+                bool committed{};
+# if defined(_WIN32) || defined(__CYGWIN__)
+#  if !defined(__CYGWIN__) && !defined(__WINE__) && !defined(__BIONIC__) && defined(_WIN32_WINDOWS)
+                auto* address{::fast_io::win32::VirtualAlloc(this->memory_begin, memory_length, 0x00001000u /* MEM_COMMIT */, 0x04u /* PAGE_READWRITE */)};
+                committed = address != nullptr;
+#  else
+                auto* address{this->memory_begin};
+                auto length{memory_length};
+                committed = !::fast_io::win32::nt::nt_allocate_virtual_memory<false>(reinterpret_cast<void*>(-1),
+                    reinterpret_cast<void**>(::std::addressof(address)), 0, ::std::addressof(length), 0x00001000u, 0x04u);
+#  endif
+                if(committed && address != this->memory_begin) [[unlikely]] { ::fast_io::fast_terminate(); }
+# else
+                committed = ::mprotect(this->memory_begin, committed_bytes, PROT_READ | PROT_WRITE) == 0;
+# endif
+                if(!committed) [[unlikely]] { this->clear_unregistered_mapping(); return initialization_result::mapping_failure; }
+            }
+
+            // The OS reservation is still private. Only publish it to fault readers
+            // once its first commit succeeded. Imports never register another interval.
+            namespace faults = ::uwvm2::object::memory::signal;
+            auto const registration{faults::try_register_protected_segment(
+                reserved_begin, reserved_begin + mapped_reservation_bytes, memory_length_p, memory_index)};
+            if(registration != faults::registration_result::registered) [[unlikely]]
+            {
+                this->clear_unregistered_mapping();
+                if(registration == faults::registration_result::metadata_refused) { return initialization_result::registry_limit; }
+                if(registration == faults::registration_result::handler_unavailable) { return initialization_result::handler_unavailable; }
+                ::fast_io::fast_terminate();
+            }
+# if defined(__linux__)
+            ::uwvm2::utils::allocator::sanitizer_mapping::accessible(this->memory_begin,memory_length);
+# endif
+            this->diagnostic_owner_memory_index = memory_index;
+            this->reservation_limit_bytes = static_cast<::std::size_t>(layout.data);
+            this->require_dynamic_determination_memory_size_cached = custom_page_size < platform_page;
+            this->memory_length_p->store(memory_length, this->sequentially_consistent_size ? ::std::memory_order_seq_cst : ::std::memory_order_release);
+            return initialization_result::initialized;
         }
 
         inline constexpr void init_by_page_count(::std::size_t pages,
             ::std::size_t maximum=::std::numeric_limits<::std::size_t>::max(),::std::size_t index=0u) noexcept
-        { static_cast<void>(initialize_pages<false>(pages,maximum,index)); }
+        {
+            if(memory_begin != nullptr) { return; }
+            auto const result{initialize_pages(pages, maximum, index)};
+            if(result != initialization_result::initialized) { ::uwvm2::utils::allocator::resource::reject_allocation(initialization_error(result)); }
+        }
         [[nodiscard]] inline constexpr bool try_init_by_page_count(::std::size_t pages,
             ::std::size_t maximum,::std::size_t index) noexcept
-        { return initialize_pages<true>(pages,maximum,index); }
+        { return initialize_pages(pages, maximum, index) == initialization_result::initialized; }
 
         /// @brief      Grow the memory.
         /// @param      max_limit_memory_length     This maximum value is derived from the maximum memory limit.
@@ -709,53 +537,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
             // Beyond the boundaries of the VMA (adjacent virtual address space), protection is not automatically enforced; these regions are simply “unmapped.”
             // These unmapped areas remain as potentially available address space. Subsequent mmap operations may automatically allocate memory within these
             // spaces. Failing to impose such restrictions during memory expansion risks corrupting memory allocated to other parts of the program.
-            ::std::size_t max_page_memory_length;  // No initlization is required
-
-            if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
-            {
-                // 64bit platform
-                switch(this->status)
-                {
-                    case mmap_memory_status_t::wasm32:
-                    {
-                        // In full protection mode, the maximum memory allocation permitted is half of the full protection size.
-                        // max_full_protection_wasm32_length_half == (u64)u32max + 1ui64
-                        constexpr auto max_full_protection_wasm32_length_half{max_full_protection_wasm32_length / 2u};
-
-                        max_page_memory_length = static_cast<::std::size_t>(max_full_protection_wasm32_length_half);
-                        break;
-                    }
-                    case mmap_memory_status_t::wasm64:
-                    {
-                        // partial protection. No need to provide double protection, as static checks are in place.
-                        max_page_memory_length = static_cast<::std::size_t>(max_partial_protection_wasm64_length);
-                        break;
-                    }
-                    [[unlikely]] default:
-                    {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                        ::uwvm2::utils::debug::trap_and_inform_bug_pos();
-# endif
-                        ::std::unreachable();
-                    }
-                }
-            }
-            else if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t))
-            {
-                // 32bit platform
-                // On 32-bit platforms, both wasm64 and wasm32 use 32-bit versions.
-                // partial protection. No need to provide double protection, as static checks are in place.
-                max_page_memory_length = static_cast<::std::size_t>(max_partial_protection_wasm32_length);
-            }
-            else
-            {
-                static_assert(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t), "mmap unsupported platform");
-            }
-
-            // Never commit beyond this instance's actual reserved usable prefix. This also covers
-            // callers supplying a larger grow limit than the maximum used at instantiation.
-            max_page_memory_length = ::std::min(max_page_memory_length, this->reservation_limit_bytes);
-            max_limit_memory_length = ::std::min(max_limit_memory_length, max_page_memory_length);
+            max_limit_memory_length = (::std::min)(max_limit_memory_length, this->reservation_limit_bytes);
 
             // start checking
             if(max_limit_memory_length < current_length) [[unlikely]] { return false; }
@@ -769,7 +551,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
                 allocation_change{this->allocation_charge, charged_memory_bytes(grow_final_memory_length)};
             if(!allocation_change) { return false; }
 
-            if(this->memtag_shadow.enabled() && this->memtag_shadow.prepare_growth(grow_final_memory_length) !=
+            if(this->memtag_shadow.ignored_bits() && this->memtag_shadow.prepare_growth(grow_final_memory_length) !=
                ::uwvm2::extension::memtag::storage_error::none) [[unlikely]] { return false; }
 
             // Set pages according to the initialized size
@@ -902,47 +684,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
             auto const current_length{this->memory_length_p->load(this->sequentially_consistent_size ? ::std::memory_order_seq_cst : ::std::memory_order_relaxed)};
             if(old_page_size_out != nullptr) [[likely]] { *old_page_size_out = current_length >> this->custom_page_size_log2; }
 
-            ::std::size_t max_page_memory_length;  // No initlization is required
-
-            if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
-            {
-                // 64bit platform
-                switch(this->status)
-                {
-                    case mmap_memory_status_t::wasm32:
-                    {
-                        constexpr auto max_full_protection_wasm32_length_half{max_full_protection_wasm32_length / 2u};
-                        max_page_memory_length = static_cast<::std::size_t>(max_full_protection_wasm32_length_half);
-                        break;
-                    }
-                    case mmap_memory_status_t::wasm64:
-                    {
-                        max_page_memory_length = static_cast<::std::size_t>(max_partial_protection_wasm64_length);
-                        break;
-                    }
-                    [[unlikely]] default:
-                    {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                        ::uwvm2::utils::debug::trap_and_inform_bug_pos();
-# endif
-                        ::std::unreachable();
-                    }
-                }
-            }
-            else if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t))
-            {
-                // 32bit platform
-                max_page_memory_length = static_cast<::std::size_t>(max_partial_protection_wasm32_length);
-            }
-            else
-            {
-                static_assert(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t), "mmap unsupported platform");
-            }
-
-            // Never commit beyond this instance's actual reserved usable prefix. This also covers
-            // callers supplying a larger grow limit than the maximum used at instantiation.
-            max_page_memory_length = ::std::min(max_page_memory_length, this->reservation_limit_bytes);
-            max_limit_memory_length = ::std::min(max_limit_memory_length, max_page_memory_length);
+            max_limit_memory_length = (::std::min)(max_limit_memory_length, this->reservation_limit_bytes);
 
             if(max_limit_memory_length < current_length) [[unlikely]]
             {
@@ -959,7 +701,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
                 allocation_change{this->allocation_charge, charged_memory_bytes(grow_final_memory_length)};
             if(!allocation_change) { return false; }
 
-            if(this->memtag_shadow.enabled() && this->memtag_shadow.prepare_growth(grow_final_memory_length) !=
+            if(this->memtag_shadow.ignored_bits() && this->memtag_shadow.prepare_growth(grow_final_memory_length) !=
                ::uwvm2::extension::memtag::storage_error::none) [[unlikely]] { return false; }
 
 # if defined(_WIN32) || defined(__CYGWIN__)  // windows
@@ -1130,9 +872,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
             this->custom_page_size_log2 = other.custom_page_size_log2;
             this->require_dynamic_determination_memory_size_cached = other.require_dynamic_determination_memory_size_cached;
             this->reservation_limit_bytes = other.reservation_limit_bytes;
+            this->reservation_budget_bytes = other.reservation_budget_bytes;
+            this->allow_reservation_fallback = other.allow_reservation_fallback;
+            this->use_planned_reservation = other.use_planned_reservation;
+            this->reservation_adm_bits = other.reservation_adm_bits;
+            this->reservation_tagged = other.reservation_tagged;
+            this->reservation_manual = other.reservation_manual;
+            this->reservation_alias_count = other.reservation_alias_count;
+            this->full_protection = ::std::exchange(other.full_protection, false);
+            this->mapped_reservation_bytes = ::std::exchange(other.mapped_reservation_bytes, 0uz);
             this->diagnostic_owner_memory_index = other.diagnostic_owner_memory_index;
             this->memtag_shadow = ::std::move(other.memtag_shadow);
             this->allocation_charge = ::std::move(other.allocation_charge);
+            this->metadata = ::std::move(other.metadata);
             this->sequentially_consistent_size = other.sequentially_consistent_size;
             this->status = other.status;
             this->growing_mutex_p = other.growing_mutex_p;
@@ -1164,9 +916,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
             this->custom_page_size_log2 = other.custom_page_size_log2;
             this->require_dynamic_determination_memory_size_cached = other.require_dynamic_determination_memory_size_cached;
             this->reservation_limit_bytes = other.reservation_limit_bytes;
+            this->reservation_budget_bytes = other.reservation_budget_bytes;
+            this->allow_reservation_fallback = other.allow_reservation_fallback;
+            this->use_planned_reservation = other.use_planned_reservation;
+            this->reservation_adm_bits = other.reservation_adm_bits;
+            this->reservation_tagged = other.reservation_tagged;
+            this->reservation_manual = other.reservation_manual;
+            this->reservation_alias_count = other.reservation_alias_count;
+            this->full_protection = ::std::exchange(other.full_protection, false);
+            this->mapped_reservation_bytes = ::std::exchange(other.mapped_reservation_bytes, 0uz);
             this->diagnostic_owner_memory_index = other.diagnostic_owner_memory_index;
             this->memtag_shadow = ::std::move(other.memtag_shadow);
             this->allocation_charge = ::std::move(other.allocation_charge);
+            this->metadata = ::std::move(other.metadata);
             this->sequentially_consistent_size = other.sequentially_consistent_size;
             this->status = other.status;
             this->growing_mutex_p = other.growing_mutex_p;
@@ -1186,90 +948,32 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
             return *this;
         }
 
-        inline constexpr ::std::size_t get_acquire_reserved_space() const noexcept
+        [[nodiscard]] inline constexpr ::std::size_t get_acquire_reserved_space() const noexcept { return this->mapped_reservation_bytes; }
+        [[nodiscard]] inline constexpr ::std::size_t get_acquire_reserved_space_ceil() const noexcept { return this->mapped_reservation_bytes; }
+        // Every start below this exclusive limit is covered for a scalar access of up to 64 bytes.
+        [[nodiscard]] inline constexpr ::std::size_t partial_guard_limit_bytes() const noexcept
         {
-            // UB will never appear; it has been preemptively checked.
-            auto const custom_page_size{1uz << this->custom_page_size_log2};
-
-            // Reserve max space
-            ::std::size_t max_protection_space;
-
-            if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
-            {
-                // 64bit platform
-                switch(this->status)
-                {
-                    case mmap_memory_status_t::wasm32:
-                    {
-                        // full protection
-                        max_protection_space = max_full_protection_wasm32_length;
-                        break;
-                    }
-                    case mmap_memory_status_t::wasm64:
-                    {
-                        // partial protection
-                        max_protection_space = max_partial_protection_wasm64_length;
-                        break;
-                    }
-                    [[unlikely]] default:
-                    {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                        ::uwvm2::utils::debug::trap_and_inform_bug_pos();
-# endif
-                        ::std::unreachable();
-                    }
-                }
-            }
-            else if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t))
-            {
-                // 32bit platform
-                // On 32-bit platforms, both wasm64 and wasm32 use 32-bit versions.
-                // partial protection
-                max_protection_space = max_partial_protection_wasm32_length;
-            }
-            else
-            {
-                static_assert(sizeof(::std::size_t) >= sizeof(::std::uint_least32_t), "mmap unsupported platform");
-            }
-
-            max_protection_space = ::std::min(max_protection_space, this->reservation_limit_bytes);
-
-            // Provides a 64-byte type protection mechanism (no foreseeable future type will exceed this size) to prevent custom page sizes (arbitrary
-            // sizes) from being smaller than the type size.
-            constexpr ::std::size_t max_type_size{mmap_guard_max_access_size};
-
-            // | max_protection_space | custom_page_size | max_type_size | ... align to platform page size ... |
-            // This section does not check for overflow because it was already checked during initialization.
-            auto const max_space{max_protection_space + custom_page_size + max_type_size};
-
-            // The content retrieved here is not aligned with the platform page. To obtain the reserved space, simply align the platform page upward.
-            return max_space;
-        }
-
-        inline constexpr ::std::size_t get_acquire_reserved_space_ceil() const noexcept
-        {
-            ::std::size_t reserved_space{get_acquire_reserved_space()};
-            if UWVM_IF_NOT_CONSTEVAL
-            {
-                auto const [page_size, success]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
-                if(!success || page_size == 0uz) [[unlikely]] { ::fast_io::fast_terminate(); }
-                else
-                {
-                    auto const page_size_minus_1{page_size - 1uz};
-                    if(reserved_space <= ::std::numeric_limits<::std::size_t>::max() - page_size_minus_1) [[likely]]
-                    {
-                        reserved_space = (reserved_space + page_size_minus_1) & ~page_size_minus_1;
-                    }
-                }
-            }
-            return reserved_space;
+            return this->mapped_reservation_bytes >= mmap_guard_max_access_size ?
+                this->mapped_reservation_bytes - mmap_guard_max_access_size + 1uz : 0uz;
         }
 
         /// @brief      Clear the memory.
         /// @note       Simply clearing the memory without altering the page size.
-        /// @note       This function is designed to be lock-free and cannot be executed during WASM execution (multi-threaded). It can only be done after the
-        ///             WASM execution.
+        /// @note       Call after guest accesses to this memory have finished. Unregistering the mapping
+        ///             waits for outstanding signal readers before releasing the shadow and virtual address range.
         inline constexpr void clear() noexcept
+        {
+            if(reserved_begin != nullptr)
+            {
+                // A fault reader may hold the old length, tag shadow, or native base.
+                ::uwvm2::object::memory::signal::unregister_protected_segment(reserved_begin, reserved_begin + mapped_reservation_bytes);
+                if(!reservation_manual) { reservation_limit_bytes = SIZE_MAX; }
+            }
+            clear_unregistered_mapping();
+        }
+
+    private:
+        inline constexpr void clear_unregistered_mapping() noexcept
         {
             this->memtag_shadow.reset();
             this->diagnostic_owner_memory_index = 0uz;
@@ -1287,7 +991,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
             }
 
             auto const acquire_reserved_space_ceil{get_acquire_reserved_space_ceil()};
-            ::uwvm2::object::memory::signal::unregister_protected_segment(this->reserved_begin, this->reserved_begin + acquire_reserved_space_ceil);
 
 # if defined(_WIN32) || defined(__CYGWIN__)                                                          // windows
 #  if !defined(__CYGWIN__) && !defined(__WINE__) && !defined(__BIONIC__) && defined(_WIN32_WINDOWS)  // win32
@@ -1323,6 +1026,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
             }
 # endif
 
+            mmap_reservation::release(::std::exchange(this->mapped_reservation_bytes, 0uz), this->reservation_participates());
+            this->full_protection = false;
             this->reserved_begin = nullptr;
             this->memory_begin = nullptr;
 
@@ -1333,150 +1038,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::object::memory::linear
 
             // This can only be used after the WASM execution has completed, so use relaxed instead of acquired.
             this->memory_length_p->store(0uz, ::std::memory_order_relaxed);
-                this->allocation_charge.reset();
+            this->allocation_charge.reset();
         }
 
-        /// @brief      Clear the memory and destroy all flag.
-        /// @note       After calling this, you must reinitialize it according to the initialization process.
-        /// @note       This function is designed to be lock-free and cannot be executed during WASM execution (multi-threaded). It can only be done after the
-        ///             WASM execution.
+    public:
         inline constexpr void clear_destroy() noexcept
         {
-            this->memtag_shadow.reset();
-            // clear_destroy can be called at any time, so nullptr is not prohibited.
-
-            // Only discuss the recovery of already allocated funds.
-
-            // This can only be used after the WASM execution has completed, so use relaxed instead of acquired.
-            // UB will never appear; it has been preemptively checked.
-
-            if(this->reserved_begin != nullptr) [[likely]]
-            {
-                auto const acquire_reserved_space_ceil{get_acquire_reserved_space_ceil()};
-                ::uwvm2::object::memory::signal::unregister_protected_segment(this->reserved_begin, this->reserved_begin + acquire_reserved_space_ceil);
-
-# if defined(_WIN32) || defined(__CYGWIN__)                                                          // windows
-#  if !defined(__CYGWIN__) && !defined(__WINE__) && !defined(__BIONIC__) && defined(_WIN32_WINDOWS)  // win32
-                {
-                    if(!::fast_io::win32::VirtualFree(this->reserved_begin, 0u, 0x00008000u /*MEM_RELEASE*/)) [[unlikely]] { ::fast_io::fast_terminate(); }
-                }
-#  else  // nt
-                {
-                    ::std::byte* vfmemory{this->reserved_begin};
-                    ::std::size_t free_type{0uz};
-
-                    constexpr bool zw{false};
-                    if(::fast_io::win32::nt::nt_free_virtual_memory<zw>(reinterpret_cast<void*>(-1),
-                                                                        reinterpret_cast<void**>(::std::addressof(vfmemory)),
-                                                                        ::std::addressof(free_type),
-                                                                        0x00008000u /*MEM_RELEASE*/)) [[unlikely]]
-                    {
-                        ::fast_io::fast_terminate();
-                    }
-                }
-#  endif
-# elif !defined(__NEWLIB__) && !(defined(__MSDOS__) || defined(__DJGPP__)) && (!defined(__wasm__) || (defined(__wasi__) && defined(_WASI_EMULATED_MMAN))) &&   \
-     __has_include(<sys/mman.h>)  // posix
-                {
-                    // The length argument must be a multiple of the page size as returned by sysconf(_SC_PAGE_SIZE).
-                    // Since custom_page may appear, it must be aligned to the top here.
-
-                    auto const [page_size, success]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
-                    if(!success) [[unlikely]] { ::fast_io::fast_terminate(); }
-
-                    // fast_io::details::sys_munmap_nothrow is noexcept, manually throws exceptions.
-                    if(::fast_io::details::sys_munmap_nothrow(this->reserved_begin, acquire_reserved_space_ceil)) [[unlikely]] { ::fast_io::fast_terminate(); }
-                }
-# endif
-            }
-            else
-            {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                if(this->memory_begin != nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
-# endif
-            }
-
-            if(this->memory_length_p != nullptr) [[likely]] { ::std::destroy_at(this->memory_length_p); }
-            atomic_size_allcator_t::deallocate_n(this->memory_length_p, 1uz);  // dealloc includes built-in nullptr checking
-
-            if(this->growing_mutex_p != nullptr) [[likely]] { ::std::destroy_at(this->growing_mutex_p); }
-            mutex_allcator_t::deallocate_n(this->growing_mutex_p, 1uz);  // dealloc includes built-in nullptr checking
-
-            this->reserved_begin = nullptr;
-            this->memory_begin = nullptr;
-            this->memory_length_p = nullptr;
-            this->custom_page_size_log2 = 0u;
-            this->require_dynamic_determination_memory_size_cached = false;
-            this->reservation_limit_bytes = ::std::numeric_limits<::std::size_t>::max();
-            this->diagnostic_owner_memory_index = 0uz;
-            this->status = mmap_memory_status_t{};
-            this->growing_mutex_p = nullptr;
+            clear();
+            metadata.reset();
+            memory_length_p = nullptr;
+            growing_mutex_p = nullptr;
+            custom_page_size_log2 = 0u;
+            require_dynamic_determination_memory_size_cached = false;
+            reservation_limit_bytes = ::std::numeric_limits<::std::size_t>::max();
+            status = mmap_memory_status_t{};
         }
 
-        /// @note       This function is designed to be lock-free and cannot be executed during WASM execution (multi-threaded). It can only be done after the
-        ///             WASM execution.
-        inline constexpr ~mmap_memory_t()
-        {
-            // clear_destroy can be called at any time, so nullptr is not prohibited.
-            // UB will never appear; it has been preemptively checked.
-
-            // Only discuss the recovery of already allocated funds.
-
-            if(this->reserved_begin != nullptr) [[likely]]
-            {
-                auto const acquire_reserved_space_ceil{get_acquire_reserved_space_ceil()};
-                ::uwvm2::object::memory::signal::unregister_protected_segment(this->reserved_begin, this->reserved_begin + acquire_reserved_space_ceil);
-
-# if defined(_WIN32) || defined(__CYGWIN__)                                                          // windows
-#  if !defined(__CYGWIN__) && !defined(__WINE__) && !defined(__BIONIC__) && defined(_WIN32_WINDOWS)  // win32
-                {
-                    if(!::fast_io::win32::VirtualFree(this->reserved_begin, 0u, 0x00008000u /*MEM_RELEASE*/)) [[unlikely]] { ::fast_io::fast_terminate(); }
-                }
-#  else  // nt
-                {
-                    ::std::byte* vfmemory{this->reserved_begin};
-                    ::std::size_t free_type{0uz};
-
-                    constexpr bool zw{false};
-                    if(::fast_io::win32::nt::nt_free_virtual_memory<zw>(reinterpret_cast<void*>(-1),
-                                                                        reinterpret_cast<void**>(::std::addressof(vfmemory)),
-                                                                        ::std::addressof(free_type),
-                                                                        0x00008000u /*MEM_RELEASE*/)) [[unlikely]]
-                    {
-                        ::fast_io::fast_terminate();
-                    }
-                }
-#  endif
-# elif !defined(__NEWLIB__) && !(defined(__MSDOS__) || defined(__DJGPP__)) && (!defined(__wasm__) || (defined(__wasi__) && defined(_WASI_EMULATED_MMAN))) &&   \
-     __has_include(<sys/mman.h>)  // posix
-                {
-                    // The length argument must be a multiple of the page size as returned by sysconf(_SC_PAGE_SIZE).
-                    // Since custom_page may appear, it must be aligned to the top here.
-
-                    auto const [page_size, success]{::uwvm2::object::memory::platform_page::get_platform_page_size()};
-                    if(!success) [[unlikely]] { ::fast_io::fast_terminate(); }
-                    if(page_size == 0uz) [[unlikely]] { ::fast_io::fast_terminate(); }
-
-                    // fast_io::details::sys_munmap_nothrow is noexcept, manually throws exceptions.
-                    if(::fast_io::details::sys_munmap_nothrow(this->reserved_begin, acquire_reserved_space_ceil)) [[unlikely]] { ::fast_io::fast_terminate(); }
-                }
-# endif
-            }
-            else
-            {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                if(this->memory_begin != nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
-# endif
-            }
-
-            if(this->memory_length_p != nullptr) [[likely]] { ::std::destroy_at(this->memory_length_p); }
-            atomic_size_allcator_t::deallocate_n(this->memory_length_p, 1uz);  // dealloc includes built-in nullptr checking
-
-            if(this->growing_mutex_p != nullptr) [[likely]] { ::std::destroy_at(this->growing_mutex_p); }
-            mutex_allcator_t::deallocate_n(this->growing_mutex_p, 1uz);  // dealloc includes built-in nullptr checking
-
-            // multiple call to destructor is undefined behavior, so never set to default value
-        }
+        inline constexpr ~mmap_memory_t() { clear(); }
     };
 
 #endif

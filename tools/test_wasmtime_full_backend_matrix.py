@@ -126,6 +126,66 @@ class WasiPointerAlignmentTrapTests(unittest.TestCase):
         self.assertEqual(matrix.classify(1, False, "", "unaligned i32.load at address 1"), "exit:1")
 
 
+class Core3AndThreadsTrapCanonicalizationTests(unittest.TestCase):
+    def test_current_uwvm_crash_reasons_match_wasmtime_trap_classes(self) -> None:
+        pairs = (
+            (
+                "trap:memory-oob",
+                "uwvm: [crash] execution\n  Reason: memory access out of bounds\n  Exit status: 121\n",
+                "wasm trap: out of bounds memory access",
+            ),
+            (
+                "trap:indirect-oob",
+                "uwvm: [crash] execution\n  Reason: call_indirect: table index out of bounds\n  Exit status: 121\n",
+                "wasm trap: undefined element: out of bounds table access",
+            ),
+            (
+                "trap:indirect-oob",
+                "uwvm: [crash] execution\n  Reason: table access out of bounds\n  Exit status: 121\n",
+                "wasm trap: undefined element: out of bounds table access",
+            ),
+            (
+                "trap:indirect-type",
+                "uwvm: [crash] execution\n  Reason: call_indirect: signature mismatch\n  Exit status: 121\n",
+                "wasm trap: indirect call type mismatch",
+            ),
+            (
+                "trap:array-oob",
+                "uwvm: [crash] execution\n  Reason: array access out of bounds\n  Exit status: 121\n",
+                "wasm trap: out of bounds array access",
+            ),
+            (
+                "trap:null-ref",
+                "uwvm: [crash] execution\n  Reason: null reference\n  Exit status: 121\n",
+                "wasm trap: null reference",
+            ),
+            (
+                "trap:cast-failure",
+                "uwvm: [crash] execution\n  Reason: reference cast failed: value does not match target heap type\n  Exit status: 121\n",
+                "wasm trap: cast failure",
+            ),
+            (
+                "trap:unaligned-atomic",
+                "uwvm: [crash] execution\n  Reason: unaligned atomic memory access\n  Exit status: 121\n",
+                "wasm trap: unaligned atomic",
+            ),
+            (
+                "trap:atomic-wait-non-shared",
+                "uwvm: [crash] execution\n  Reason: atomic wait on non-shared memory\n  Exit status: 121\n",
+                "wasm trap: atomic wait on non-shared memory",
+            ),
+            (
+                "trap:uncaught-exception",
+                "uwvm: [crash] execution\n  Reason: tag: uncatched wasm exception\n  Exit status: 121\n",
+                "uncaught wasm exception",
+            ),
+        )
+        for expected, uwvm_stderr, wasmtime_stderr in pairs:
+            with self.subTest(expected=expected, uwvm_stderr=uwvm_stderr):
+                self.assertEqual(matrix.classify(121, False, "", uwvm_stderr), expected)
+                self.assertEqual(matrix.classify(1, False, "", wasmtime_stderr), expected)
+
+
 class RawStdoutComparisonTests(unittest.TestCase):
     def test_all_matching_outcomes_still_require_matching_stdout_bytes(self) -> None:
         for outcome in ("ok", "exit:7", "trap:unreachable", "timeout"):
@@ -486,16 +546,16 @@ class ReleaseGateMainTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, 2)
             return stderr.getvalue()
 
-    def test_feature_override_rejects_runtime_argument_injection(self) -> None:
+    def test_baseline_override_requires_a_profile(self) -> None:
         for injected in ("--mode", "--run", "-Rint", "-Raot"):
             with self.subTest(injected=injected):
-                stderr = self.parser_error(f"--uwvm-feature-arg={injected}")
+                stderr = self.parser_error(f"--uwvm-baseline={injected}")
                 self.assertIn("invalid choice", stderr)
 
-    def test_feature_override_accepts_only_one_known_switch(self) -> None:
+    def test_baseline_override_accepts_only_one_profile(self) -> None:
         stderr = self.parser_error(
-            "--uwvm-feature-arg=--wasm-feature-mvp",
-            "--uwvm-feature-arg=--wasm-feature-wasm2",
+            "--uwvm-baseline=mvp",
+            "--uwvm-baseline=wasm2",
         )
         self.assertIn("at most once", stderr)
 

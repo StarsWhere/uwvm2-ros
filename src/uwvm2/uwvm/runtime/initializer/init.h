@@ -26,6 +26,7 @@
  ****************************************/
 
 #pragma once
+#include <uwvm2/object/memory/linear/mmap_reservation.h>
 #include <uwvm2/utils/container/shared.h>
 #include <uwvm2/utils/control/wasithread.h>
 
@@ -34,6 +35,7 @@
 # include <atomic>
 # include <array>
 # include <span>
+# include <string_view>
 # include <vector>
 # include <cstddef>
 # include <cstdlib>
@@ -42,6 +44,7 @@
 # include <concepts>
 # include <limits>
 # include <memory>
+# include <optional>
 # include <utility>
 // macro
 # include <uwvm2/utils/macro/push_macros.h>
@@ -66,6 +69,7 @@
 # include <uwvm2/parser/wasm/standard/wasm1p1/features/impl.h>
 # include <uwvm2/parser/wasm/standard/wasm2/features/impl.h>
 # include <uwvm2/parser/wasm/standard/wasm3/type/impl.h>
+# include <uwvm2/validation/standard/wasm3/address_limits.h>
 # include <uwvm2/validation/standard/wasm3/constant_expression.h>
 # include <uwvm2/validation/standard/wasm3/reference_policy.h>
 # include <uwvm2/validation/standard/wasm3/value_immediate.h>
@@ -74,13 +78,16 @@
 # include <uwvm2/object/impl.h>
 # include <uwvm2/uwvm/io/impl.h>
 # include <uwvm2/uwvm/utils/ansies/impl.h>
+# include <uwvm2/uwvm/utils/depend/impl.h>
 # include <uwvm2/uwvm/imported/wasi/wasip1/storage/impl.h>
 # include <uwvm2/uwvm/wasm/impl.h>
 # include <uwvm2/uwvm/runtime/storage/impl.h>
 # include <uwvm2/uwvm/runtime/runtime_mode/impl.h>
 # include <uwvm2/uwvm/runtime/validator/validate.h>
 # include <uwvm2/extension/memtag/globals.h>
+# include <uwvm2/extension/adm/types.h>
 # include <uwvm2/extension/memtag/checkpoint.h>
+# include <uwvm2/runtime/checkpoint/memory_layout.h>
 # include <uwvm2/extension/memtag/debug_view.h>
 # include <uwvm2/runtime/memtag/bridge.h>
 # include <uwvm2/runtime/memtag/static_allocation.h>
@@ -96,7 +103,7 @@
 
 UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 {
-    extern "C++" { class restoration_context; class ThreadedChildWorld; }
+    extern "C++" { class restoration_context; class ThreadedChildWorld; class ThreadedMainActiveSegments; }
 }
 
 UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
@@ -111,6 +118,94 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         [[noreturn]] inline void exit_invalid_runtime_configuration() noexcept
         {
             ::uwvm2::uwvm::io::fast_exit(::uwvm2::uwvm::io::diagnostic_exit_status::invalid_option);
+        }
+
+        [[nodiscard]] inline constexpr ::std::size_t initializer_backing_limit(
+            ::uwvm2::uwvm::wasm::type::module_initializer_limits const& policy) noexcept
+        {
+            return (::std::min)(policy.allocation_bytes, ::uwvm2::utils::allocator::resource::initializer_allocation_bytes);
+        }
+
+        template <initialization_purpose Purpose>
+        [[noreturn]] inline void initializer_metadata_failure() noexcept(Purpose == initialization_purpose::ordinary)
+        {
+#ifdef UWVM_CPP_EXCEPTIONS
+            if constexpr(Purpose != initialization_purpose::ordinary) { throw ::std::bad_alloc{}; }
+#endif
+            ::uwvm2::utils::allocator::resource::initializer_metadata_limit();
+        }
+
+        template <initialization_purpose Purpose>
+        [[noreturn]] inline void initializer_gc_allocation_failure(bool auxiliary) noexcept(Purpose == initialization_purpose::ordinary)
+        {
+#ifdef UWVM_CPP_EXCEPTIONS
+            if constexpr(Purpose != initialization_purpose::ordinary) { throw ::std::bad_alloc{}; }
+#endif
+            if(auxiliary)
+            {
+                ::uwvm2::utils::allocator::resource::reject_allocation(
+                    "uwvm: [error] initializer: GC metadata or reference root allocation refused; check --wasm-set-resource-limit runtime auxiliary-single-bytes/auxiliary-live-bytes and available host memory.\n");
+            }
+            ::uwvm2::utils::allocator::resource::reject_allocation(
+                "uwvm: [error] initializer: GC constant-expression allocation refused; check --wasm-set-resource-limit runtime gc-single-bytes/gc-live-bytes and available host memory.\n");
+        }
+
+        template <initialization_purpose Purpose>
+        [[nodiscard]] inline constexpr bool initializer_gc_succeeded(::uwvm2::uwvm::runtime::storage::gc_object_status status,
+            bool auxiliary = true) noexcept(Purpose == initialization_purpose::ordinary)
+        {
+            using gc_status = ::uwvm2::uwvm::runtime::storage::gc_object_status;
+            if(status == gc_status::ok) [[likely]] { return true; }
+            if constexpr(Purpose != initialization_purpose::ordinary)
+            {
+                if(::uwvm2::utils::allocator::resource::recoverable_parser_allocations::comparison_refused())
+                { initializer_metadata_failure<Purpose>(); }
+            }
+            if(status == gc_status::out_of_memory || status == gc_status::size_overflow)
+            { initializer_gc_allocation_failure<Purpose>(auxiliary); }
+            return false;
+        }
+
+        // allocate_shared rebinds this allocator to the actual object/control block.
+        // It stays charged while an imported identity or a weak reference survives.
+        template<initialization_purpose Purpose, typename T, typename... Args>
+        [[nodiscard]] inline ::std::shared_ptr<T> make_initializer_shared(Args&&... args) noexcept(Purpose == initialization_purpose::ordinary)
+        {
+#ifdef UWVM_CPP_EXCEPTIONS
+            try
+#endif
+            {
+                return ::std::allocate_shared<T>(::uwvm2::utils::container::initializer_std_allocator<::std::remove_cv_t<T>>{},
+                    ::std::forward<Args>(args)...);
+            }
+#ifdef UWVM_CPP_EXCEPTIONS
+            catch(::std::bad_alloc const&) { initializer_metadata_failure<Purpose>(); }
+#endif
+        }
+
+        template <initialization_purpose Purpose, typename T>
+        inline constexpr void reserve_initializer_records(initialization_context<Purpose>& world,
+            ::uwvm2::utils::container::initializer_vector<T>& records, ::std::size_t count) noexcept(Purpose == initialization_purpose::ordinary)
+        {
+            auto charge = [&](::std::size_t bytes) noexcept
+            {
+                if constexpr(Purpose == initialization_purpose::threaded_child) { return world.charge_metadata(bytes); }
+                else { return true; }
+            };
+            if(!::uwvm2::utils::container::try_reserve_initializer_vector(records, count, charge)) [[unlikely]]
+            { initializer_metadata_failure<Purpose>(); }
+        }
+
+        template <initialization_purpose Purpose, typename T>
+        inline constexpr void grow_initializer_records(initialization_context<Purpose>& world,
+            ::uwvm2::utils::container::initializer_vector<T>& records) noexcept(Purpose == initialization_purpose::ordinary)
+        {
+            auto const count{records.size()};
+            if(count < records.capacity()) { return; }
+            constexpr auto maximum{static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()) / sizeof(T)};
+            if(count == maximum) [[unlikely]] { initializer_metadata_failure<Purpose>(); }
+            auto const next{count == 0uz ? 1uz : (count > maximum - count ? maximum : count + count)};
+            reserve_initializer_records(world, records, next);
         }
 
         template <typename... Args>
@@ -266,13 +361,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 case feature_kind::nontrapping_float_to_int: return u8"nontrapping-float-to-int";
                 case feature_kind::simd: return u8"simd";
                 case feature_kind::threads: return u8"threads";
-                case feature_kind::memory64: return u8"--wasm-feature-enable-memory64";
-                case feature_kind::table64: return u8"--wasm-feature-enable-table64";
-                case feature_kind::function_references: return u8"--wasm-feature-enable-function-references";
-                case feature_kind::gc: return u8"--wasm-feature-enable-gc";
-                case feature_kind::exceptions: return u8"--wasm-feature-enable-exceptions";
-                case feature_kind::extended_const: return u8"--wasm-feature-enable-extended-const";
-                case feature_kind::table_initializer: return u8"--wasm-feature-enable-table-initializer";
+                case feature_kind::memory64: return u8"parser.memory64 on";
+                case feature_kind::table64: return u8"parser.table64 on";
+                case feature_kind::function_references: return u8"parser.function-references on";
+                case feature_kind::gc: return u8"parser.gc on";
+                case feature_kind::exceptions: return u8"parser.exceptions on";
+                case feature_kind::extended_const: return u8"parser.extended-const on";
+                case feature_kind::table_initializer: return u8"parser.table-initializer on";
                 [[unlikely]] default: return u8"unknown";
             }
         }
@@ -525,7 +620,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_LT_RED),
                         u8"[fatal] ",
                         ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_WHITE),
-                        u8"initializer: ", subject, u8" requires --wasm-feature-enable-extended-const.\n\n",
+                        u8"initializer: ", subject, u8" requires parser.extended-const on.\n\n",
                         ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL));
                     ::uwvm2::uwvm::io::fast_exit(::uwvm2::uwvm::io::diagnostic_exit_status::invalid_module);
                 }
@@ -740,7 +835,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     {.memory64 = memorysec.requires_memory64, .table64 = tablesec.requires_table64,
                      .shared = memorysec.requires_threads,
                      .multi_memory = ::uwvm2::validation::standard::wasm3::core3_has_multiple_declarations(
-                         importsec.importdesc.index_unchecked(2uz).size(), memorysec.memories.size())})};
+                         importsec.importdesc.index_unchecked(2uz).size(), memorysec.memories.size()),
+                     .adm = memorysec.requires_adm, .memtag = memorysec.requires_memtag, .custom_pages = memorysec.requires_custom_pages},
+                    !wasm1p1_para.disable_adm_extension, !wasm1p1_para.disable_memtag_extension, !wasm1p1_para.disable_custom_page_sizes)};
                 if(address_requirement.required) [[unlikely]]
                 {
                     ::uwvm2::utils::container::u8string_view const subject{
@@ -838,7 +935,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_LT_RED),
                             u8"[fatal] ",
                             ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_WHITE),
-                            u8"initializer: table initializer requires --wasm-feature-enable-table-initializer.\n\n",
+                            u8"initializer: table initializer requires parser.table-initializer on.\n\n",
                             ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL));
                         ::uwvm2::uwvm::io::fast_exit(::uwvm2::uwvm::io::diagnostic_exit_status::invalid_module);
                     }
@@ -1053,9 +1150,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
 
         template <initialization_purpose Purpose>
-        inline constexpr void check_reserve_limit_in_context(initialization_context<Purpose>& world, ::uwvm2::utils::container::u8string_view reserve_name, ::std::size_t requested, ::std::size_t limit) noexcept
+        inline constexpr void check_reserve_limit_in_context(initialization_context<Purpose>& world, ::uwvm2::utils::container::u8string_view reserve_name, ::std::size_t requested, ::std::size_t limit) noexcept(Purpose == initialization_purpose::ordinary)
         {
-            if(requested > limit) [[unlikely]] { fatal_reserve_limit_exceeded_in_context(world, reserve_name, requested, limit); }
+            if(requested > limit) [[unlikely]]
+            {
+                if constexpr(Purpose == initialization_purpose::ordinary) { fatal_reserve_limit_exceeded_in_context(world, reserve_name, requested, limit); }
+                else { initializer_metadata_failure<Purpose>(); }
+            }
         }
 
         inline constexpr void check_reserve_limit(::uwvm2::utils::container::u8string_view reserve_name, ::std::size_t requested, ::std::size_t limit) noexcept
@@ -1422,20 +1523,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         };
 
         [[nodiscard]] inline constexpr auto resolve_configured_local_defined_memory_limit(configured_runtime_memory_limits_t const* override_limits,
-                                                                                          ::std::size_t local_memory_index) noexcept
+                                                                                          ::std::size_t local_memory_index,
+                                                                                          ::std::optional<runtime_memory_limits_t> const& module_pages = {}) noexcept
             -> resolved_configured_local_defined_memory_limit_t
         {
-            if(override_limits == nullptr) [[likely]] { return {}; }
-
-            if(auto const it{override_limits->local_defined_memory_limits.find(local_memory_index)}; it != override_limits->local_defined_memory_limits.cend())
-                [[likely]]
+            if(override_limits)
             {
-                return {::std::addressof(it->second), false};
+                auto const* pages{::uwvm2::uwvm::wasm::storage::find_configured_local_defined_memory_limit(*override_limits, local_memory_index)};
+                if(pages) { return {pages, pages == ::std::addressof(override_limits->all_limits)}; }
             }
-
-            if(override_limits->apply_to_all_memories) [[likely]] { return {::std::addressof(override_limits->all_limits), true}; }
-
-            return {};
+            return {module_pages ? ::std::addressof(*module_pages) : nullptr, true};
         }
 
         template <initialization_purpose Purpose>
@@ -2048,13 +2145,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
 
         template <initialization_purpose Purpose>
-        inline void ensure_wasm1_local_defined_global_initialized_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t& g) noexcept;
+        inline void ensure_wasm1_local_defined_global_initialized_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t& g) noexcept(Purpose == initialization_purpose::ordinary);
         inline void ensure_wasm1_local_defined_global_initialized(::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t& g) noexcept;
 
         template <initialization_purpose Purpose>
-        inline constexpr void try_resolve_wasm1_imported_global_value_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::imported_global_storage_t const* imported_global_ptr,
-                                                                      ::uwvm2::object::global::wasm_global_storage_t const*& out,
-                                                                      ::uwvm2::object::global::wasm_global_storage_t& local_imported_scratch) noexcept
+        inline constexpr void try_resolve_wasm1_imported_global_value_in_context(initialization_context<Purpose>& world,
+            ::uwvm2::uwvm::runtime::storage::imported_global_storage_t const* imported_global_ptr,
+            ::uwvm2::object::global::wasm_global_storage_t const*& out, ::uwvm2::object::global::wasm_global_storage_t& local_imported_scratch,
+            ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t** pending = nullptr) noexcept(Purpose == initialization_purpose::ordinary)
         {
             using imported_global_ptr_t = ::uwvm2::uwvm::runtime::storage::imported_global_storage_t const*;
             using global_link_kind = ::uwvm2::uwvm::runtime::storage::imported_global_storage_t::imported_global_link_kind;
@@ -2260,8 +2358,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     ::fast_io::fast_terminate();
                 }
 
-                ensure_wasm1_local_defined_global_initialized_in_context(world, *def);
-
+                if(def->init_state != ::uwvm2::uwvm::runtime::storage::wasm_global_init_state::initialized)
+                {
+                    if(pending != nullptr)
+                    {
+                        *pending = def;
+                        return;
+                    }
+                    ensure_wasm1_local_defined_global_initialized_in_context(world, *def);
+                }
                 out = ::std::addressof(def->global);
                 return;
             }
@@ -2328,12 +2433,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             }
         }
 
-        // Evaluate only parser-validated Core 3.0 constant expressions, after imports have been linked.
-        // Host/global values remain typed; arithmetic never touches guest pointers or native call frames.
+        struct constant_expression_cursor
+        {
+            ::std::size_t next_opcode{};
+            ::uwvm2::utils::container::initializer_vector<::uwvm2::object::global::wasm_global_storage_t> operands{};
+        };
+
+        // Return an unresolved definition at the current global.get, preserving the evaluated prefix.
+        // This matters for host reads and GC instructions that must execute exactly once.
         template <initialization_purpose Purpose>
-        [[nodiscard]] inline constexpr ::uwvm2::object::global::wasm_global_storage_t evaluate_wasm3_constant_expression_in_context(initialization_context<Purpose>& world,
-            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
-            ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept
+        [[nodiscard]] inline constexpr ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t*
+            resume_constant_expression(initialization_context<Purpose>& world,
+                ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
+                ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt, constant_expression_cursor& cursor,
+                ::uwvm2::object::global::wasm_global_storage_t& result_value) noexcept(Purpose == initialization_purpose::ordinary)
         {
             using value = ::uwvm2::object::global::wasm_global_storage_t;
             using kind = ::uwvm2::object::global::global_type;
@@ -2341,7 +2454,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             using slot = ::uwvm2::uwvm::runtime::storage::gc_object_value;
             using reference = ::uwvm2::uwvm::runtime::storage::gc_reference;
             using gc_status = ::uwvm2::uwvm::runtime::storage::gc_object_status;
-            ::uwvm2::utils::container::vector<value> stack{};
+            auto& stack{cursor.operands};
             auto const pop{[&]() noexcept -> value
             {
                 if(stack.empty()) [[unlikely]] { ::fast_io::fast_terminate(); }
@@ -2383,8 +2496,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 result.storage.ref = ref;
                 return result;
             }};
-            for(auto const& op: expr.opcodes)
+            for(; cursor.next_opcode != expr.opcodes.size(); ++cursor.next_opcode)
             {
+                auto const& op{expr.opcodes.index_unchecked(cursor.next_opcode)};
                 auto const opcode{static_cast<::std::uint_least8_t>(op.opcode)};
                 auto const width{::uwvm2::validation::standard::wasm3::constant_integer_width(opcode)};
                 if(width != 0u)
@@ -2447,6 +2561,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         auto const type_index{immediate.typeidx};
                         reference result{};
                         gc_status status{gc_status::invalid_value};
+                        // Conversions allocate reference leases or external bridges. Constructors
+                        // report when an embedded reference needed auxiliary backing of its own.
+                        bool auxiliary_refused{immediate.subopcode == 26u || immediate.subopcode == 27u};
                         switch(immediate.subopcode)
                         {
                             case 28u:
@@ -2465,11 +2582,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                                 ::std::size_t count{};
                                 if(!store->field_count(type_index, count) || count > stack.size()) [[unlikely]]
                                 { ::fast_io::fast_terminate(); }
-                                ::uwvm2::utils::container::vector<slot> inputs{};
+                                ::uwvm2::utils::container::initializer_vector<slot> inputs{};
+                                reserve_initializer_records(world, inputs, count);
                                 inputs.resize(count);
                                 for(::std::size_t i{count}; i != 0uz; --i)
                                 { inputs.index_unchecked(i - 1uz) = to_slot(pop()); }
-                                status = store->struct_new(type_index, inputs.data(), count, result);
+                                status = store->struct_new(type_index, inputs.data(), count, result, &auxiliary_refused);
                                 break;
                             }
                             case 1u: status = store->struct_new_default(type_index, result); break;
@@ -2477,7 +2595,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             {
                                 auto const length{pop_i32()};
                                 auto const input{to_slot(pop())};
-                                status = store->array_new(type_index, input, length, result);
+                                status = store->array_new(type_index, input, length, result, &auxiliary_refused);
                                 break;
                             }
                             case 7u: status = store->array_new_default(type_index, pop_i32(), result); break;
@@ -2485,57 +2603,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             {
                                 auto const count{static_cast<::std::size_t>(immediate.count)};
                                 if(count > stack.size()) [[unlikely]] { ::fast_io::fast_terminate(); }
-                                ::uwvm2::utils::container::vector<slot> inputs{};
+                                ::uwvm2::utils::container::initializer_vector<slot> inputs{};
+                                reserve_initializer_records(world, inputs, count);
                                 inputs.resize(count);
                                 for(::std::size_t i{count}; i != 0uz; --i)
                                 { inputs.index_unchecked(i - 1uz) = to_slot(pop()); }
-                                status = store->array_new_fixed(type_index, inputs.data(), count, result);
+                                status = store->array_new_fixed(type_index, inputs.data(), count, result, &auxiliary_refused);
                                 break;
                             }
                             case 26u: status = store->any_convert_extern(pop_ref(), result); break;
                             case 27u: status = store->extern_convert_any(pop_ref(), result); break;
                             [[unlikely]] default: ::fast_io::fast_terminate();
                         }
-                        if(status != gc_status::ok) [[unlikely]]
-                        {
-                            // A validated Guest can request an array that does not fit in native
-                            // address space or available memory. This is an instantiation resource
-                            // failure, not a broken evaluator/store invariant. Keep all other GC
-                            // statuses fatal: validation has already proved types and operands.
-                            if(status != gc_status::out_of_memory && status != gc_status::size_overflow)
-                            { ::fast_io::fast_terminate(); }
-                            // Restore constructs only a skeleton and installs saved values; the
-                            // threaded preflight admits no allocating constant expressions. Neither
-                            // private preparation path may publish a process-wide Guest crash here.
-                            if constexpr(Purpose != initialization_purpose::ordinary)
-                            { ::fast_io::fast_terminate(); }
-                            else
-                            {
-                                ::std::uint64_t module_index{};
-                                bool found{};
-                                for(auto const& [name, module] : world.modules())
-                                {
-                                    if(::std::addressof(module) == ::std::addressof(curr_rt))
-                                    {
-                                        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
-                                            u8"uwvm: [fatal] GC constant-expression allocation failed in module ", name,
-                                            u8"; GC opcode=", immediate.subopcode, u8", type=", type_index,
-                                            u8". The failed allocation published no value.");
-                                        found = true;
-                                        break;
-                                    }
-                                    ++module_index;
-                                }
-                                namespace crash = ::uwvm2::runtime::diagnostic::crash;
-                                crash::report(crash::category::execution,
-                                    status == gc_status::size_overflow ?
-                                        "GC constant-expression allocation size overflow" :
-                                        "GC constant-expression allocation failed: host resource budget or out of memory",
-                                    0u, found ? module_index : UINT64_MAX);
-                                crash::pause_process();
-                                crash::finish_unhandled_fault();
-                            }
-                        }
+                        if(!initializer_gc_succeeded<Purpose>(status, auxiliary_refused)) [[unlikely]]
+                        { ::fast_io::fast_terminate(); }
                         next = make_ref(result);
                         break;
                     }
@@ -2549,9 +2630,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         {
                             // [imported globals ... idx ... count) is a checked live vector.
                             //                       ^^ addressof selects a record, without pointer arithmetic.
+                            ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t* pending{};
                             try_resolve_wasm1_imported_global_value_in_context(world,
-                                ::std::addressof(curr_rt.imported_global_vec_storage.index_unchecked(idx)), resolved, scratch);
-                            // Resolver either produces a live record/scratch address or fails; check before dereference.
+                                ::std::addressof(curr_rt.imported_global_vec_storage.index_unchecked(idx)), resolved, scratch, &pending);
+                            if(pending != nullptr) { return pending; }
                             if(resolved == nullptr || resolved->is_mutable) [[unlikely]] { ::fast_io::fast_terminate(); }
                             next = *resolved;
                         }
@@ -2560,7 +2642,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             auto const local_idx{idx - imported_count};
                             if(local_idx >= curr_rt.local_defined_global_vec_storage.size()) [[unlikely]] { ::fast_io::fast_terminate(); }
                             auto& local{curr_rt.local_defined_global_vec_storage.index_unchecked(local_idx)};
-                            ensure_wasm1_local_defined_global_initialized_in_context(world, local);
+                            if(local.init_state != ::uwvm2::uwvm::runtime::storage::wasm_global_init_state::initialized)
+                            { return ::std::addressof(local); }
                             if(local.global.is_mutable) [[unlikely]] { ::fast_io::fast_terminate(); }
                             next = local.global;
                         }
@@ -2568,10 +2651,90 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     }
                     default: ::fast_io::fast_terminate();
                 }
-                stack.push_back(next);
+                grow_initializer_records(world, stack);
+                stack.push_back_unchecked(next);
             }
             if(stack.size() != 1uz) [[unlikely]] { ::fast_io::fast_terminate(); }
-            return stack.front_unchecked();
+            result_value = stack.front_unchecked();
+            return nullptr;
+        }
+
+        [[noreturn]] inline void report_global_initialization_cycle() noexcept
+        {
+            ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
+                                ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL_AND_SET_WHITE),
+                                u8"uwvm: ",
+                                ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_LT_RED),
+                                u8"[fatal] ",
+                                ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_WHITE),
+                                u8"initializer: Global initialization encountered a circular dependency.\n\n",
+                                ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL));
+            ::fast_io::fast_terminate();
+        }
+
+        template <initialization_purpose Purpose = initialization_purpose::ordinary>
+        inline void retain_wasm1_local_global_reference(::uwvm2::object::global::wasm_global_storage_t const& global) noexcept(Purpose == initialization_purpose::ordinary);
+
+        template <initialization_purpose Purpose>
+        [[nodiscard]] inline constexpr ::uwvm2::object::global::wasm_global_storage_t evaluate_wasm3_constant_expression_in_context(
+            initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
+            ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& module) noexcept(Purpose == initialization_purpose::ordinary)
+        {
+            using state = ::uwvm2::uwvm::runtime::storage::wasm_global_init_state;
+            using definition = ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t;
+            struct frame
+            {
+                definition* owner{};
+                constant_expression_cursor cursor{};
+            };
+            struct pending_definitions
+            {
+                ::uwvm2::utils::container::initializer_vector<frame> frames{};
+                constexpr ~pending_definitions()
+                {
+                    // A private worker can refuse a later frame. It must leave each unfinished definition retryable.
+                    for(auto& item: frames) { item.owner->init_state = state::uninitialized; }
+                }
+            } pending{};
+            constant_expression_cursor root{};
+            auto const max_depth{::uwvm2::uwvm::utils::depend::recursion_depth_limit};
+
+            for(;;)
+            {
+                auto* const top{pending.frames.empty() ? nullptr : ::std::addressof(pending.frames.back_unchecked())};
+                ::uwvm2::object::global::wasm_global_storage_t value{};
+                auto* const dependency{top == nullptr ? resume_constant_expression(world, expr, module, root, value) :
+                    resume_constant_expression(world, top->owner->local_global_type_ptr->expr, *top->owner->owner_module_rt_ptr, top->cursor, value)};
+                if(dependency != nullptr)
+                {
+                    if(dependency->init_state == state::initializing) [[unlikely]] { report_global_initialization_cycle(); }
+                    if(dependency->init_state != state::uninitialized || dependency->local_global_type_ptr == nullptr ||
+                       dependency->owner_module_rt_ptr == nullptr) [[unlikely]] { ::fast_io::fast_terminate(); }
+                    if(max_depth != 0uz && pending.frames.size() >= max_depth) [[unlikely]]
+                    {
+#ifdef UWVM_CPP_EXCEPTIONS
+                        if constexpr(Purpose != initialization_purpose::ordinary) { throw ::std::bad_alloc{}; }
+#endif
+                        ::uwvm2::utils::allocator::resource::reject_allocation(
+                            "uwvm: [error] initializer: global dependency depth exceeds --wasm-depend-recursion-limit.\n");
+                    }
+                    grow_initializer_records(world, pending.frames);
+                    pending.frames.emplace_back_unchecked(dependency);
+                    dependency->init_state = state::initializing;
+                    continue;
+                }
+
+                if(top == nullptr) { return value; }
+                auto& global{top->owner->global};
+                if(value.kind != global.kind ||
+                   (value.kind == ::uwvm2::object::global::global_type::wasm_ref &&
+                    value.storage.ref.kind == ::uwvm2::object::global::wasm_ref_kind::wasm_func)) [[unlikely]] { ::fast_io::fast_terminate(); }
+                value.ref_lease_store = global.ref_lease_store;
+                retain_wasm1_local_global_reference<Purpose>(value);
+                global.storage = value.storage;
+                top->owner->init_state = state::initialized;
+                pending.frames.pop_back_unchecked();
+            }
         }
 
         [[nodiscard]] inline constexpr ::uwvm2::object::global::wasm_global_storage_t evaluate_wasm3_constant_expression(
@@ -2615,7 +2778,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         template <initialization_purpose Purpose>
         inline constexpr ::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t
             eval_wasm1p1_ref_const_expr_as_funcref_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
-                                                   ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept
+                                                   ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept(Purpose == initialization_purpose::ordinary)
         {
             if(expr.opcodes.size() != 1uz)
             {
@@ -2682,7 +2845,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         template <initialization_purpose Purpose>
         inline constexpr void*
             eval_wasm1p1_ref_const_expr_as_externref_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
-                                                     ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept
+                                                     ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept(Purpose == initialization_purpose::ordinary)
         {
             if(expr.opcodes.size() != 1uz)
             {
@@ -2748,7 +2911,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         template <initialization_purpose Purpose>
         inline constexpr void*
             eval_wasm3_ref_const_expr_as_exnref_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
-                                                ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept
+                                                ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept(Purpose == initialization_purpose::ordinary)
         {
             if(expr.opcodes.size() != 1uz)
             {
@@ -2812,7 +2975,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         // Imported references must be linked and canonical before filling a table. Evaluate exactly once, including
         // a zero-sized table, then broadcast the reference; active element segments overwrite this initial value later.
         template <initialization_purpose Purpose>
-        inline constexpr void initialize_wasm3_table_expressions_after_linking_in_context(initialization_context<Purpose>& world) noexcept
+        inline constexpr void initialize_wasm3_table_expressions_after_linking_in_context(initialization_context<Purpose>& world) noexcept(Purpose == initialization_purpose::ordinary)
         {
             using family = ::uwvm2::uwvm::runtime::storage::runtime_table_reference_family;
             using element_kind = ::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_type_t;
@@ -2837,9 +3000,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         // An imported global may supply a bridge whose source module unloads independently.
                         // The receiving table must own a root before its slots publish the reference.
                         if(!table.elems.empty() &&
-                           ::uwvm2::uwvm::runtime::storage::retain_runtime_table_extern_payload(
-                               ::std::addressof(table), value.storage.extern_ptr) !=
-                               ::uwvm2::uwvm::runtime::storage::gc_object_status::ok) [[unlikely]]
+                           !initializer_gc_succeeded<Purpose>(::uwvm2::uwvm::runtime::storage::retain_runtime_table_extern_payload(
+                               ::std::addressof(table), value.storage.extern_ptr))) [[unlikely]]
                         { ::fast_io::fast_terminate(); }
                     }
                     else if(reference_family == family::exception)
@@ -2847,9 +3009,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         value.storage.extern_ptr = eval_wasm3_ref_const_expr_as_exnref_in_context(world, *table.initializer_expr, curr_rt);
                         value.type = element_kind::exn_ref;
                         if(!table.elems.empty() &&
-                           ::uwvm2::uwvm::runtime::storage::retain_runtime_table_exn_payload(
-                               ::std::addressof(table), value.storage.extern_ptr) !=
-                               ::uwvm2::uwvm::runtime::storage::gc_object_status::ok) [[unlikely]]
+                           !initializer_gc_succeeded<Purpose>(::uwvm2::uwvm::runtime::storage::retain_runtime_table_exn_payload(
+                               ::std::addressof(table), value.storage.extern_ptr))) [[unlikely]]
                         { ::fast_io::fast_terminate(); }
                     }
                     else if(reference_family == family::gc)
@@ -2859,9 +3020,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         { ::fast_io::fast_terminate(); }
                         value = ::uwvm2::uwvm::runtime::storage::runtime_table_slot_from_gc_reference(evaluated.storage.ref);
                         if(!table.elems.empty() &&
-                           ::uwvm2::uwvm::runtime::storage::retain_runtime_table_reference(
-                               ::std::addressof(table), evaluated.storage.ref) !=
-                               ::uwvm2::uwvm::runtime::storage::gc_object_status::ok) [[unlikely]]
+                           !initializer_gc_succeeded<Purpose>(::uwvm2::uwvm::runtime::storage::retain_runtime_table_reference(
+                               ::std::addressof(table), evaluated.storage.ref))) [[unlikely]]
                         { ::fast_io::fast_terminate(); }
                     }
                     else [[unlikely]] { ::fast_io::fast_terminate(); }
@@ -2876,34 +3036,43 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             initialize_wasm3_table_expressions_after_linking_in_context(world);
         }
 
+        struct element_expression_counts
+        {
+            ::std::size_t functions{}, opaque{}, gc{}, total{};
+            [[nodiscard]] constexpr bool add(::uwvm2::uwvm::runtime::storage::runtime_table_reference_family kind,
+                                             ::std::size_t count, ::std::size_t limit) noexcept
+            {
+                if(total > limit || count > limit - total) { return false; }
+                using family = ::uwvm2::uwvm::runtime::storage::runtime_table_reference_family;
+                auto& owner{kind == family::function ? functions : (kind == family::gc ? gc : opaque)};
+                owner += count;
+                total += count;
+                return true;
+            }
+        };
+
         template <initialization_purpose Purpose>
-        inline constexpr void materialize_wasm1p1_element_expr_payloads_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept
+        inline constexpr void materialize_wasm1p1_element_expr_payloads_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept(Purpose == initialization_purpose::ordinary)
         {
             using family = ::uwvm2::uwvm::runtime::storage::runtime_table_reference_family;
-            ::std::size_t total_funcref_expr_count{};
-            ::std::size_t total_externref_expr_count{};
-            ::std::size_t total_gc_ref_expr_count{};
-            for(auto const& elem_seg: curr_rt.local_defined_element_vec_storage)
+            element_expression_counts counts{};
+            for(auto const& elem_seg : curr_rt.local_defined_element_vec_storage)
             {
-                if(elem_seg.element_type_ptr == nullptr || ::uwvm2::uwvm::runtime::storage::wasm_element_segment_is_dropped(elem_seg.element)) [[unlikely]] { continue; }
-                auto const curr_expr_count{elem_seg.element_type_ptr->storage.segment.vec_expr.size()};
-                auto const reference_family{::uwvm2::uwvm::runtime::storage::runtime_element_family(elem_seg, curr_rt)};
-                auto& total_count{reference_family == family::function ? total_funcref_expr_count :
-                                  ((reference_family == family::external || reference_family == family::exception) ?
-                                   total_externref_expr_count : total_gc_ref_expr_count)};
-                if(curr_expr_count > ::std::numeric_limits<::std::size_t>::max() - total_count) [[unlikely]] { ::fast_io::fast_terminate(); }
-                total_count += curr_expr_count;
+                if(elem_seg.element_type_ptr == nullptr || ::uwvm2::uwvm::runtime::storage::wasm_element_segment_is_dropped(elem_seg.element)) { continue; }
+                auto const count{elem_seg.element_type_ptr->storage.segment.vec_expr.size()};
+                if(!counts.add(::uwvm2::uwvm::runtime::storage::runtime_element_family(elem_seg, curr_rt), count,
+                               world.limits().max_element_expressions)) [[unlikely]] { initializer_metadata_failure<Purpose>(); }
             }
 
             auto& owned_funcref_storage{curr_rt.element_expr_funcref_vec_storage};
-            owned_funcref_storage.clear();
-            owned_funcref_storage.reserve(total_funcref_expr_count);
             auto& owned_externref_storage{curr_rt.element_expr_externref_vec_storage};
-            owned_externref_storage.clear();
-            owned_externref_storage.reserve(total_externref_expr_count);
             auto& owned_gc_ref_storage{curr_rt.element_expr_gc_ref_vec_storage};
+            owned_funcref_storage.clear();
+            owned_externref_storage.clear();
             owned_gc_ref_storage.clear();
-            owned_gc_ref_storage.reserve(total_gc_ref_expr_count);
+            reserve_initializer_records(world, owned_funcref_storage, counts.functions);
+            reserve_initializer_records(world, owned_externref_storage, counts.opaque);
+            reserve_initializer_records(world, owned_gc_ref_storage, counts.gc);
 
             for(auto& elem_seg: curr_rt.local_defined_element_vec_storage)
             {
@@ -2939,13 +3108,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                                               ::uwvm2::object::global::wasm_ref_kind::wasm_extern);
                         // A passive segment owns its reference before table.init; checked retention never
                         // dereferences a token-shaped guest payload before membership has been proven.
-                        if(::uwvm2::uwvm::runtime::storage::uwvm2_gc_retain_reference(
-                               curr_rt.gc_store.get(), ::std::addressof(reference)) !=
-                               ::uwvm2::uwvm::runtime::storage::gc_object_status::ok) [[unlikely]]
+                        if(!initializer_gc_succeeded<Purpose>(::uwvm2::uwvm::runtime::storage::uwvm2_gc_retain_reference(
+                               curr_rt.gc_store.get(), ::std::addressof(reference)))) [[unlikely]]
                         { ::fast_io::fast_terminate(); }
                         // [reserved vector slots ... current] end
                         // [safe                          ]
-                        // ^^ reserve(total_externref_expr_count) above prevents relocation of any previously
+                        // ^^ reserve(counts.opaque) above prevents relocation of any previously
                         // published element range; total_count arithmetic was checked against size_t overflow.
                         owned_externref_storage.push_back_unchecked(payload);
                     }
@@ -2963,13 +3131,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         if(evaluated.kind != ::uwvm2::object::global::global_type::wasm_ref) [[unlikely]]
                         { ::fast_io::fast_terminate(); }
                         auto const reference{evaluated.storage.ref};
-                        if(::uwvm2::uwvm::runtime::storage::uwvm2_gc_retain_reference(
-                               curr_rt.gc_store.get(), ::std::addressof(reference)) !=
-                               ::uwvm2::uwvm::runtime::storage::gc_object_status::ok) [[unlikely]]
+                        if(!initializer_gc_succeeded<Purpose>(::uwvm2::uwvm::runtime::storage::uwvm2_gc_retain_reference(
+                               curr_rt.gc_store.get(), ::std::addressof(reference)))) [[unlikely]]
                         { ::fast_io::fast_terminate(); }
                         // [reserved GC reference slots ... current] end
                         // [safe                                ]
-                        // ^^ reserve(total_gc_ref_expr_count) above prevents relocation of published ranges.
+                        // ^^ reserve(counts.gc) above prevents relocation of published ranges.
                         owned_gc_ref_storage.push_back_unchecked(reference);
                     }
                     auto const* const base{owned_gc_ref_storage.data()};
@@ -2992,7 +3159,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
         template <initialization_purpose Purpose>
         inline constexpr void try_resolve_wasm1_imported_global_i32_value_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::imported_global_storage_t const* imported_global_ptr,
-                                                                          ::std::uint_least64_t& out) noexcept
+                                                                          ::std::uint_least64_t& out) noexcept(Purpose == initialization_purpose::ordinary)
         {
             using external_types = ::uwvm2::parser::wasm::standard::wasm1::type::external_types;
 
@@ -3382,8 +3549,29 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             else { return false; }
         }
 
-        template<typename Memory>
-        inline constexpr void initialize_native_memory(Memory& memory, auto const& limits, ::std::size_t instance_index,
+        [[nodiscard]] inline constexpr runtime_memory_limits_t limit_pages_to_memory_domain(
+            auto const& type, runtime_memory_limits_t limits) noexcept
+        {
+            if(auto const ignored{::uwvm2::extension::adm::ignored_bits(type)})
+            {
+                auto const cap{::uwvm2::extension::adm::maximum_pages(wasm_memory_is_address64(type), ignored,
+                    ::uwvm2::extension::memtag::is_tagged_memory(type), ::uwvm2::extension::adm::page_shift(type))};
+                if(cap < limits.max) { limits.max = static_cast<::std::size_t>(cap); }
+                limits.present_max = true;
+            }
+            return limits;
+        }
+
+#include "mmap_reservation_plan.h"
+
+        [[nodiscard]] inline bool configure_owner_addressing(
+            ::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t& record,
+            ::uwvm2::utils::container::u8string_view module_name,
+            bool caller_checks = true,
+            ::std::optional<unsigned> saved_tag_start = {}) noexcept;
+
+        template<bool Fallible = false, typename Memory>
+        inline constexpr bool initialize_native_memory(Memory& memory, auto const& limits, ::std::size_t instance_index,
                                                        bool shared, bool address64) noexcept
         {
             // Validate the effective (possibly overridden) minimum against the
@@ -3410,7 +3598,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     u8"uwvm: [error] initializer: memory minimum exceeds the selected backend initial-allocation limit (memory_idx=",
                     instance_index, u8", address_bits=", address64 ? 64u : 32u, u8", page_size_log2=", page_log2,
                     u8", requested_pages=", limits.min, u8", maximum_pages=", maximum_initial_pages, u8").");
-                exit_invalid_runtime_configuration();
+                if constexpr(Fallible) { return false; }
+                else { exit_invalid_runtime_configuration(); }
             }
             if constexpr(requires { memory.sequentially_consistent_size; })
             { memory.sequentially_consistent_size = shared; }
@@ -3418,16 +3607,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             {
                 ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
                     u8"uwvm: [fatal] initializer: shared memory requires a concurrent memory backend.\n\n");
-                exit_invalid_runtime_configuration();
+                if constexpr(Fallible) { return false; }
+                else { exit_invalid_runtime_configuration(); }
             }
             if constexpr(Memory::can_mmap)
             {
-                // Select the address domain before reserving or committing memory. Memory32
-                // retains its full hardware protection; memory64 uses the existing partial map.
-                memory.init_by_page_count(limits.min,
-                    limits.present_max ? limits.max : ::std::numeric_limits<::std::size_t>::max(), instance_index);
+                auto const maximum{limits.present_max ? limits.max : SIZE_MAX};
+                if constexpr(Fallible)
+                {
+                    auto const result{memory.initialize_pages(limits.min, maximum, instance_index)};
+                    if(result != Memory::initialization_result::initialized) [[unlikely]]
+                    {
+                        ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
+                            u8"uwvm: mmap owner (memory_idx=", instance_index, u8", reserved_bytes=", memory.reservation_budget_bytes,
+                            u8", initial_pages=", limits.min, u8").\n",
+                            ::fast_io::mnp::code_cvt(::std::string_view{Memory::initialization_error(result)}));
+                        return false;
+                    }
+                }
+                else { memory.init_by_page_count(limits.min, maximum, instance_index); }
             }
             else { memory.init_by_page_count(limits.min, instance_index); }
+            return true;
         }
 
         using ::uwvm2::uwvm::runtime::storage::runtime_memory_is_address64;
@@ -3450,7 +3651,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         template <typename ValueType>
         inline constexpr ::std::size_t safe_ptr_range_size(ValueType const* begin, ValueType const* end) noexcept
         {
-            // For many external dl/weak_symbols, provide checks.
+            // Validate every explicitly enabled external native library.
 
             if(begin == end) { return 0uz; }
             if(begin == nullptr || end == nullptr) [[unlikely]]
@@ -3542,9 +3743,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             return locate_linked_function_type_in_context(world, pointer, owner);
         }
 
-        template <initialization_purpose Purpose>
-        inline bool wasm1_function_type_equal_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
-                                             ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
+        inline bool wasm1_function_type_equal_at_locations(
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual,
+            linked_function_type_location expected_owner, linked_function_type_location actual_owner) noexcept
         {
             if(expected == actual) { return true; }
             if(expected == nullptr || actual == nullptr) { return false; }
@@ -3569,8 +3771,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
             using owned = ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_owned_signature_t;
             using view = ::uwvm2::validation::standard::wasm3::core3_signature_view<owned>;
-            auto const expected_owner{locate_linked_function_type_in_context(world, expected)};
-            auto const actual_owner{locate_linked_function_type_in_context(world, actual)};
             auto const rich_view{[](linked_function_type_location location) noexcept -> view
             {
                 if(location.module == nullptr) { return {}; }
@@ -3627,6 +3827,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             return true;
         }
 
+        template <initialization_purpose Purpose>
+        inline bool wasm1_function_type_equal_in_context(initialization_context<Purpose>& world,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
+        {
+            if(expected == actual) { return true; }
+            return wasm1_function_type_equal_at_locations(expected, actual,
+                locate_linked_function_type_in_context(world, expected),
+                locate_linked_function_type_in_context(world, actual));
+        }
+
         inline bool wasm1_function_type_equal(::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
                                              ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
         {
@@ -3637,18 +3848,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         // Function import admission uses actual <= expected (Core 3 defined-type
         // matching), independently of the exact ABI identity used by tags and
         // replacement. Do not reduce a recursive declaration to carrier bytes.
-        template <initialization_purpose Purpose>
-        [[nodiscard]] inline bool wasm1_function_type_matches_in_context(initialization_context<Purpose>& world,
+        [[nodiscard]] inline bool wasm1_function_type_matches_at_locations(
             ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
-            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual,
+            linked_function_type_location expected_location, linked_function_type_location actual_location) noexcept
         {
             if(expected == nullptr || actual == nullptr) { return false; }
-            // [retained module type arrays] respective one-past bounds
-            // [safe                       ] unsafe (one-past)
-            // ^^ expected/actual: borrowed signatures. Location recovery checks
-            // exact element identity without subtracting unrelated pointers.
-            auto const expected_location{locate_linked_function_type_in_context(world, expected)};
-            auto const actual_location{locate_linked_function_type_in_context(world, actual)};
             auto const has_recursive_declaration{[](linked_function_type_location location) noexcept
             {
                 return location.module != nullptr &&
@@ -3720,7 +3925,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 // outer identity cannot become equivalent through projection.
                 if(!lossless_legacy_declaration) { return false; }
             }
-            return wasm1_function_type_equal_in_context(world, expected, actual);
+            return wasm1_function_type_equal_at_locations(expected, actual, expected_location, actual_location);
+        }
+
+        template <initialization_purpose Purpose>
+        [[nodiscard]] inline bool wasm1_function_type_matches_in_context(initialization_context<Purpose>& world,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* expected,
+            ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_function_type_t const* actual) noexcept
+        {
+            return wasm1_function_type_matches_at_locations(expected, actual,
+                locate_linked_function_type_in_context(world, expected),
+                locate_linked_function_type_in_context(world, actual));
         }
 
         [[nodiscard]] inline bool wasm1_function_type_matches(
@@ -4929,6 +5144,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         auto const& actual_memory{*resolved_memory.defined_ptr->memory_type_ptr};
                         if(wasm_memory_is_shared(expected_memory) != wasm_memory_is_shared(actual_memory) ||
                            wasm_memory_is_address64(expected_memory) != wasm_memory_is_address64(actual_memory) ||
+                           ::uwvm2::extension::adm::page_shift(expected_memory) != ::uwvm2::extension::adm::page_shift(actual_memory) ||
+                           ::uwvm2::extension::adm::ignored_bits(expected_memory) != ::uwvm2::extension::adm::ignored_bits(actual_memory) ||
+                           ::uwvm2::extension::memtag::is_tagged_memory(expected_memory) != ::uwvm2::extension::memtag::is_tagged_memory(actual_memory) ||
                            !wasm1_limits_match(expected_memory.limits, actual_memory.limits)) [[unlikely]]
                         {
 #ifdef UWVM2_USE_HUGE_FAST_IO_CPO_OUTPUT
@@ -5084,13 +5302,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         }
 
                         auto const page_count_u64{resolved_memory.local_imported_ptr->memory_size_from_index(resolved_memory.local_imported_index)};
-                        constexpr auto max_u32{::std::numeric_limits<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>::max()};
-                        if(page_count_u64 > max_u32) [[unlikely]]
+                        namespace wasm3 = ::uwvm2::validation::standard::wasm3;
+                        constexpr auto wasm32_max_pages{wasm3::address_limit_maximum(wasm3::address_limits_kind::memory, wasm3::storage_address_type::i32)};
+                        if(page_count_u64 > wasm32_max_pages || page_count_u64 > SIZE_MAX / page_size_bytes) [[unlikely]]
                         {
-#if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                            ::uwvm2::utils::debug::trap_and_inform_bug_pos();
-#endif
-                            ::fast_io::fast_terminate();
+                            ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                                u8"uwvm: [error] initializer: host memory \"", import_ptr->module_name, u8".", import_ptr->extern_name,
+                                u8"\" exceeds the addressable byte length (page_count=", page_count_u64, u8").");
+                            return false;
                         }
 
                         ::uwvm2::parser::wasm::standard::wasm1::type::memory_type actual_memory{};
@@ -5099,6 +5318,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         actual_memory.limits.max = static_cast<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>(page_count_u64);
 
                         if(wasm_memory_is_shared(expected_memory) || wasm_memory_is_address64(expected_memory) ||
+                           ::uwvm2::extension::adm::page_shift(expected_memory) != 16u ||
+                           ::uwvm2::extension::adm::ignored_bits(expected_memory) ||
+                           ::uwvm2::extension::memtag::is_tagged_memory(expected_memory) ||
                            !wasm1_limits_match(expected_memory.limits, actual_memory.limits)) [[unlikely]]
                         {
 #ifdef UWVM2_USE_HUGE_FAST_IO_CPO_OUTPUT
@@ -5429,7 +5651,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         template <initialization_purpose Purpose>
         inline constexpr void try_eval_wasm1_const_expr_offset_after_linking_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
                                                                              ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt,
-                                                                             ::std::uint_least64_t& out) noexcept
+                                                                             ::std::uint_least64_t& out) noexcept(Purpose == initialization_purpose::ordinary)
         {
             if(expr.opcodes.size() > 1uz)
             {
@@ -5556,7 +5778,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         inline constexpr void try_eval_wasm3_memory_const_expr_offset_after_linking_in_context(initialization_context<Purpose>& world,
             ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
             ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& module,
-            ::std::uint_least64_t& out, bool address64) noexcept
+            ::std::uint_least64_t& out, bool address64) noexcept(Purpose == initialization_purpose::ordinary)
         {
             if(!address64) { try_eval_wasm1_const_expr_offset_after_linking_in_context(world, expr, module, out); return; }
             auto const result{evaluate_wasm3_constant_expression_in_context(world, expr, module)};
@@ -5605,7 +5827,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         inline constexpr void try_eval_wasm3_table_const_expr_offset_after_linking_in_context(initialization_context<Purpose>& world,
             ::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_wasm_const_expr_t const& expr,
             ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& module,
-            ::std::uint_least64_t& out, bool address64) noexcept
+            ::std::uint_least64_t& out, bool address64) noexcept(Purpose == initialization_purpose::ordinary)
         {
             if(!address64) { try_eval_wasm1_const_expr_offset_after_linking_in_context(world, expr, module, out); return; }
             auto const result{evaluate_wasm3_constant_expression_in_context(world, expr, module)};
@@ -5631,14 +5853,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         inline constexpr void initialize_from_binfmt_ver1_module_storage_in_context(initialization_context<Purpose>& world,
             ::uwvm2::parser::wasm::binfmt::ver1::wasm_binfmt_ver1_module_extensible_storage_t<Fs...> const& module_storage,
             ::uwvm2::parser::wasm::concepts::feature_parameter_t<Fs...> const& fs_para,
-            ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& out) noexcept(Purpose == initialization_purpose::ordinary)
+            ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& out,
+            mmap_reservation_plan const* reservation_plan = nullptr,
+            ::uwvm2::uwvm::wasm::type::module_initializer_limits const& module_limits = {},
+            ::std::optional<runtime_memory_limits_t> const& module_pages = {},
+            ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const* source_owners = nullptr) noexcept(Purpose == initialization_purpose::ordinary)
         {
             using type_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::type_section_storage_t<Fs...>;
             using import_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::import_section_storage_t<Fs...>;
             using table_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::table_section_storage_t<Fs...>;
             using memory_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::memory_section_storage_t<Fs...>;
             using global_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::global_section_storage_t<Fs...>;
-            using export_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::export_section_storage_t<Fs...>;
             using element_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::element_section_storage_t<Fs...>;
             using code_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::code_section_storage_t<Fs...>;
             using data_section_storage_t = ::uwvm2::parser::wasm::standard::wasm1::features::data_section_storage_t<Fs...>;
@@ -5651,10 +5876,42 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             auto const& tablesec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<table_section_storage_t>(module_storage.sections)};
             auto const& memorysec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<memory_section_storage_t>(module_storage.sections)};
             auto const& globalsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<global_section_storage_t>(module_storage.sections)};
-            auto const& exportsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<export_section_storage_t>(module_storage.sections)};
             auto const& elemsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<element_section_storage_t>(module_storage.sections)};
             auto const& codesec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<code_section_storage_t>(module_storage.sections)};
             auto const& datasec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<data_section_storage_t>(module_storage.sections)};
+
+            mmap_reservation_plan single_module_plan{};
+            auto const expression_limit{(::std::min)(world.limits().max_element_expressions, module_limits.element_expressions)};
+            ::std::size_t expression_count{};
+            for(auto const& element : elemsec.elems)
+            {
+                auto const count{element.storage.segment.vec_expr.size()};
+                if(count > expression_limit - expression_count) [[unlikely]]
+                {
+                    if constexpr(Purpose == initialization_purpose::ordinary)
+                    {
+                        ::uwvm2::utils::allocator::resource::reject_allocation(
+                            "uwvm: [error] initializer: module element expressions exceed init.element-expressions.\n");
+                    }
+                    else { initializer_metadata_failure<Purpose>(); }
+                }
+                expression_count += count;
+            }
+
+            if constexpr(Purpose != initialization_purpose::threaded_child)
+            {
+                if(reservation_plan == nullptr)
+                {
+                    auto const* config{world.find_memory_limit(world.current_module())};
+                    auto const visit = [&](auto const& collect)
+                    {
+                        return collect(world.current_module(), memorysec.memories, config, [&](::std::size_t index) noexcept
+                        { return resolve_configured_local_defined_memory_limit(config, index, module_pages).limits; });
+                    };
+                    if(!plan_mmap_reservations(visit, single_module_plan)) { exit_invalid_runtime_configuration(); }
+                    reservation_plan = ::std::addressof(single_module_plan);
+                }
+            }
 
             enforce_wasm1p1_initializer_feature_parameters_in_context(world, module_storage, fs_para);
             auto const& datacountsec{
@@ -5688,7 +5945,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             {
                 if constexpr(Purpose == initialization_purpose::threaded_child)
                 { out.gc_lease_roots = world.make_lease_owner(); }
-                else { out.gc_lease_roots = ::uwvm2::utils::container::make_shared<::uwvm2::uwvm::runtime::storage::gc_lease_owner>(); }
+                else { out.gc_lease_roots = make_initializer_shared<Purpose, ::uwvm2::uwvm::runtime::storage::gc_lease_owner>(); }
                 if(!out.gc_lease_roots) [[unlikely]] { ::fast_io::fast_terminate(); }
                 out.gc_store = world.make_store(typesec.core3_recursive_types, out.gc_lease_roots,
                     linked_gc_function_reference_type_matches);
@@ -5696,9 +5953,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 // typed funcref fields during later constexpr evaluation can use it.
                 if(out.gc_store && out.gc_store->allocation_failed())
                 {
-                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
-                        u8"uwvm: [error] initializer: GC metadata allocation refused; check --wasm-set-resource-limit runtime auxiliary-single-bytes/auxiliary-live-bytes and available host memory.");
-                    ::uwvm2::uwvm::io::fast_exit(::uwvm2::uwvm::io::diagnostic_exit_status::invalid_module);
+                    if constexpr(Purpose == initialization_purpose::ordinary)
+                    {
+                        if(out.gc_store->type_registry_allocation_failed())
+                        {
+                            ::uwvm2::utils::allocator::resource::reject_allocation(
+                                "uwvm: [error] initializer: GC type registry allocation refused; check --wasm-set-resource-limit parser single-bytes/live-bytes for canonical types and validation single-bytes/live-bytes for scratch, and available host memory.\n");
+                        }
+                    }
+                    initializer_gc_allocation_failure<Purpose>(true);
                 }
                 if(!out.gc_store || !out.gc_store->valid()) [[unlikely]] { ::fast_io::fast_terminate(); }
             }
@@ -5721,6 +5984,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             out.memory_declarations_require_memory64 = memorysec.requires_memory64;
             out.table_declarations_require_table64 = tablesec.requires_table64;
             out.memory_declarations_require_threads = memorysec.requires_threads;
+            out.memory_declarations_require_memtag = memorysec.requires_memtag;
+            out.memory_declarations_require_adm = memorysec.requires_adm;
+            out.memory_declarations_require_custom_pages = memorysec.requires_custom_pages;
             out.memory_declarations_require_multi_memory = ::uwvm2::validation::standard::wasm3::core3_has_multiple_declarations(
                 importsec.importdesc.index_unchecked(2uz).size(), memorysec.memories.size());
             out.table_declarations_require_table_initializer = tablesec.requires_table_initializer;
@@ -5732,8 +5998,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             auto const& tagsec{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<
                 ::uwvm2::parser::wasm::standard::wasm1p1::features::tag_section_storage_t<Fs...>>(module_storage.sections)};
             out.tag_section_present = tagsec.present;
-            details::check_reserve_limit_in_context(world, u8"local_defined_tags", tagsec.type_indices.size(), world.limits().max_local_defined_tags);
-            out.local_defined_tag_vec_storage.reserve(tagsec.type_indices.size());
+            details::check_reserve_limit_in_context(world, u8"local_defined_tags", tagsec.type_indices.size(),
+                    (::std::min)(world.limits().max_local_defined_tags, module_limits.local_defined_tags));
+            reserve_initializer_records(world, out.local_defined_tag_vec_storage, tagsec.type_indices.size());
             for(auto index : tagsec.type_indices)
             {
                 if(index >= typesec.types.size()) [[unlikely]] { ::fast_io::fast_terminate(); }
@@ -5748,7 +6015,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 out.local_defined_tag_vec_storage.push_back({::std::addressof(type), index,
                     [&] {
                         if constexpr(Purpose == initialization_purpose::threaded_child) { return world.make_tag_identity(); }
-                        else { return ::uwvm2::utils::container::make_shared<::uwvm2::uwvm::runtime::storage::tag_instance_identity const>(); }
+                        else { return make_initializer_shared<Purpose, ::uwvm2::uwvm::runtime::storage::tag_instance_identity const>(); }
                     }()});
             }
 
@@ -5850,7 +6117,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                                         ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_YELLOW),
                                         world.current_module(),
                                         ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_WHITE),
-                                        u8"\", multiple memories require --wasm-feature-enable-multi-memory (imported_memories=",
+                                        u8"\", multiple memories require parser.multi-memory on (imported_memories=",
                                         ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_YELLOW),
                                         imported_memory_count,
                                         ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_WHITE),
@@ -5873,7 +6140,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     [&]<typename MemoryType>(MemoryType const& memory, ::uwvm2::utils::container::u8string_view kind, ::std::size_t index) constexpr noexcept
                     {
                         auto const& limits{memory.limits};
-                        auto const max_pages{::std::uint_least64_t{1u} << (wasm_memory_is_address64(memory) ? 48u : 16u)};
+                        auto const max_pages{::uwvm2::extension::adm::maximum_pages(wasm_memory_is_address64(memory),
+                            ::uwvm2::extension::adm::ignored_bits(memory), ::uwvm2::extension::memtag::is_tagged_memory(memory), ::uwvm2::extension::adm::page_shift(memory))};
                         if(limits.present_max && limits.max < limits.min) [[unlikely]]
                         {
 #ifdef UWVM2_USE_HUGE_FAST_IO_CPO_OUTPUT
@@ -6147,7 +6415,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 auto import_reset_rules{world.find_import_reset(world.current_module())};
                 if(import_reset_rules != nullptr) [[unlikely]]
                 {
-                    out.rewritten_import_vec_storage.reserve(importsec.imports.size());
+                    reserve_initializer_records(world, out.rewritten_import_vec_storage, importsec.imports.size());
                     if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
                     {
                         verbose_module_info_in_context(world, u8"Init: found import reset rules (rules=",
@@ -6158,8 +6426,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     }
                 }
 
-                details::check_reserve_limit_in_context(world, u8"imported_functions", imported_funcs.size(), world.limits().max_imported_functions);
-                out.imported_function_vec_storage.reserve(imported_funcs.size());
+                details::check_reserve_limit_in_context(world, u8"imported_functions", imported_funcs.size(),
+                    (::std::min)(world.limits().max_imported_functions, module_limits.imported_functions));
+                reserve_initializer_records(world, out.imported_function_vec_storage, imported_funcs.size());
                 for(auto const import_ptr: imported_funcs)
                 {
                     ::uwvm2::uwvm::runtime::storage::imported_function_storage_t rec{};
@@ -6168,8 +6437,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 }
 
                 auto const& imported_tables{importsec.importdesc.index_unchecked(importdesc_table_index)};
-                details::check_reserve_limit_in_context(world, u8"imported_tables", imported_tables.size(), world.limits().max_imported_tables);
-                out.imported_table_vec_storage.reserve(imported_tables.size());
+                details::check_reserve_limit_in_context(world, u8"imported_tables", imported_tables.size(),
+                    (::std::min)(world.limits().max_imported_tables, module_limits.imported_tables));
+                reserve_initializer_records(world, out.imported_table_vec_storage, imported_tables.size());
                 for(auto const import_ptr: imported_tables)
                 {
                     ::uwvm2::uwvm::runtime::storage::imported_table_storage_t rec{};
@@ -6178,19 +6448,30 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 }
 
                 auto const& imported_memories{importsec.importdesc.index_unchecked(importdesc_memory_index)};
-                details::check_reserve_limit_in_context(world, u8"imported_memories", imported_memories.size(), world.limits().max_imported_memories);
-                out.imported_memory_vec_storage.reserve(imported_memories.size());
+                details::check_reserve_limit_in_context(world, u8"imported_memories", imported_memories.size(),
+                    (::std::min)(world.limits().max_imported_memories, module_limits.imported_memories));
+                reserve_initializer_records(world, out.imported_memory_vec_storage, imported_memories.size());
+                ::std::size_t imported_mem_idx{};
                 for(auto const import_ptr: imported_memories)
                 {
                     ::uwvm2::uwvm::runtime::storage::imported_memory_storage_t rec{};
                     rec.import_type_ptr = apply_configured_import_reset_to_import_type_in_context(world, import_ptr, out, import_reset_rules);
                     rec.effective_limits = parser_memory_limits_to_runtime_limits(rec.import_type_ptr->imports.storage.memory.limits);
+                    namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
+                    namespace mt = ::uwvm2::extension::memtag;
+                    rec.requested_mode = (source_owners && imported_mem_idx < source_owners->imported_memory_vec_storage.size()) ?
+                        source_owners->imported_memory_vec_storage.index_unchecked(imported_mem_idx).requested_mode :
+                        policy::resolve_memory_mode(world.current_module(), imported_mem_idx, out.memory_policy.mode);
+                    bool const tagged_imp{mt::is_tagged_memory(rec.import_type_ptr->imports.storage.memory)};
+                    rec.skip_tag_checks = !tagged_imp || rec.requested_mode != mt::runtime_tag_mode::checked;
                     out.imported_memory_vec_storage.push_back_unchecked(::std::move(rec));
+                    ++imported_mem_idx;
                 }
 
                 auto const& imported_globals{importsec.importdesc.index_unchecked(importdesc_global_index)};
-                details::check_reserve_limit_in_context(world, u8"imported_globals", imported_globals.size(), world.limits().max_imported_globals);
-                out.imported_global_vec_storage.reserve(imported_globals.size());
+                details::check_reserve_limit_in_context(world, u8"imported_globals", imported_globals.size(),
+                    (::std::min)(world.limits().max_imported_globals, module_limits.imported_globals));
+                reserve_initializer_records(world, out.imported_global_vec_storage, imported_globals.size());
                 for(auto const import_ptr: imported_globals)
                 {
                     ::uwvm2::uwvm::runtime::storage::imported_global_storage_t rec{};
@@ -6198,8 +6479,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     out.imported_global_vec_storage.push_back_unchecked(::std::move(rec));
                 }
                 auto const& imported_tags{importsec.importdesc.index_unchecked(importdesc_tag_index)};
-                details::check_reserve_limit_in_context(world, u8"imported_tags", imported_tags.size(), world.limits().max_imported_tags);
-                out.imported_tag_vec_storage.reserve(imported_tags.size());
+                details::check_reserve_limit_in_context(world, u8"imported_tags", imported_tags.size(),
+                    (::std::min)(world.limits().max_imported_tags, module_limits.imported_tags));
+                reserve_initializer_records(world, out.imported_tag_vec_storage, imported_tags.size());
                 for(auto const original : imported_tags)
                 {
                     ::uwvm2::uwvm::runtime::storage::imported_tag_storage_t tag{};
@@ -6270,10 +6552,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                                         u8"). ");
                 }
 
-                details::check_reserve_limit_in_context(world, u8"local_defined_functions", defined_func_count, world.limits().max_local_defined_functions);
-                details::check_reserve_limit_in_context(world, u8"local_defined_codes", defined_func_count, world.limits().max_local_defined_codes);
-                out.local_defined_function_vec_storage.reserve(defined_func_count);
-                out.local_defined_code_vec_storage.reserve(defined_func_count);
+                details::check_reserve_limit_in_context(world, u8"local_defined_functions", defined_func_count,
+                    (::std::min)(world.limits().max_local_defined_functions, module_limits.local_defined_functions));
+                details::check_reserve_limit_in_context(world, u8"local_defined_codes", defined_func_count,
+                    (::std::min)(world.limits().max_local_defined_codes, module_limits.local_defined_codes));
+                reserve_initializer_records(world, out.local_defined_function_vec_storage, defined_func_count);
+                reserve_initializer_records(world, out.local_defined_code_vec_storage, defined_func_count);
 
                 if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
                 {
@@ -6441,8 +6725,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                                         u8"). ");
                 }
 
-                details::check_reserve_limit_in_context(world, u8"local_defined_tables", local_table_count, world.limits().max_local_defined_tables);
-                out.local_defined_table_vec_storage.reserve(local_table_count);
+                details::check_reserve_limit_in_context(world, u8"local_defined_tables", local_table_count,
+                    (::std::min)(world.limits().max_local_defined_tables, module_limits.local_defined_tables));
+                reserve_initializer_records(world, out.local_defined_table_vec_storage, local_table_count);
 
                 if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
                 {
@@ -6490,25 +6775,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     rec.owner_module_rt_ptr = ::std::addressof(out);
                     // Preserve the declared u64 count until its complete byte allocation
                     // is representable on this host. No narrowing or resize precedes it.
-                    constexpr auto max_native_elements{(::std::numeric_limits<::std::size_t>::max)() /
-                        sizeof(::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t)};
-                    if(table_type.limits.min > max_native_elements) [[unlikely]]
-                    {
-                        ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
-                            u8"uwvm: [fatal] initializer: table minimum exceeds the host allocation limit.\n\n");
-                        exit_invalid_runtime_configuration();
-                    }
                     if constexpr(Purpose == initialization_purpose::threaded_child) { world.prepare_table(rec, table_idx); }
                     if constexpr(Purpose != initialization_purpose::unpublished_restore)
                     {
-                        auto const bytes{static_cast<::std::size_t>(table_type.limits.min) * sizeof(::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t)};
-                        if(bytes > ::uwvm2::utils::allocator::resource::initializer_allocation_bytes || !rec.allocation_charge.resize(bytes))
+                        using slot = ::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t;
+                        if(table_type.limits.min > initializer_backing_limit(module_limits) / sizeof(slot) ||
+                           !::uwvm2::uwvm::runtime::storage::try_grow_table_elements(rec, static_cast<::std::size_t>(table_type.limits.min), {}))
                         {
-                            ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
-                                u8"uwvm: [error] initializer: table allocation exceeds the configured byte budget. Use --wasm-set-resource-limit to configure initializer/table limits.\n");
-                            ::uwvm2::uwvm::io::fast_exit(::uwvm2::uwvm::io::diagnostic_exit_status::invalid_module);
+                            if constexpr(Purpose == initialization_purpose::ordinary)
+                            {
+                                ::uwvm2::utils::allocator::resource::reject_allocation(
+                                    "uwvm: [error] initializer: table allocation exceeds the configured byte budget or available host memory. Check init.allocation-bytes and --wasm-set-resource-limit initializer/table limits.\n");
+                            }
+                            else { initializer_metadata_failure<Purpose>(); }
                         }
-                        rec.elems.resize(static_cast<::std::size_t>(table_type.limits.min));
                     }
                     // Restored extent is installed once from the checked saved state;
                     // empty private metadata is never a published non-null table filler.
@@ -6561,7 +6841,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                                     u8"). ");
             }
             if constexpr(Purpose != initialization_purpose::threaded_child)
-            { out.llvm_jit_call_indirect_table_views.resize(out.imported_table_vec_storage.size() + out.local_defined_table_vec_storage.size()); }
+            {
+                auto const imports{out.imported_table_vec_storage.size()}, locals{out.local_defined_table_vec_storage.size()};
+                if(locals > SIZE_MAX - imports) [[unlikely]] { initializer_metadata_failure<Purpose>(); }
+                reserve_initializer_records(world, out.llvm_jit_call_indirect_table_views, imports + locals);
+                out.llvm_jit_call_indirect_table_views.resize(imports + locals);
+            }
             if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
             {
                 verbose_module_info_in_context(world, u8"Init: resize LLVM AOT call_indirect table views done (views=",
@@ -6602,8 +6887,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                                         u8"). ");
                 }
 
-                details::check_reserve_limit_in_context(world, u8"local_defined_memories", local_memory_count, world.limits().max_local_defined_memories);
-                out.local_defined_memory_vec_storage.reserve(local_memory_count);
+                details::check_reserve_limit_in_context(world, u8"local_defined_memories", local_memory_count,
+                    (::std::min)(world.limits().max_local_defined_memories, module_limits.local_defined_memories));
+                reserve_initializer_records(world, out.local_defined_memory_vec_storage, local_memory_count);
 
                 if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
                 {
@@ -6617,27 +6903,62 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 ::std::size_t memory_idx{};
                 for(auto const& memory_type: memorysec.memories)
                 {
-                    auto const local_defined_memory_limit_override{resolve_configured_local_defined_memory_limit(module_memory_limit_override, memory_idx)};
-                    auto const effective_limits{
-                        resolve_effective_runtime_memory_limits_in_context(world, memory_type.limits, local_defined_memory_limit_override.limits, u8"local-defined", memory_idx)};
+                    auto const local_defined_memory_limit_override{resolve_configured_local_defined_memory_limit(module_memory_limit_override, memory_idx, module_pages)};
+                    // A private reconstruction inherits the accepted parent owner, including indexed overrides.
+                    auto const* source_record{source_owners ?
+                        ::std::addressof(source_owners->local_defined_memory_vec_storage.index_unchecked(memory_idx)) : nullptr};
+                    auto const effective_limits{source_record ? source_record->effective_limits :
+                        limit_pages_to_memory_domain(memory_type, resolve_effective_runtime_memory_limits_in_context(
+                            world, memory_type.limits, local_defined_memory_limit_override.limits, u8"local-defined", memory_idx))};
+
+                    auto const page_bytes{linear_memory_page_size_bytes_from_log2(::uwvm2::extension::adm::page_shift(memory_type))};
+                    if(effective_limits.min > initializer_backing_limit(module_limits) / page_bytes)
+                    {
+                        if constexpr(Purpose == initialization_purpose::ordinary)
+                        {
+                            ::uwvm2::utils::allocator::resource::reject_allocation(
+                                "uwvm: [error] initializer: linear memory exceeds the configured byte budget. Check init.allocation-bytes and --wasm-set-resource-limit initializer allocation-bytes.\n");
+                        }
+                        else { initializer_metadata_failure<Purpose>(); }
+                    }
 
                     emit_local_memory_init_verbose_in_context(world, u8"construct record begin",
                                                    memory_idx,
                                                    memory_type.limits,
                                                    effective_limits,
-                                                   default_linear_memory_page_size_bytes());
+                                                   page_bytes);
 
+                    using memory_type_t = ::uwvm2::object::memory::linear::native_memory_t;
                     if constexpr(Purpose == initialization_purpose::threaded_child)
-                    { out.local_defined_memory_vec_storage.push_back({.memory=world.make_memory()}); }
-                    else { out.local_defined_memory_vec_storage.emplace_back(); }
+                    {
+                        if(!world.charge_metadata(sizeof(memory_type_t::owner_metadata))) { initializer_metadata_failure<Purpose>(); }
+                    }
+                    memory_type_t memory{memory_type_t::fallible_construction_t{}};
+                    if(!memory.metadata) [[unlikely]] { initializer_metadata_failure<Purpose>(); }
+                    out.local_defined_memory_vec_storage.push_back_unchecked({.memory = ::std::move(memory)});
                     auto& rec{out.local_defined_memory_vec_storage.back()};
                     rec.memory_type_ptr = ::std::addressof(memory_type);
+                    rec.memory.custom_page_size_log2 = ::uwvm2::extension::adm::page_shift(memory_type);
                     rec.effective_limits = effective_limits;
+                    {
+                        namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
+                        namespace mt = ::uwvm2::extension::memtag;
+                        auto const module_mem_idx{out.imported_memory_vec_storage.size() + memory_idx};
+                        rec.requested_mode = source_record ? source_record->requested_mode :
+                            policy::resolve_memory_mode(world.current_module(), module_mem_idx, out.memory_policy.mode);
+                        bool const is_mte{mt::is_tagged_memory(memory_type)};
+                        rec.maintain_tags = source_record ? source_record->maintain_tags :
+                            (is_mte && rec.requested_mode != mt::runtime_tag_mode::disabled);
+                        rec.skip_tag_checks = source_record ? source_record->skip_tag_checks :
+                            (!rec.maintain_tags || rec.requested_mode != mt::runtime_tag_mode::checked);
+                        rec.backend = source_record ? source_record->backend :
+                            policy::resolve_backend(world.current_module(), memory_idx, out.memory_policy.backend);
+                    }
 
                     auto const runtime_page_size_bytes{linear_memory_page_size_bytes_from_log2(rec.memory.custom_page_size_log2)};
                     emit_local_memory_init_verbose_in_context(world, u8"construct record done", memory_idx, memory_type.limits, rec.effective_limits, runtime_page_size_bytes);
 
-                    if(local_defined_memory_limit_override.limits != nullptr) [[unlikely]]
+                    if(!source_owners && local_defined_memory_limit_override.limits != nullptr) [[unlikely]]
                     {
                         emit_runtime_memory_limit_override_verbose_in_context(world, memory_idx,
                                                                    local_defined_memory_limit_override.from_all,
@@ -6650,10 +6971,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     // index for fault diagnostics; 32-bit reservations also honor the effective maximum.
                     if constexpr(Purpose == initialization_purpose::threaded_child)
                     { world.prepare_memory(rec,memory_idx); }
-                    else if constexpr(Purpose != initialization_purpose::unpublished_restore)
+                    else if(!reservation_plan->defer_owner_mapping)
                     {
-                    initialize_native_memory(rec.memory, rec.effective_limits, out.imported_memory_vec_storage.size() + memory_idx,
-                                             wasm_memory_is_shared(memory_type), wasm_memory_is_address64(memory_type));
+                        configure_mmap_owner(rec, module_memory_limit_override, memory_idx, *reservation_plan);
+                        if constexpr(Purpose == initialization_purpose::ordinary)
+                        {
+                            initialize_native_memory(rec.memory, rec.effective_limits, out.imported_memory_vec_storage.size() + memory_idx,
+                                                     wasm_memory_is_shared(memory_type), wasm_memory_is_address64(memory_type));
+                            if(!configure_owner_addressing(rec, world.current_module(), rec.checks_memory_tags())) { exit_invalid_runtime_configuration(); }
+                            report_mmap_owner(rec.memory, memory_type.limits, world.current_module(), memory_idx);
+                        }
                     }
                     // Restoration batch owns the one exact saved-size allocation after quotas.
                     emit_local_memory_init_verbose_in_context(world, u8"init_by_page_count done", memory_idx, memory_type.limits, rec.effective_limits, runtime_page_size_bytes);
@@ -6662,44 +6989,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 }
             }
 
-            // Declared refs for wasm1.1 `ref.func` validation. This mirrors the standard validator's export/global/element collection.
+            // The parser already merged function-reference declarations.
+            // Keep the runtime list ordered for the emitters' membership checks.
+            out.declared_ref_funcidx_vec_storage.clear();
+            if(!elemsec.declared_refs.words.empty())
             {
-                out.declared_ref_funcidx_vec_storage.clear();
-                auto append_declared_ref{[&](::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 func_idx)
+                using wasm_u32 = ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32;
+                auto const function_count{out.imported_function_vec_storage.size() + out.local_defined_function_vec_storage.size()};
+                for(::std::size_t i{}; i != function_count; ++i)
                 {
-                    for(auto const declared_idx: out.declared_ref_funcidx_vec_storage)
+                    auto const index{static_cast<wasm_u32>(i)};
+                    if(elemsec.declared_refs.contains(index,true))
                     {
-                        if(declared_idx == func_idx) { return; }
+                        grow_initializer_records(world, out.declared_ref_funcidx_vec_storage);
+                        out.declared_ref_funcidx_vec_storage.push_back_unchecked(index);
                     }
-                    out.declared_ref_funcidx_vec_storage.push_back(func_idx);
-                }};
-                auto collect_const_expr_refs{[&](auto const& expr)
-                {
-                    for(auto const& op: expr.opcodes)
-                    {
-                        if(op.opcode == static_cast<::uwvm2::parser::wasm::standard::wasm1::opcode::op_basic>(0xD2u))
-                        {
-                            append_declared_ref(op.storage.ref_func_idx);
-                        }
-                    }
-                }};
-
-                for(auto const& exp: exportsec.exports)
-                {
-                    if(exp.exports.type == ::uwvm2::parser::wasm::standard::wasm1::type::external_types::func)
-                    {
-                        append_declared_ref(exp.exports.storage.func_idx);
-                    }
-                }
-
-                for(auto const& local_global: globalsec.local_globals) { collect_const_expr_refs(local_global.expr); }
-                for(auto const& expr: tablesec.initializers) { collect_const_expr_refs(expr); }
-
-                for(auto const& elem: elemsec.elems)
-                {
-                    auto const& elem_segment{elem.storage.segment};
-                    for(auto const func_idx: elem_segment.vec_funcidx) { append_declared_ref(func_idx); }
-                    for(auto const& expr: elem_segment.vec_expr) { collect_const_expr_refs(expr); }
                 }
             }
 
@@ -6707,8 +7011,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
             // local defined global
             {
-                details::check_reserve_limit_in_context(world, u8"local_defined_globals", globalsec.local_globals.size(), world.limits().max_local_defined_globals);
-                out.local_defined_global_vec_storage.reserve(globalsec.local_globals.size());
+                details::check_reserve_limit_in_context(world, u8"local_defined_globals", globalsec.local_globals.size(),
+                    (::std::min)(world.limits().max_local_defined_globals, module_limits.local_defined_globals));
+                reserve_initializer_records(world, out.local_defined_global_vec_storage, globalsec.local_globals.size());
                 for(auto const& local_global: globalsec.local_globals)
                 {
                     ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t rec{};
@@ -6845,8 +7150,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             if(::uwvm2::uwvm::io::show_verbose) [[unlikely]] { verbose_module_info_in_context(world, u8"Init: element segments. "); }
             // element (wasm1: active segments)
             {
-                details::check_reserve_limit_in_context(world, u8"local_defined_elements", elemsec.elems.size(), world.limits().max_local_defined_elements);
-                out.local_defined_element_vec_storage.reserve(elemsec.elems.size());
+                details::check_reserve_limit_in_context(world, u8"local_defined_elements", elemsec.elems.size(),
+                    (::std::min)(world.limits().max_local_defined_elements, module_limits.local_defined_elements));
+                reserve_initializer_records(world, out.local_defined_element_vec_storage, elemsec.elems.size());
                 for(auto const& elem: elemsec.elems)
                 {
                     auto const& elem_segment{elem.storage.segment};
@@ -6882,8 +7188,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             if(::uwvm2::uwvm::io::show_verbose) [[unlikely]] { verbose_module_info_in_context(world, u8"Init: data segments. "); }
             // data (wasm1: active segments)
             {
-                details::check_reserve_limit_in_context(world, u8"local_defined_datas", datasec.datas.size(), world.limits().max_local_defined_datas);
-                out.local_defined_data_vec_storage.reserve(datasec.datas.size());
+                details::check_reserve_limit_in_context(world, u8"local_defined_datas", datasec.datas.size(),
+                    (::std::min)(world.limits().max_local_defined_datas, module_limits.local_defined_datas));
+                reserve_initializer_records(world, out.local_defined_data_vec_storage, datasec.datas.size());
                 for(auto const& data: datasec.datas)
                 {
                     auto const& data_segment{data.storage.segment};
@@ -6915,12 +7222,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             initialize_from_binfmt_ver1_module_storage_in_context(world, module_storage, fs_para, out);
         }
 
-        inline void retain_wasm1_local_global_reference(::uwvm2::object::global::wasm_global_storage_t const& global) noexcept
+        template <initialization_purpose Purpose>
+        inline void retain_wasm1_local_global_reference(::uwvm2::object::global::wasm_global_storage_t const& global) noexcept(Purpose == initialization_purpose::ordinary)
         {
             if(global.kind != ::uwvm2::object::global::global_type::wasm_ref) { return; }
             auto const* store{static_cast<::uwvm2::uwvm::runtime::storage::gc_object_store const*>(global.ref_lease_store)};
-            if(::uwvm2::uwvm::runtime::storage::uwvm2_gc_retain_reference(store,
-                    ::std::addressof(global.storage.ref)) != ::uwvm2::uwvm::runtime::storage::gc_object_status::ok) [[unlikely]]
+            if(!initializer_gc_succeeded<Purpose>(::uwvm2::uwvm::runtime::storage::uwvm2_gc_retain_reference(store,
+                    ::std::addressof(global.storage.ref)))) [[unlikely]]
             {
                 ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
                     u8"uwvm: [fatal] initializer: Invalid or expired global reference.\n\n");
@@ -6929,7 +7237,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
 
         template <initialization_purpose Purpose>
-        inline void ensure_wasm1_local_defined_global_initialized_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t& g) noexcept
+        inline void ensure_wasm1_local_defined_global_initialized_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t& g) noexcept(Purpose == initialization_purpose::ordinary)
         {
             using external_types = ::uwvm2::parser::wasm::standard::wasm1::type::external_types;
 
@@ -6941,15 +7249,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 }
                 case ::uwvm2::uwvm::runtime::storage::wasm_global_init_state::initializing:
                 {
-                    ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
-                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL_AND_SET_WHITE),
-                                        u8"uwvm: ",
-                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_LT_RED),
-                                        u8"[fatal] ",
-                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_WHITE),
-                                        u8"initializer: Global initialization encountered a circular dependency.\n\n",
-                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL));
-                    ::fast_io::fast_terminate();
+                    report_global_initialization_cycle();
                 }
                 case ::uwvm2::uwvm::runtime::storage::wasm_global_init_state::uninitialized:
                 {
@@ -6972,7 +7272,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 ::fast_io::fast_terminate();
             }
 
-            g.init_state = ::uwvm2::uwvm::runtime::storage::wasm_global_init_state::initializing;
+            using state = ::uwvm2::uwvm::runtime::storage::wasm_global_init_state;
+            g.init_state = state::initializing;
+            struct reset_unfinished
+            {
+                decltype(g) definition;
+                ~reset_unfinished() { if(definition.init_state == state::initializing) { definition.init_state = state::uninitialized; } }
+            } guard{g};
 
             auto const& expr{g.local_global_type_ptr->expr};
             if(expr.opcodes.size() > 1uz ||
@@ -6981,10 +7287,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                  (expr.opcodes.front_unchecked().opcode == ::uwvm2::parser::wasm::standard::wasm1::opcode::op_basic::global_get &&
                   expr.opcodes.front_unchecked().storage.imported_global_idx >= g.owner_module_rt_ptr->imported_global_vec_storage.size()))))
             {
-                auto const result{evaluate_wasm3_constant_expression_in_context(world, expr, *g.owner_module_rt_ptr)};
+                auto result{evaluate_wasm3_constant_expression_in_context(world, expr, *g.owner_module_rt_ptr)};
                 if(result.kind != g.global.kind) [[unlikely]] { ::fast_io::fast_terminate(); }
-                g.global.storage = result.storage; // Preserve the declared mutability of the destination global.
-                retain_wasm1_local_global_reference(g.global);
+                result.ref_lease_store = g.global.ref_lease_store;
+                retain_wasm1_local_global_reference<Purpose>(result);
+                g.global.storage = result.storage;
                 g.init_state = ::uwvm2::uwvm::runtime::storage::wasm_global_init_state::initialized;
                 return;
             }
@@ -7003,31 +7310,32 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 ::fast_io::fast_terminate();
             }
 
+            auto value{g.global};
             auto const& op{expr.opcodes.front_unchecked()};
             switch(static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(op.opcode))
             {
                 case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(
                     ::uwvm2::parser::wasm::standard::wasm1::opcode::op_basic::i32_const):
                 {
-                    g.global.storage.i32 = op.storage.i32;
+                    value.storage.i32 = op.storage.i32;
                     break;
                 }
                 case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(
                     ::uwvm2::parser::wasm::standard::wasm1::opcode::op_basic::i64_const):
                 {
-                    g.global.storage.i64 = op.storage.i64;
+                    value.storage.i64 = op.storage.i64;
                     break;
                 }
                 case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(
                     ::uwvm2::parser::wasm::standard::wasm1::opcode::op_basic::f32_const):
                 {
-                    ::std::memcpy(::std::addressof(g.global.storage.f32), ::std::addressof(op.storage.f32), sizeof(g.global.storage.f32));
+                    ::std::memcpy(::std::addressof(value.storage.f32), ::std::addressof(op.storage.f32), sizeof(value.storage.f32));
                     break;
                 }
                 case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(
                     ::uwvm2::parser::wasm::standard::wasm1::opcode::op_basic::f64_const):
                 {
-                    ::std::memcpy(::std::addressof(g.global.storage.f64), ::std::addressof(op.storage.f64), sizeof(g.global.storage.f64));
+                    ::std::memcpy(::std::addressof(value.storage.f64), ::std::addressof(op.storage.f64), sizeof(value.storage.f64));
                     break;
                 }
                 case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(0xD0u):
@@ -7035,7 +7343,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     ::uwvm2::object::global::wasm_global_ref_t ref{};
                     ref.storage.ptr = nullptr;
                     ref.kind = ::uwvm2::object::global::wasm_ref_kind::wasm_null;
-                    g.global.storage.ref = ref;
+                    value.storage.ref = ref;
                     break;
                 }
                 case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(0xD2u):
@@ -7043,12 +7351,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     ::uwvm2::object::global::wasm_global_ref_t ref{};
                     ref.storage.func_idx = op.storage.ref_func_idx;
                     ref.kind = ::uwvm2::object::global::wasm_ref_kind::wasm_func;
-                    g.global.storage.ref = ref;
+                    value.storage.ref = ref;
                     break;
                 }
                 case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(0xFDu):
                 {
-                    g.global.storage.v128 = op.storage.v128;
+                    value.storage.v128 = op.storage.v128;
                     break;
                 }
                 case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(
@@ -7119,7 +7427,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
                     ::uwvm2::object::global::wasm_global_storage_t const* resolved_global{};
                     ::uwvm2::object::global::wasm_global_storage_t local_imported_scratch{};
-                    try_resolve_wasm1_imported_global_value_in_context(world, imported_global_ptr, resolved_global, local_imported_scratch);
+                    ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t* pending{};
+                    try_resolve_wasm1_imported_global_value_in_context(world, imported_global_ptr, resolved_global, local_imported_scratch, &pending);
+                    if(pending != nullptr)
+                    {
+                        local_imported_scratch = evaluate_wasm3_constant_expression_in_context(world, expr, *g.owner_module_rt_ptr);
+                        resolved_global = ::std::addressof(local_imported_scratch);
+                    }
 
                     if(resolved_global == nullptr) [[unlikely]]
                     {
@@ -7154,36 +7468,36 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     {
                         case ::uwvm2::object::global::global_type::wasm_i32:
                         {
-                            g.global.storage.i32 = resolved_global->storage.i32;
+                            value.storage.i32 = resolved_global->storage.i32;
                             break;
                         }
                         case ::uwvm2::object::global::global_type::wasm_i64:
                         {
-                            g.global.storage.i64 = resolved_global->storage.i64;
+                            value.storage.i64 = resolved_global->storage.i64;
                             break;
                         }
                         case ::uwvm2::object::global::global_type::wasm_f32:
                         {
-                            ::std::memcpy(::std::addressof(g.global.storage.f32), ::std::addressof(resolved_global->storage.f32), sizeof(g.global.storage.f32));
+                            ::std::memcpy(::std::addressof(value.storage.f32), ::std::addressof(resolved_global->storage.f32), sizeof(value.storage.f32));
                             break;
                         }
                         case ::uwvm2::object::global::global_type::wasm_f64:
                         {
-                            ::std::memcpy(::std::addressof(g.global.storage.f64), ::std::addressof(resolved_global->storage.f64), sizeof(g.global.storage.f64));
+                            ::std::memcpy(::std::addressof(value.storage.f64), ::std::addressof(resolved_global->storage.f64), sizeof(value.storage.f64));
                             break;
                         }
                         case ::uwvm2::object::global::global_type::wasm_v128:
                         {
-                            g.global.storage.v128 = resolved_global->storage.v128;
+                            value.storage.v128 = resolved_global->storage.v128;
                             break;
                         }
                         case ::uwvm2::object::global::global_type::wasm_ref:
                         {
-                            g.global.storage.ref = resolved_global->storage.ref;
+                            value.storage.ref = resolved_global->storage.ref;
                             // A raw wasm_func index is meaningful only inside its defining module. All wasm-defined globals are
                             // canonicalized before dependency evaluation; an imported host value that still contains a bare index
                             // has no recoverable owner and must fail closed.
-                            if(g.global.storage.ref.kind == ::uwvm2::object::global::wasm_ref_kind::wasm_func) [[unlikely]]
+                            if(value.storage.ref.kind == ::uwvm2::object::global::wasm_ref_kind::wasm_func) [[unlikely]]
                             {
                                 ::fast_io::fast_terminate();
                             }
@@ -7216,7 +7530,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 }
             }
 
-            retain_wasm1_local_global_reference(g.global);
+            retain_wasm1_local_global_reference<Purpose>(value);
+            g.global.storage = value.storage;
             g.init_state = ::uwvm2::uwvm::runtime::storage::wasm_global_init_state::initialized;
         }
 
@@ -7227,7 +7542,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
 
         template <initialization_purpose Purpose>
-        inline constexpr void finalize_wasm1_globals_after_linking_in_context(initialization_context<Purpose>& world) noexcept
+        inline constexpr void finalize_wasm1_globals_after_linking_in_context(initialization_context<Purpose>& world) noexcept(Purpose == initialization_purpose::ordinary)
         {
             // First: attach owner pointers after modules have been moved into the runtime storage map.
             // Local tables and globals are constructed against a temporary `wasm_module_storage_t`, so their
@@ -7248,7 +7563,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                        g.global.kind == ::uwvm2::object::global::global_type::wasm_ref)
                     {
                         canonicalize_wasm1_funcref(curr_rt, g.global.storage.ref);
-                        retain_wasm1_local_global_reference(g.global);
+                        retain_wasm1_local_global_reference<Purpose>(g.global);
                     }
                 }
             }
@@ -7298,7 +7613,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
 
         template <initialization_purpose Purpose>
-        inline constexpr void finalize_wasm1_offsets_after_linking_in_context(initialization_context<Purpose>& world) noexcept
+        inline constexpr void finalize_wasm1_offsets_after_linking_in_context(initialization_context<Purpose>& world) noexcept(Purpose == initialization_purpose::ordinary)
         {
             for([[maybe_unused]] auto& [curr_module_name, curr_rt]: world.modules())
             {
@@ -7423,24 +7738,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
 
         // Active-segment writes may target a memory imported from another live
-        // instance. A moving allocator must remain pinned from length/base
-        // acquisition through the final copy; mmap retains a stable reservation.
+        // instance. Its reservation retains the same base through the final copy.
         // This is an instantiation-only helper, never a guest load/store path.
         template<typename Memory, typename Function>
         inline constexpr void with_native_initialization_memory(Memory& memory, Function&& function) noexcept
         {
-            if constexpr(Memory::can_mmap)
-            { function(memory.memory_begin, memory.memory_length_p->load(::std::memory_order_acquire)); }
-            else if constexpr(Memory::support_multi_thread)
-            {
-#if __cpp_lib_atomic_wait >= 201907L
-                ::uwvm2::object::memory::linear::memory_operation_guard_t pin{memory.growing_flag_p, memory.active_ops_p};
-                function(memory.memory_begin, memory.memory_length);
-#else
-                static_assert(!Memory::support_multi_thread);
-#endif
-            }
-            else { function(memory.memory_begin, memory.memory_length); }
+            static_assert(Memory::can_mmap);
+            function(memory.memory_begin, memory.memory_length_p->load(::std::memory_order_acquire));
         }
 
         inline constexpr void refresh_active_element_call_indirect_view(
@@ -7463,13 +7767,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
 
         enum class active_segment_result { ok, data_out_of_bounds, table_out_of_bounds, memtag_initialization_failed };
+        enum class active_segment_pass { all, child_private_storage, child_imported_data };
 
-        template <initialization_purpose Purpose>
+        template <active_segment_pass Pass = active_segment_pass::all, initialization_purpose Purpose>
         [[nodiscard]] inline constexpr active_segment_result apply_wasm1_active_element_and_data_segments_for_module_in_context(initialization_context<Purpose>& world,
             ::uwvm2::utils::container::u8string_view curr_module_name,
-            ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt,
-            bool defer_imported_data = false) noexcept
+            ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& curr_rt) noexcept(Purpose == initialization_purpose::ordinary || Pass == active_segment_pass::child_imported_data)
         {
+            static_assert(Pass == active_segment_pass::all || Purpose == initialization_purpose::threaded_child);
             ::uwvm2::runtime::gc::scoped_gc_root_graph_administration gc_administration{};
             curr_rt.gc_collection_phase.publish_active_segments(false);
             using table_elem_type = ::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_type_t;
@@ -7489,13 +7794,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 ::std::size_t elem_active_applied{};
                 ::std::size_t data_active_applied{};
 
-                materialize_wasm1p1_element_expr_payloads_in_context(world, curr_rt);
+                if constexpr(Pass != active_segment_pass::child_imported_data)
+                { materialize_wasm1p1_element_expr_payloads_in_context(world, curr_rt); }
 
                 // element (wasm1: active segments)
                 for(auto& elem_seg: curr_rt.local_defined_element_vec_storage)
                 {
                     auto& elem{elem_seg.element};
-                    if(elem.kind != ::uwvm2::uwvm::runtime::storage::wasm_element_segment_kind::active || ::uwvm2::uwvm::runtime::storage::wasm_element_segment_is_dropped(elem)) { continue; }
+                    if(Pass == active_segment_pass::child_imported_data || elem.kind != ::uwvm2::uwvm::runtime::storage::wasm_element_segment_kind::active ||
+                       ::uwvm2::uwvm::runtime::storage::wasm_element_segment_is_dropped(elem)) { continue; }
                     ++elem_active_applied;
 
                     if(elem_seg.element_type_ptr != nullptr)
@@ -7712,10 +8019,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             // [safe                         ]
                             //                   ^^ i is bounded by element_count from this exact pointer pair.
                             auto const payload{externref_begin[i]};
-                            if((exnref_table ? ::uwvm2::uwvm::runtime::storage::retain_runtime_table_exn_payload(target_table, payload)
-                                             : ::uwvm2::uwvm::runtime::storage::retain_runtime_table_extern_payload(target_table, payload)) !=
-                                   ::uwvm2::uwvm::runtime::storage::gc_object_status::ok) [[unlikely]]
-                            { ::fast_io::fast_terminate(); }
+                            auto const retained{exnref_table ? ::uwvm2::uwvm::runtime::storage::retain_runtime_table_exn_payload(target_table, payload)
+                                                             : ::uwvm2::uwvm::runtime::storage::retain_runtime_table_extern_payload(target_table, payload)};
+                            if(!initializer_gc_succeeded<Purpose>(retained)) [[unlikely]] { ::fast_io::fast_terminate(); }
                             auto& slot{target_table->elems.index_unchecked(offset + i)};
                             slot.storage.extern_ptr = payload;
                             slot.type = exnref_table ? table_elem_type::exn_ref : table_elem_type::extern_ref;
@@ -7729,8 +8035,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             // [safe                        ] [safe                          ]
                             //                  ^^ i < element_count and the full table range were checked above.
                             auto const& reference{gc_ref_begin[i]};
-                            if(::uwvm2::uwvm::runtime::storage::retain_runtime_table_reference(target_table, reference) !=
-                               ::uwvm2::uwvm::runtime::storage::gc_object_status::ok) [[unlikely]]
+                            if(!initializer_gc_succeeded<Purpose>(::uwvm2::uwvm::runtime::storage::retain_runtime_table_reference(target_table, reference))) [[unlikely]]
                             { ::fast_io::fast_terminate(); }
                             target_table->elems.index_unchecked(offset + i) =
                                 ::uwvm2::uwvm::runtime::storage::runtime_table_slot_from_gc_reference(reference);
@@ -7817,10 +8122,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     // A private child is compiled before its native worker is
                     // admitted. Shared writes belong to that worker's actual
                     // instantiation turn, not to the cold compiler job.
-                    if(defer_imported_data && data.memory_idx < curr_rt.imported_memory_vec_storage.size()) { continue; }
+                    if(Pass == active_segment_pass::child_private_storage && data.memory_idx < curr_rt.imported_memory_vec_storage.size()) { continue; }
                     ++data_active_applied;
 
-                    if(data_seg.data_type_ptr != nullptr)
+                    // The private child already finalized every offset against its linked immutable globals.
+                    // Its worker still resolves the live memory, checks its current extent, writes and drops in order.
+                    if(Pass != active_segment_pass::child_imported_data && data_seg.data_type_ptr != nullptr)
                     {
                         auto const& expr{data_seg.data_type_ptr->storage.segment.expr};
                         if(expr.opcodes.size() > 1uz ||
@@ -8118,7 +8425,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
 
         template <initialization_purpose Purpose>
-        [[nodiscard]] inline constexpr active_segment_result apply_wasm1_active_element_and_data_segments_after_linking_in_context(initialization_context<Purpose>& world) noexcept
+        [[nodiscard]] inline constexpr active_segment_result apply_wasm1_active_element_and_data_segments_after_linking_in_context(initialization_context<Purpose>& world) noexcept(Purpose == initialization_purpose::ordinary)
         {
             for(auto& [name, rt]: world.modules())
             {
@@ -8141,6 +8448,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         {
             if(module == u8"wasi_snapshot_preview1" || module == u8"wasi_unstable")
             {
+                // The Preview 1 memory64 clock aliases change guest address width only.
+                // Clock selection and resolution remain subject to per-module WASI policy.
+                if(module == u8"wasi_snapshot_preview1" &&
+                   (name == u8"clock_time_get_wasm64" || name == u8"clock_res_get_wasm64")) { return 1u; }
                 if(name.starts_with(u8"fd_") || name.starts_with(u8"path_") || name == u8"poll_oneoff") { return 3u; }
                 if(name.starts_with(u8"sock_")) { return 5u; }
                 if(name == u8"args_get" || name == u8"args_sizes_get" || name == u8"environ_get" ||
@@ -8204,7 +8515,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
         template <initialization_purpose Purpose>
         inline constexpr void initialize_from_wasm_file_in_context(initialization_context<Purpose>& world, ::uwvm2::uwvm::wasm::type::wasm_file_t const& wf,
-                                                        ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& out) noexcept(Purpose == initialization_purpose::ordinary)
+                                                        ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t& out,
+            mmap_reservation_plan const* reservation_plan = nullptr,
+            ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const* source_owners = nullptr) noexcept(Purpose == initialization_purpose::ordinary)
         {
             // Embedding, threaded worlds and restored source graphs must hold
             // the same genuine authorization as the ordinary CLI loader.
@@ -8220,7 +8533,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 {
                     if(wf.requires_verified_execution_authorization())
                     { wsea_require_import_capabilities(world, wf.wasm_module_storage.wasm_binfmt_ver1_storage, wf.authorized_capabilities()); }
-                    initialize_from_binfmt_ver1_module_storage_in_context(world, wf.wasm_module_storage.wasm_binfmt_ver1_storage, wf.wasm_parameter.binfmt1_para, out);
+                    out.memory_policy = wf.wasm_parameter.memory_policy;
+                    out.translation = wf.wasm_parameter.translation;
+                    initialize_from_binfmt_ver1_module_storage_in_context(world, wf.wasm_module_storage.wasm_binfmt_ver1_storage,
+                        wf.wasm_parameter.binfmt1_para, out, reservation_plan, wf.wasm_parameter.initializer_limits, wf.wasm_parameter.memory_pages, source_owners);
                     break;
                 }
 
@@ -9597,6 +9913,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             return error_on_unresolved_imports_after_linking_in_context(world);
         }
 #include "memtag_init.h"
+        [[nodiscard]] inline constexpr bool initialize_runtime_storage(bool defer_active_segments, bool reserve_restore_peer) noexcept;
     }  // namespace details
 
     [[nodiscard]] inline constexpr details::active_segment_result apply_runtime_active_segments(::uwvm2::utils::container::u8string_view module_name) noexcept
@@ -9622,7 +9939,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
     // defers active segments to its ordered per-module start dispatcher.
     // Import incompatibility is an ordinary admission failure. Callers must
     // stop before globals, active segments, compilation or source publication.
-    [[nodiscard]] inline constexpr bool initialize_runtime(bool defer_active_segments = false) noexcept
+    [[nodiscard]] inline constexpr bool details::initialize_runtime_storage(bool defer_active_segments, bool reserve_restore_peer) noexcept
     {
         if(::uwvm2::uwvm::wasm::storage::details::selected_execute_wasm_initialized)
         { ::fast_io::fast_terminate(); } // never clear a sealed owner registry in place
@@ -9650,13 +9967,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 #endif
         }
 
+        details::initialization_context<details::initialization_purpose::ordinary> allocation_world{};
+        details::mmap_reservation_plan reservation_plan{};
+        reservation_plan.defer_owner_mapping = true;
+        reservation_plan.reserve_restore_peer = reserve_restore_peer;
         if(::uwvm2::uwvm::io::show_verbose) [[unlikely]] { details::verbose_info(u8"initializer: Clear runtime storage. "); }
         ::uwvm2::uwvm::runtime::storage::active_runtime_registry().clear();
         details::import_alias_sanity_checked = false;
         details::reset_configured_import_reset_match_counts();
         auto const all_module_size{::uwvm2::uwvm::wasm::storage::all_module.size()};
         details::check_reserve_limit(u8"runtime_modules", all_module_size, initializer_limit.max_runtime_modules);
-        ::uwvm2::uwvm::runtime::storage::active_runtime_registry().reserve(all_module_size);
+#ifdef UWVM_CPP_EXCEPTIONS
+        try
+#endif
+        { ::uwvm2::uwvm::runtime::storage::active_runtime_registry().reserve(all_module_size); }
+#ifdef UWVM_CPP_EXCEPTIONS
+        catch(::std::bad_alloc const&) { ::uwvm2::utils::allocator::resource::initializer_metadata_limit(); }
+#endif
         if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
         {
             details::verbose_info(u8"initializer: Reserve runtime storage (modules=",
@@ -9695,7 +10022,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     }
 
                     details::current_initializing_module_name = module_name;
-                    details::initialize_from_wasm_file(*mod.module_storage_ptr.wf, rt);
+                    details::initialize_from_wasm_file_in_context(allocation_world, *mod.module_storage_ptr.wf, rt, ::std::addressof(reservation_plan));
                     details::current_initializing_module_name = {};
 #if defined(UWVM_RUNTIME_LLVM_JIT)
                     rt.module_name = module_name;
@@ -9788,7 +10115,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
         {
             details::initialization_context<details::initialization_purpose::ordinary> world{};
-            if(!details::prepare_memtag_after_linking_in_context(world)) { return false; }
+            if(!details::prepare_memtag_after_linking_in_context(world, reservation_plan)) { return false; }
         }
 
         if(::uwvm2::uwvm::io::show_verbose) [[unlikely]] { details::verbose_info(u8"initializer: Finalize wasm1 globals. "); }
@@ -9840,6 +10167,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
         return true;
     }
+
+    [[nodiscard]] inline constexpr bool initialize_runtime(bool defer_active_segments = false) noexcept
+    { return details::initialize_runtime_storage(defer_active_segments, false); }
 }
 
 #include "restoration_context.h"

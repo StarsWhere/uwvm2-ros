@@ -39,6 +39,9 @@
 // platform
 # if defined(__linux) || defined(__linux__) || defined(__gnu_linux__)
 #  include <linux/version.h>
+#  if __has_include(<features.h>)
+#   include <features.h>
+#  endif
 # endif
 # if defined(__APPLE__) || defined(__DARWIN_C_LEVEL)
 #  include <TargetConditionals.h>
@@ -956,11 +959,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
                                 u8"UCRT"
 #elif defined(__DARWIN_C_LEVEL)
                                 u8"Darwin"
-#elif defined(__GLIBC__)
+#elif defined(__GLIBC__) && defined(__GLIBC_MINOR__)
                                 u8"GNU LIBC ",
                                 __GLIBC__,
                                 u8".",
                                 __GLIBC_MINOR__
+#elif defined(__GLIBC__)
+                                u8"GNU LIBC ",
+                                __GLIBC__
 #elif defined(__BIONIC__)
                                 u8"Bionic"
 #elif defined(__cloudlibc__)
@@ -1118,25 +1124,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
 #  endif
 # endif
 #endif
-                            // memmory
-                            u8"  * WASM Memory Model: "
-#if defined(UWVM_SUPPORT_MMAP)
-                            u8"Memory Map"
-#else
-# if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-        // Select the multithread allocator backend.
-
-        // check support atomic wait, notify_*
-#  if !(__cpp_lib_atomic_wait >= 201907L)
-                            u8"Unknown"
-#  else
-                            u8"Multi-threaded Memory Allocator"
-#  endif
-# else
-                            u8"Single-threaded Memory Allocator"
-# endif
-#endif
-                            u8"\n"
+                            u8"  * WASM Memory Model: Memory Map\n"
                             // thread_local
                             u8"  * C++ thread_local: "
 #if defined(UWVM_USE_THREAD_LOCAL)

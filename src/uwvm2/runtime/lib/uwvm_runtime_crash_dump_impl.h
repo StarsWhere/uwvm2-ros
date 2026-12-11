@@ -53,15 +53,27 @@ extern "C++"
                 auto const& actual=g_runtime.modules.index_unchecked(m);
                 for(auto const& retained:actual.llvm_jit_debug_full_retained_generations)
                 {
-                    if(!retained || !retained->committed || retained->module_id!=m ||
-                       retained->expected_runtime_epoch!=epoch || retained->expected_generation==UINT64_MAX)return false;
+                    if(!retained)return false;
+                    ::std::uint64_t function{},generation{};
+                    if(retained->committed)
+                    {
+                        if(retained->module_id!=m || retained->expected_runtime_epoch!=epoch ||
+                           retained->expected_generation==UINT64_MAX)return false;
+                        function=retained->function_index;generation=retained->expected_generation+1u;
+                    }
+                    else
+                    {
+                        generation=checkpoint_root_generation_publication_bridge::retained_restored_generation(actual,*retained);
+                        if(!generation)return false;
+                        function=actual.runtime_module->imported_function_vec_storage.size()+retained->local_index;
+                    }
                     auto const begin=reinterpret_cast<::std::uintptr_t>(retained->code.body.code_begin);
                     auto const end=reinterpret_cast<::std::uintptr_t>(retained->code.body.code_end);
                     auto const base=reinterpret_cast<::std::uintptr_t>(retained->section_bytes.data());
                     if(begin<base || end<begin || end-base>retained->section_bytes.size() || end-begin>PTRDIFF_MAX-32u)return false;
                     static_image image{};image.owned.resize(32u+static_cast<::std::size_t>(end-begin));
-                    archive::detail::put(image.owned,0,m,8);archive::detail::put(image.owned,8,retained->function_index,8);
-                    archive::detail::put(image.owned,16,retained->expected_generation+1u,8);
+                    archive::detail::put(image.owned,0,m,8);archive::detail::put(image.owned,8,function,8);
+                    archive::detail::put(image.owned,16,generation,8);
                     archive::detail::put(image.owned,24,end-begin,8);
                     ::std::memcpy(image.owned.data()+32u,retained->code.body.code_begin,static_cast<::std::size_t>(end-begin));
                     records.push_back({archive::component::effective_code,archive::completeness::complete,id++,1u,image.owned.size()});
@@ -228,6 +240,11 @@ extern "C++"
                        retained->expected_generation==frame.function_generation-1u)
                     { code=::std::addressof(retained->code);break; }
                 }
+                if(!code)
+                {
+                    auto const* body=checkpoint_root_generation_publication_bridge::current_restored_body(record,local,frame.function_generation);
+                    if(body)code=::std::addressof(body->code);
+                }
                 if(code==nullptr) return false;
             }
             auto const& params{function.function_type_ptr->parameter};
@@ -391,9 +408,14 @@ extern "C++"
                     }
                     unsigned ros_required{};
                     for(auto const& object:complete.graph->objects)
+                    {
                         if(object.kind==::uwvm2::uwvm::debugger::checkpoint::object_kind::host_resource && object.flags==3u &&
                            object.words[0u]==::uwvm2::uwvm::debugger::checkpoint::builtin_ros_v1_binding_kind)
                             ros_required|=object.words[1u]<=2u?1u:2u;
+                        else if(object.kind==::uwvm2::uwvm::debugger::checkpoint::object_kind::host_resource && object.flags==3u &&
+                                object.words[0u]==::uwvm2::uwvm::debugger::checkpoint::builtin_ros_v2_binding_kind)
+                            ros_required|=4u;
+                    }
                     unsigned ros_captured{};
                     ros_streams.resize(complete.ros_environments.size());
                     for(::std::size_t n{};n<complete.ros_environments.size();++n)
@@ -401,7 +423,7 @@ extern "C++"
                         auto const& environment=complete.ros_environments[n];
                         if(!environment || environment->recording!=complete.graph->recording_id || !ros_streams[n].bind(environment))
                             return {.status=error::inconsistent_capture};
-                        auto bit=environment->backend==1?1u:2u;
+                        auto bit=environment->backend==1?1u:(environment->backend==2?2u:4u);
                         if(ros_captured&bit)return {.status=error::inconsistent_capture};
                         ros_captured|=bit;static_records.push_back(ros_streams[n].record());
                     }
@@ -489,7 +511,7 @@ extern "C++"
                             auto const& shadow{actual.memory.memtag_shadow};
                             if(shadow.enabled())
                             {
-                                memory.tags.enabled=true;memory.tags.bits=shadow.width()==::uwvm2::extension::memtag::address_width::i32 ? 4u:8u;
+                                memory.tags.enabled=true;memory.tags.bits=4u;
                                 memory.tags.context=::std::addressof(context);memory.tags.read=read_tags;
                                 if(readable)
                                 {memory.tags.state=core::capture::complete;context.tags={0u,context.bytes/16u};memory.tags.regions={::std::addressof(context.tags),1u};}
@@ -555,6 +577,17 @@ extern "C++"
                 // resumable checkpoint. Portable state has its own typed record.
                 static_records.push_back({archive::component::wasm_inspection,archive::completeness::partial,
                     0u,1u,measured.bytes,::std::addressof(dump),emit_core});
+#if defined(UWVM_IMPORT_ROSV2)
+                namespace scene=::uwvm2::uwvm::debugger::scene_state;
+                static_image observation;
+                try
+                {
+                    if(scene::capture_observation(stop_identifier,observation.owned))
+                        static_records.push_back({archive::component::wasm_inspection,archive::completeness::partial,
+                            1u,scene::observation_schema,observation.owned.size(),::std::addressof(observation),static_image::emit});
+                }
+                catch(::std::bad_alloc const&) {} // The Core Dump remains available without the optional observation.
+#endif
                 return emit_archive(archive::visibility::full);
                 // Destruction: detached metadata -> host gate -> pause transition
                 // -> true generation lease. No resume is performed by exporting.

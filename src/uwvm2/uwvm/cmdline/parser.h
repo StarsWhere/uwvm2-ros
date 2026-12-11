@@ -45,6 +45,7 @@
 # include <uwvm2/uwvm/utils/ansies/impl.h>
 # include <uwvm2/uwvm/cmdline/params/impl.h>
 # include <uwvm2/uwvm/wasm/loader/dl.h>
+# include <uwvm2/uwvm/wasm/loader/load_and_check_modules.h>
 # include "params.h"
 #endif
 
@@ -354,6 +355,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
             // Here, guard will perform destructors.
         }
 
+#if defined(UWVM_IMPORT_ROSV2)
+        // Offline review must be classified before options that can load native
+        // code, start an effectful sink or return early. Tokens following --run
+        // are guest arguments and never select this host operation.
+        bool offline_scene_review{};
+        for(auto item=pr.begin()+1u;item!=end_pos;++item)
+            offline_scene_review|=item->para==::std::addressof(params::ros_scene_dump_effective_policy);
+        if(offline_scene_review)
+        {
+            bool invalid=wasm_file_ppos!=nullptr||end_pos[-1].para!=::std::addressof(params::ros_scene_dump_effective_policy);
+            for(auto item=pr.begin()+1u;item!=end_pos;++item)
+                if(auto p=item->para;p!=nullptr)
+                    invalid|=p->cate!=::uwvm2::utils::cmdline::categorization::ros_scene||
+                        p==::std::addressof(params::ros_scene_check);
+            if(invalid)
+            {
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                    u8"uwvm: [error] --ros-scene-dump-effective-policy requires a final, scene-only offline command; execution and other early exits are unavailable.");
+                return parsing_return_val::returnm1;
+            }
+        }
+#endif
 #if defined(UWVM_IMPORT_ROSV2) && defined(UWVM_SUPPORT_PRELOAD_DL)
         // ROSv2 owns a fixed VM process boundary. Detect both option orders and
         // aliases before any native constructor, signature check or callback.
@@ -374,14 +397,31 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
         }
 #endif
 
-        // Resolve the complete feature policy before ANY Wasm preload parses
-        // declarations. Baselines and explicit overrides compose in either order;
-        // a late disable must not leave an earlier preload admitted more broadly.
+        // Final host policy applies to all explicit preloads, in either CLI order.
+        // end_pos excludes --run and the guest argument tail.
+        auto before_preload = [](auto const* parameter) constexpr noexcept
+        {
+            return params::is_wasm_module_policy_parameter(parameter) ||
+                parameter == ::std::addressof(params::wasm_set_initializer_limit) ||
+                parameter == ::std::addressof(params::wasm_set_resource_limit);
+        };
+        ::std::size_t requested_preloads{};
         for(auto current{pr.begin() + 1u}; current != end_pos; ++current)
         {
-            if(!::uwvm2::uwvm::cmdline::params::is_wasm_feature_parameter(current->para)) { continue; }
-            if(current->para->handle(pr.begin(), current, pr.end()) != ::uwvm2::utils::cmdline::parameter_return_type::def)
+            if(current->para == ::std::addressof(params::wasm_preload_library)
+#if defined(UWVM_SUPPORT_PRELOAD_DL)
+               || current->para == ::std::addressof(params::wasm_register_dl)
+#endif
+            ) { ++requested_preloads; } // one counted callback per argv record.
+            if(!before_preload(current->para)) { continue; }
+            if(current->para->handle(pr.begin(), current, end_pos) != ::uwvm2::utils::cmdline::parameter_return_type::def)
             { return parsing_return_val::returnm1; }
+        }
+        if((requested_preloads != 0uz || wasm_file_ppos != nullptr) &&
+           !::uwvm2::uwvm::wasm::loader::permits_registered_modules(requested_preloads))
+        {
+            ::uwvm2::uwvm::io::host_diagnostic_write("uwvm: [error] requested module graph exceeds the process runtime_modules limit.");
+            return parsing_return_val::returnm1;
         }
 
 #if defined(UWVM_SUPPORT_PRELOAD_DL)
@@ -504,7 +544,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
             {
                 auto const cp{curr_pr->para};
 
-                if(cp == nullptr || ::uwvm2::uwvm::cmdline::params::is_wasm_feature_parameter(cp))
+                if(cp == nullptr || before_preload(cp))
                 {
                     // nonparametric
                     continue;

@@ -139,7 +139,8 @@ namespace uwvm2::imported::ros::scene::communication_worker
             {
                 std::construct_at(std::addressof(type_name));std::construct_at(std::addressof(encoding_name));
                 std::construct_at(std::addressof(scratch));std::construct_at(std::addressof(retained));
-                std::construct_at(std::addressof(consumer));std::construct_at(std::addressof(pending));return;
+                std::construct_at(std::addressof(consumer));std::construct_at(std::addressof(pending));
+                std::construct_at(std::addressof(limits.wake));return;
             }
             retire();
         }

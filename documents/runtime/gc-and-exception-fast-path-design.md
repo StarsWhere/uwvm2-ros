@@ -196,6 +196,144 @@ The source-only identity and matching RT/CLI requirements are in
 
 ## Current exception candidate
 
+Full LLVM compilation can forward an exact local throwing leaf to a lexical
+catch. The emitter recognizes an immutable body containing only numeric
+parameter reads followed by a defined-tag throw and the function end. It
+selects the first matching clause from the innermost protected block outward.
+A plain typed catch receives the original scalar or vector SSA values. A plain
+catch-all discards them. Both become a branch to the existing target block
+without constructing an exception or unwinding a native frame.
+
+The normal full-module validation pass still checks the original caller and
+callee before publication. Debug and patchable entries, checkpoint recording,
+threaded host execution, imported tags and effectful callees use the applicable
+existing exception path.
+
+An immediate `throw_ref` can also forward the original payload. The first
+matching reference clause must belong to the current `try_table` and target
+the end of its immediately enclosing plain block. The direct call's bounded
+instruction suffix must contain at most eight drops followed by the inner
+end, an unreachable instruction, the plain block end and `throw_ref`.
+The rethrow therefore consumes the caught reference before any guest
+observation. The compiler searches the surviving outer frames and requires
+their first matching clause to be a plain catch. Both typed `catch_ref` and
+`catch_all_ref` use that rule. Other reference flows, including those that
+pass through loop headers or reach another reference-catching handler, keep
+materialized exception propagation.
+
+A numeric `throw` with a statically selected `catch_ref` or `catch_all_ref`
+in the same function can construct and publish its real exception before
+branching. The bridge decodes the same validated payload, captures the real
+live throwing frame and its callers, and issues the carrier through the
+ordinary GC registry. Full compilation snapshots the live roots before
+issuance and publishes the new carrier as a root before the catch branch.
+The handler can store the reference, use it after the originating function
+has returned and rethrow the original value with its original diagnostic
+trace. Native errors from the bridge still use the function's existing
+cleanup edge. A reference catcher in a different function and any tuple
+that carries reference payloads use native propagation.
+
+On Linux x86-64, the first eligible capture site inside a Wasm loop can
+reuse the compact stack of an earlier capture at that site. The LLVM emitter
+resets a private token slot on function entry and on direct self-tail
+reentry. Recursion allocates a separate slot for each frame. Only the
+generated capture call receives the slot address. The runtime checks the
+original tag, the current diagnostic symbol owner, the first Wasm frame
+and the active GC root frame when present. A trace qualifies only after
+the native unwind reached the proven outer boundary and completed the
+logical frame merge.
+
+The slot holds an opaque registry token and adds no GC root. A retired
+token or incomplete snapshot triggers a fresh unwind. Each capture still
+creates its own payload and issues its own exception reference. An escaped
+reference keeps the original immutable trace after the producing
+activation ends. Debug, checkpoint and other ineligible paths keep their
+existing capture behavior.
+[Activation regression](../../test/0017.runtime/llvm_eh_capture_activation_trace.wat)
+
+In a memory-fed Linux x86-64 workload, each of 100,000 throws retains a
+reference in one of 64 table slots. After timing, the workload rethrows
+every retained reference and checks its payload against the original data.
+The seven-run median fell from 504.541 ms to 217.915 ms. Native
+`std::exception_ptr` took 38.646 ms and Wasmtime Cranelift took 12.623 ms.
+The native reference keeps the exception payload without the VM's stack
+snapshot. Ordinary control medians were 83.415 µs and 82.870 µs in the VM
+builds. Both were built with `-O3 -g`.
+
+With activation-local trace reuse, the same 100,000-capture workload took
+15.487 ms against 220.468 ms in a new paired run. Native C++ with
+`std::exception_ptr` took 39.641 ms and Wasmtime Cranelift took 12.806 ms.
+A separate control made 16 million indirect calls to a function that
+contains a cold capture. It verified zero catches during timing, then
+entered that handler and checked its retained payload. The two VM medians
+were 23.072 ms and 23.069 ms.
+
+GDB observed ten captures in the baseline fixture and five with reuse.
+The retained exception traces preserved distinct caller and recursive
+frames. A separate test exceeded the bounded unwind depth and produced
+the same truncated trace on both builds, with two real captures each.
+
+The local-capture regression checks bit-exact numeric fields, tag ordering,
+preserved local and operand-stack roots, and a reference catch targeting a
+loop. It rethrows references after storage and checks mutation through the
+original reference-bearing payload. [Local capture regression](../../test/0017.runtime/llvm_eh_local_capture_observable.wat)
+
+The focused executable test exercises clause ordering, distinct tag identity,
+loop targets, ordinary control flow, bit-exact mixed payloads and exception
+reference propagation.
+[Focused Wasm regression](../../test/0017.runtime/llvm_eh_leaf_catch.wat)
+
+The rethrow fixture also checks a secondary branch into the capture block,
+a reference target at a different label depth, a visible effect between the
+capture and rethrow, and repeated access to the same mutable GC payload from a
+saved exception. [Rethrow regression](../../test/0017.runtime/llvm_eh_nonescaping_rethrow.wat)
+
+The same fixture verifies a nullable loop parameter whose later incoming
+reference comes from a catch. During LLVM emission, PHI-dependent reference
+tests keep their tag comparison until the control graph is complete.
+Memory bounds lowering likewise requires a proof independent of unfinished
+PHIs. A constant AND mask can still prove a bound for every incoming value.
+
+The design follows the explicit result edge seen in the Herbception compiler's
+x86-64 output. That compiler returns a payload with a carry flag for the error
+edge and its caller can select that edge with an ordinary conditional jump.
+The Wasm lowering proves the edge before generating machine code. It reuses
+the existing catch PHIs and keeps the guest and native calling conventions.
+
+On Linux x86-64, an `-O3 -g` VM build compiled a memory-fed rolling checksum of
+100,000 iterations. Both VM builds read the same 8 KiB data table and produced
+checksum 325217725. The guest clock measured a median of 513.587 ms before the
+change and 70.482 µs afterward over seven runs on one core. The equivalent
+native C++ recurrence took 73.352 µs and Wasmtime Cranelift took 14.464 ms.
+The ordinary call inside the same try took 70.177 µs before and 70.479 µs
+after. These are execution timings and exclude LLVM compilation and startup.
+
+The relocated JIT function contained a call and exception handling calls
+before the change. Afterward it contained the indexed load, dependent multiply
+and XOR, loop backedges and return. VTune hardware samples filtered to the
+target PID identified libunwind's frame decoding in the baseline. The
+optimized JIT addresses lacked named VTune frames in this build. GDB captured
+the complete typed entry from the actual loaded JIT mapping for the assembly
+comparison.
+
+The immediate-rethrow variant uses the same 8 KiB data table, 100,000
+iterations and checksum 325217725. The pre-optimization Linux x86-64 VM
+measured 812.983 ms and the immediate-rethrow VM measured 71.398 µs. Native
+C++ took 76.566 µs and Wasmtime Cranelift took 28.576 ms. The ordinary control
+took 77.846 µs before the change and 71.478 µs after. These are seven-run
+execution medians from a single pinned CPU. An escaping or observable
+reference still incurs the costs of materializing an exception.
+
+The two Core 3 exception scripts at WebAssembly/spec revision
+`2e44bf79e68cc4fe689f43eea8e7d25b6fdfbce1` supplied 61 invocation assertions.
+Both VM builds matched 48 returns, 11 uncaught exceptions and two traps when
+the unchanged binary modules were loaded with their original registration
+bindings. Authenticated debugger sessions stopped on the original leaf and
+on its replacement generation and observed the expected distinct results.
+The [seeded numerical test](../../test/0017.runtime/run_llvm_leaf_eh_random.py)
+also runs the generated Wasm through Wasmtime and checks the original payload
+bits after both direct and materialized catches.
+
 The R5C private numeric island uses a caller-owned native context, passed as the
 first hidden internal argument; the public function ABI is unchanged and a
 multi-result output buffer remains last. Actual validator/type admission rejects

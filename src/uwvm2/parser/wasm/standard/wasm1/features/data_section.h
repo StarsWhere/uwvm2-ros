@@ -70,7 +70,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
 
         ::uwvm2::parser::wasm::standard::wasm1::section::section_span_view sec_span{};
 
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::features::final_data_type_t<Fs...>> datas{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::features::final_data_type_t<Fs...>> datas{};
     };
 
     /// @brief This function only performs type stack matching, not computation.
@@ -151,6 +151,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             }
             else
             {
+                count_const_expr_opcode(module_storage, fs_para, section_curr, err);
                 switch(section_curr_c8)
                 {
                     [[unlikely]] case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(
@@ -628,6 +629,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             }
         }
 
+        check_encoded_count(data_count, 2uz, data_count_next, section_end, ::uwvm2::parser::wasm::base::wasm_parse_error_code::invalid_data_count, err);
+        count_section_storage(module_storage, fs_para, data_count, sizeof(typename decltype(datasec.datas)::value_type), section_curr, err);
         datasec.datas.reserve(static_cast<::std::size_t>(data_count));
 
         ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 data_counter{};  // use for check

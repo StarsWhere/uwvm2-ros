@@ -9,12 +9,12 @@ const {ROUNDING} = require("./memory_values");
 const PERMISSIONS = ["full", "read-only", "limited", "none"];
 const KINDS = {memory: "Memory", registers: "Registers", wasip1: "WASIp1", wasithread: "WASI Threads", ros: "u2rosv1", scene: "u2rosv2 · Robot scene", preloaddl: "preloaddl", diagnostics: "Diagnostics", breakpoints: "Breakpoints", watch: "Watch"};
 const KIND_ICONS = {memory: "database", registers: "symbol-numeric", wasip1: "terminal", wasithread: "list-tree", ros: "radio-tower", scene: "shield", preloaddl: "file-binary", diagnostics: "info", breakpoints: "debug-breakpoint", watch: "eye"};
-const WASI_GROUPS = {args: "Arguments", env: "Environment", fds: "Descriptors", preopens: "Preopens", policy: "Policy", calls: "Recorded calls"};
-const WASI_ICONS = {args: "list-flat", env: "symbol-field", fds: "files", preopens: "folder-opened", policy: "law", calls: "record"};
+const WASI_GROUPS = {args: "Arguments", env: "Environment", fds: "Descriptors", preopens: "Preopens", checkpoints: "Checkpoints", policy: "Policy", calls: "Recorded calls"};
+const WASI_ICONS = {args: "list-flat", env: "symbol-field", fds: "files", preopens: "folder-opened", checkpoints: "history", policy: "law", calls: "record"};
 const ROS_GROUPS = {capabilities: "Capabilities", sessions: "Sessions", queues: "Queues", services: "Services", actions: "Actions",
   parameters: "Parameters", tf: "Transforms", graph: "Graph", stats: "Interface statistics", calls: "Call statistics",
   trace: "Call metadata", journal: "Recorded calls"};
-const SCENE_GROUPS = {authority: "Authority", resources: "Resources"};
+const SCENE_GROUPS = {authority: "Authority", resources: "Resources", policy: "Import policy", journal: "Recorded calls", audit: "Audit counters"};
 const ROS_POLICY = "policy";
 const COLUMN_WIDTHS = [1, 2, 4, 8, 16, 32, 64];
 
@@ -253,10 +253,13 @@ function view(model) {
     base.watch = {rows: model.watchRows || [], values: model.data || {}, children: model.watchChildren || {}};
   } else if (model.kind === "registers") {
     base.registers = {rows: model.data ? model.data.variables : [], frame: model.data ? model.data.frameName : undefined,
-      available: !!model.data, canWrite: permission.canWrite};
+      boundary: model.data ? model.data.boundary : undefined,
+      available: !!model.data, canWrite: permission.canWrite, canCapture: model.permission === "full" && !!model.sessionId && !model.running};
   } else if (model.kind === "diagnostics") {
     base.diagnostics = {details: model.data || {}, text: model.diagnostics || (model.data && model.data.Status) || "",
-      permission: model.permission, stopId: model.stopId, dumpPath: model.dumpPath || "", initialSection: model.focusDump ? "capture" : "overview",
+      permission: model.permission, stopId: model.stopId, dumpPath: model.dumpPath || "",
+      recordPath: model.recordPath || model.dumpPath || "", historyPath: model.historyPath || "",
+      initialSection: model.focusDump ? "capture" : "overview",
       dumpReply: model.dumpReply, dumpPolicy: model.dumpPolicy, disclosure: model.dumpDisclosure,
       restorePath: model.restorePath || "", restoreEnvironment: model.restoreEnvironment || "current",
       restoreBindings: model.restoreBindings || "", restoreReply: model.restoreReply,
@@ -272,6 +275,8 @@ function view(model) {
     const data = model.data;
     base.wasip1 = {
       module: model.module, groups: WASI_GROUPS, icons: WASI_ICONS, active: model.wasiGroup,
+      canEdit: model.permission === "full" && !!model.stopId && !model.retired,
+      checkpointPath: model.checkpointPath || "", checkpointResult: model.checkpointResult,
       policy: data && data.policy ? {...groupRows(data.policy), total: data.policy.total, more: !!data.policy.more,
         status: data.policy.status, available: data.policy.available !== false, hasNext: data.policy.more, start: model.policyPage,
         back: !!(model.policyHistory && model.policyHistory.length)} : undefined,
@@ -299,12 +304,15 @@ function view(model) {
     base.footer.push({icon: "shield", text: "Read-only launch inventory · Native code and addresses are outside Wasm debugging"});
   } else if (model.kind === "scene") {
     const data = model.data && model.data.internal;
-    base.scene = {groups: SCENE_GROUPS, active: model.sceneGroup, unavailable: model.data?.unavailable,
+    base.scene = {groups: SCENE_GROUPS, active: model.sceneGroup, filters: model.sceneTraceFilters || {}, unavailable: model.data?.unavailable,
+      exportPath: model.exportPath || "", exportResult: model.exportResult,
       view: data ? {...groupRows(data), total: data.total, next: data.next, more: !!data.more,
-        start: data.start, available: data.available !== false, status: data.status,
+        journal: data.journal, calls: data.calls, start: data.start, available: data.available !== false, status: data.status,
         back: !!(model.groupHistory && model.groupHistory.length)} : undefined};
     base.footer.push({icon: "shield", text: "Read-only scene metadata"});
     base.footer.push({icon: "info", text: "Guest self reports are read-only after ROSv2 binding; other-module inspection and message routes require separate explicit authority"});
+    if (model.sceneGroup === "policy")
+      base.footer.push({icon: "lock", text: "Import exposure applies to environment members. Resource grants are listed separately under Authority."});
     if (data && Array.isArray(data.rows) && data.rows.some(row => row && row.type && row.type.text === "module.call"))
       base.footer.push({icon: "info", text: "Registered message counts only; occupied slots retain cleanup responsibility. Quarantine means erasure could not be confirmed. Viewing never reads payloads or expires a call"});
     if (data && Array.isArray(data.rows) && data.rows.some(row => row?.type?.text === "module.call" && row.clear_after_copy === false))

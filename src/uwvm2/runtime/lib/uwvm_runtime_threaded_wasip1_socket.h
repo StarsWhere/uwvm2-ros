@@ -127,9 +127,8 @@ extern "C++"
         ::std::uint64_t completed,bool with_address,::std::uint64_t address) noexcept -> error
     {
         if((flags&~4u)!=0u)return error::einval;
-        if(!call.aligned(completed,4u))return error::efault;
-        
         if(!call.bounds(completed,4u)||(with_address&&!call.bounds(address,20u)))return error::efault;
+        if(!call.aligned(completed,4u))return error::einval;
         fd_pin pinned{};auto acquired=pinned.acquire(call,guest,right::right_sock_accept,true);
         if(acquired.failure!=error::esuccess)return acquired.failure;
         namespace manager=::uwvm2::imported::wasi::wasip1::fd_manager;
@@ -170,29 +169,11 @@ extern "C++"
         resource.wasi_fd_storage.reset_type(manager::wasi_fd_type_e::file);
         resource.wasi_fd_storage.storage.file_fd=::std::move(native);
         pinned.unlock();
-        auto& table=call.env.fd_storage;::std::uint32_t number{};
-        {
-            ::uwvm2::utils::mutex::rw_fair_unique_guard_t lock{table.fds_rwlock};
-            if(call.stopped())return error::ecanceled;
-            auto const live=table.opens.size()-table.closes.size()+table.renumber_map.size();
-            if(live>=table.fd_limit)return error::emfile;
-            if(!table.closes.empty())
-            {
-                auto index=table.closes.back_unchecked();table.closes.pop_back_unchecked();
-                table.opens[index]=::std::move(child);number=static_cast<::std::uint32_t>(index);
-            }
-            else
-            {
-                if(table.opens.size()>=INT32_MAX)return error::emfile;
-                number=static_cast<::std::uint32_t>(table.opens.size());table.opens.emplace_back(::std::move(child));
-                while(table.opens.size()<INT32_MAX)
-                {
-                    auto it=table.renumber_map.find(static_cast<int>(table.opens.size()));
-                    if(it==table.renumber_map.end())break;
-                    table.opens.push_back(it->second.release());table.renumber_map.erase(it);
-                }
-            }
-        }
+        auto& table=call.env.fd_storage;
+        manager::fd_slot_reservation reserved{};
+        auto const reserve_err=reserved.reserve(table,[&]() noexcept {return call.stopped();});
+        if(reserve_err!=error::esuccess)return reserve_err;
+        auto const number=static_cast<::std::uint32_t>(reserved.descriptor());
         if(with_address)
         {
             ::std::array<::std::byte,20> raw{};
@@ -208,6 +189,9 @@ extern "C++"
             }
             if(!call.copy_out(address,raw))return error::efault;
         }
-        return call.store<4>(completed,number)?error::esuccess:error::efault;
+        if(!call.store<4>(completed,number))return error::efault;
+        reserved.commit(*child.fd_p);
+        if(call.env.debug_fd_created!=nullptr)call.env.debug_fd_created(number);
+        return error::esuccess;
     }
 }

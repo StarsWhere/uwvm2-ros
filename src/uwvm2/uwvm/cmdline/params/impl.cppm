@@ -47,6 +47,7 @@ export import :wasm_set_initializer_limit;
 export import :wasm_set_resource_limit;
 export import :wasm_memory_grow_strict;
 export import :wasm_feature;
+export import :wasm_policy;
 
 // runtime
 export import :runtime_compiler_log;
@@ -59,7 +60,6 @@ export import :runtime_llvm_jit_full_policy;
 export import :runtime_llvm_jit_exception_dispatch;
 export import :runtime_llvm_jit_cache_path;
 export import :runtime_llvm_jit_cache_seal_process;
-export import :runtime_disable_memtag;
 export import :runtime_memtag_mode;
 export import :runtime_int;
 export import :runtime_uwvm_int_disable_loop_unwind;

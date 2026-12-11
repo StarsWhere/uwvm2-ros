@@ -15,7 +15,7 @@ import re
 import shlex
 import subprocess
 
-from vm_matrix import SIMD, assertion, c, sec, u
+from vm_matrix import SIMD, assertion, c, sec, u, memory_limits
 from vm_diagnostics import fault_matches, human_fault
 
 HEADER = b"\0asm\x01\0\0\0"
@@ -58,15 +58,18 @@ def globals_v2(entries, version=2):
     return u(version) + u(len(entries)) + b"".join(u(index) + u(address) + u(length) for index, address, length in entries)
 
 
-def module(code=b"", widths=(32,), *, imports=(), sections=(), data=(), start=False, export_memory=False):
+def module(code=b"", widths=(32,), *, imports=(), ordinary=(), sections=(), data=(), start=False, export_memory=False, memory32_adm=4):
     """imports contains (module, field, address_bits); data uses None for passive."""
     result = HEADER + sec(1, b"\x01\x60\0\0")
-    limits = lambda bits: u(5 if bits == 64 else 1) + u(1) + u(2)
+    def limits(index, bits):
+        return memory_limits(bits == 64, tagged=index not in ordinary, memory32_adm=memory32_adm)
     if imports:
-        result += sec(2, u(len(imports)) + b"".join(text(owner) + text(field) + b"\x02" + limits(bits) for owner, field, bits in imports))
+        types = (text(owner) + text(field) + b"\x02" + limits(i, bits)
+                 for i, (owner, field, bits) in enumerate(imports))
+        result += sec(2, u(len(imports)) + b"".join(types))
     result += sec(3, b"\x01\0")
     if widths:
-        result += sec(5, u(len(widths)) + b"".join(limits(bits) for bits in widths))
+        result += sec(5, u(len(widths)) + b"".join(limits(i, bits) for i, bits in enumerate(widths, len(imports))))
     exports = text("_start") + b"\0\0"
     if export_memory:
         exports += text("memory") + b"\x02\0"
@@ -183,7 +186,7 @@ def bulk_cases():
                     expected = 121 if mode == "empty-oob" else 122 if mode.startswith("bad") else 0
                     diagnostic = "out of bounds" if expected == 121 else "memory tag mismatch" if expected == 122 else ""
                     yield Case(f"copy-{destination_bits}-{source_bits}-tags{dst_tag or 0}{src_tag or 0}-{mode}",
-                               module(code, (destination_bits, source_bits), data=((1, 32, b"Q"*128),)), expected, diagnostic)
+                               module(code, (destination_bits, source_bits), ordinary=tuple(i for i, tag in enumerate((dst_tag, src_tag)) if tag is None), data=((1, 32, b"Q"*128),)), expected, diagnostic)
     for bits in (32, 64):
         for index in (0, 1):
             for operation in ("fill", "init"):
@@ -222,20 +225,21 @@ def bulk_cases():
 
 def metadata_cases():
     admission = "wasmmte admission failed"
+    parser_admission = "invalid or disabled wasmmte global metadata"
     for bits in (32, 64):
         section = (LINEAR_GLOBALS, globals_v2(((1, 32, 32),)))
-        # No MTE instruction occurs in this body: the metadata alone must mark
+        # No MTE instruction occurs in this body: the metadata initializes tags on
         # memory 1, making the raw zero-tag load fail after active-data copy.
         code = c(32, bits) + memory(0x28, 1) + b"\x1a"
         raw = module(code, (bits, bits), sections=(section,), data=((1, 32, b"Q"*32),))
-        yield Case(f"globals-only-activates-{bits}", raw, 122, "memory tag mismatch")
+        yield Case(f"globals-on-tagged-owner-{bits}", raw, 122, "memory tag mismatch")
         yield Case(f"globals-only-disabled-{bits}", raw, disabled=True)
-        yield Case(f"globals-feature-disabled-{bits}", raw, 127, admission, extension_disabled=True)
+        yield Case(f"globals-feature-disabled-{bits}", raw, 127, "parser.memtag on", extension_disabled=True)
         # A raw address with high bits on the neighbouring ordinary owner must
         # still be a bounds failure; silently activating it would yield MTE.
-        shift = 28 if bits == 32 else 56
+        shift = bits - 4
         neighbour = c((3 << shift), bits) + memory(0x28, 0) + b"\x1a"
-        yield Case(f"globals-neighbour-ordinary-{bits}", module(neighbour, (bits, bits), sections=(section,)), 121, "out of bounds")
+        yield Case(f"globals-neighbour-ordinary-{bits}", module(neighbour, (bits, bits), ordinary=(0,), sections=(section,)), 121, "out of bounds")
         code = assertion(c(32, bits) + mte(0x27, 1) + memory(0x2d, 1), 81)
         code += assertion(c(32, bits) + memory(0x2d, 0), 0)
         yield Case(f"globals-selected-owner-{bits}", module(code, (bits, bits), sections=(section,), data=((1, 32, b"Q"*32),)))
@@ -261,7 +265,8 @@ def metadata_cases():
             payload = u(1)+u(1)+u(32)+u(16) if owner_format == "memtag.globals" else globals_v2(((0, 32, 16),))
             owner = module(widths=(bits,), export_memory=True, sections=((owner_format, payload),))
             raw = module(widths=(), imports=(("owner", "memory", bits),), sections=((LINEAR_GLOBALS, globals_v2(((0, 32, 16),))),))
-            yield Case(f"globals-cross-module-{bits}-{owner_format}", raw, 127, admission, (("owner", owner),))
+            wanted = parser_admission if owner_format == "memtag.globals" else admission
+            yield Case(f"globals-cross-module-{bits}-{owner_format}", raw, 127, wanted, (("owner", owner),))
     code = assertion(c(32) + mte(0x27, 0) + memory(0x28, 0), 0)
     code += assertion(c(32, 64) + mte(0x27, 1) + memory(0x28, 1), 0)
     yield Case("globals-mixed-address-widths", module(code, (32, 64), sections=((LINEAR_GLOBALS, globals_v2(((0, 32, 16), (1, 32, 16)))),)))
@@ -278,18 +283,22 @@ def metadata_cases():
     ]
     for name, payload in malformed:
         raw = module(widths=(32, 64), sections=((LINEAR_GLOBALS, payload),))
-        yield Case("globals-invalid-"+name, raw, 127, admission)
-        yield Case("globals-invalid-disabled-"+name, raw, 127, admission, disabled=True)
+        # Placement and overlap depend on the instantiated owner. Structural
+        # payload errors are rejected earlier by the Wasm file loader.
+        placement = name in {"range", "last-invalid", "byte-overlap", "granule-overlap"}
+        wanted = admission if placement else parser_admission
+        yield Case("globals-invalid-"+name, raw, 127, wanted)
+        yield Case("globals-invalid-disabled-"+name, raw, 127, wanted, disabled=True)
     linear = (LINEAR_GLOBALS, globals_v2(((1, 32, 16),)))
     legacy = ("memtag.globals", u(1)+u(1)+u(32)+u(16))
     for name, sections in (("duplicate", (linear, linear)), ("legacy-first", (legacy, linear)), ("linear-first", (linear, legacy))):
-        yield Case("globals-"+name, module(widths=(32, 32), sections=sections), 127, admission)
+        yield Case("globals-"+name, module(widths=(32, 32), sections=sections), 127, parser_admission)
     for disabled in (False,True):
         yield Case("globals-obsolete-v1-disabled"+str(int(disabled)),
-                   module(sections=(legacy,)),127,"obsolete memtag.globals",disabled=disabled)
+                   module(sections=(legacy,)),127,parser_admission,disabled=disabled)
         yield Case("globals-obsolete-empty-no-memory-disabled"+str(int(disabled)),
                    module(widths=(),sections=(("memtag.globals",u(1)+u(0)),)),
-                   127,"obsolete memtag.globals",disabled=disabled)
+                   127,parser_admission,disabled=disabled)
 
 
 def main():
@@ -334,17 +343,18 @@ def main():
     rows = []
     for case, entry in cases:
         for engine in args.engines.split(","):
-            command = shlex.split(args.runner) + [str(args.vm), "-R"+engine, "--runtime-compile-threads", "0",
-                       "--wasm-feature-enable-memory64",
-                       "--wasm-feature-enable-multi-memory"]
+            command = shlex.split(args.runner) + [str(args.vm), "-R"+engine, "--runtime-compile-threads", "0", "--wasm-policy-global", "runtime.memtag-backend", "software",
+                       "--debug-fault-action", "exit",
+                       "--wasm-policy-global", "parser.memory64", "on",
+                       "--wasm-policy-global", "parser.multi-memory", "on"]
             if engine == "aot":
                 command += ["--runtime-llvm-jit-cache-path", "disable"]
             for preload in entry["preloads"]:
                 command += ["--wasm-preload-library", preload["file"], preload["name"]]
             if case.disabled:
-                command += ["--runtime-disable-memtag"]
+                command += ["--wasm-policy-global", "runtime.memtag", "unchecked"]
             if case.extension_disabled:
-                command += ["--wasm-feature-disable-memtag-extension"]
+                command += ["--wasm-policy-global", "parser.memtag", "off"]
             command += ["--run", entry["file"]]
             done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
             output = done.stdout.decode("utf8", "replace")

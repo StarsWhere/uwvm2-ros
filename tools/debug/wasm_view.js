@@ -33,33 +33,43 @@ function register(vscode,context,sessions) {
     for(const m of panels) {
       if(m.disposed||m.id.session!==session.id)continue;
       const w=pos&&pos.state==="stopped"?pos.wasm:undefined;
-      const here=!!w&&w.module===m.id.module&&w.function===m.id.function;
+      const here=!!w&&String(w.module)===String(m.id.module)&&String(w.function)===String(m.id.function);
       m.movable=pos&&pos.movable?{wasm:!!pos.movable.wasm,reason:(pos.moveReason||{}).wasm||""}:undefined;
-      if(here){if(!pos.native)m.next=undefined;void refresh(m,pos.threadId);continue;}
+      if(here&&!pos.native){m.next=undefined;void refresh(m,pos.threadId);continue;}
       let next;
-      if(here&&pos.native&&m.layout) {
-        const row=m.layout.rows.find(r=>r.offset===String(w.offset));
-        if(row&&w.provenance==="exact"&&String(w.epoch)===String(m.id.epoch)&&String(w.generation)===String(m.id.generation))next={line:row.line,exact:w.exact===true,provenance:w.provenance,stopId:pos.stopId,threadId:pos.threadId,nativePc:pos.nativePc};
+      if(pos&&pos.native&&m.layout) {
+        if(here) {
+          const row=m.layout.rows.find(r=>r.offset===String(w.offset));
+          if(row)next={line:row.line,exact:w.exact===true&&w.provenance==="exact",provenance:w.provenance||"exact",stopId:pos.stopId,threadId:pos.threadId,nativePc:pos.nativePc||pos.asmPc};
+        } else if(pos.nativeOwner&&String(pos.nativeOwner.module)===String(m.id.module)&&String(pos.nativeOwner.function)===String(m.id.function)) {
+          const anchorOffset=pos.boundarySnapshot&&pos.boundarySnapshot.wasmOffset!==undefined?String(pos.boundarySnapshot.wasmOffset):pos.nativeOwner.lastWasmOffset!==undefined?String(pos.nativeOwner.lastWasmOffset):undefined;
+          const row=anchorOffset!==undefined?m.layout.rows.find(r=>r.offset===anchorOffset):undefined;
+          if(row)next={line:row.line,exact:false,provenance:"boundary",stopId:pos.stopId,threadId:pos.threadId,nativePc:pos.nativePc||pos.asmPc};
+        }
       }
-      if(pos&&pos.native){m.current=undefined;m.error=next?"":"The stop is in assembly code outside this function.";}
+      if(pos&&pos.native){
+        m.current=undefined;
+        m.error=next?"":pos.nativeOwner&&String(pos.nativeOwner.function)!==String(m.id.function)?"Assembly stop is in module "+pos.nativeOwner.module+" · func "+pos.nativeOwner.function+".":"The stop is in assembly code outside this function.";
+      }
       m.next=next;state(m);
     }
     // Follow the stop into another function when a Wasm view of this session
     // is open but shows a different function. VS Code itself does this at the
     // Wasm level; this covers the source and assembly levels. A view the user
     // closed stays closed.
-    if(!pos||pos.state!=="stopped"||!pos.wasm)return;
-    const followKey=JSON.stringify([pos.stopId,pos.threadId,pos.wasm.module,pos.wasm.function]);
+    const followTarget=pos&&pos.state==="stopped"?(pos.wasm||(pos.nativeOwner?{module:String(pos.nativeOwner.module),function:String(pos.nativeOwner.function)}:undefined)):undefined;
+    if(!followTarget)return;
+    const followKey=JSON.stringify([pos.stopId,pos.threadId,followTarget.module,followTarget.function]);
     const followed=followedStops.get(session.id);followedStops.set(session.id,followKey);
     if(followed===followKey)return;
     const open=[...panels].filter(m=>!m.disposed&&m.id.session===session.id);
-    if(!open.length||open.some(m=>pos.wasm&&m.id.module===pos.wasm.module&&m.id.function===pos.wasm.function))return;
+    if(!open.length||open.some(m=>String(m.id.module)===String(followTarget.module)&&String(m.id.function)===String(followTarget.function)))return;
     const visible=open.find(m=>m.panel.visible);
     if(!visible)return;
     const isCurrent=navigation.current(session);
     void (async()=>{
       try {
-        const reply=await session.customRequest("uwvm/currentWasmDocument",{});
+        const reply=pos.wasm?await session.customRequest("uwvm/currentWasmDocument",{}):await session.customRequest("uwvm/wasmFunctionDocument",{reference:visible.id.reference,index:Number(followTarget.function)});
         if(!isCurrent()||!visible.panel.visible||!reply?.source?.path||sessions.get(session.id)!==session)return;
         await vscode.commands.executeCommand("vscode.openWith",vscode.Uri.parse(reply.source.path),VIEW,{preview:true,preserveFocus:true,viewColumn:visible.panel.viewColumn});
       } catch(_) { /* following is a convenience; the stop itself is unaffected */ }
@@ -277,6 +287,7 @@ function register(vscode,context,sessions) {
     const restoring=restores.get(document.uri.toString());
     const m={id,document,panel,session,revision:0,ready:false,disposed:false,historyRestore:restoring?.place};
     restores.delete(document.uri.toString());panels.add(m);
+    let historySub;
     if(history) {
       const binding=restoring?.binding||{};binding.target=m;
       if(!binding.entry)binding.entry=history.register(session,async(place,valid)=>{
@@ -286,7 +297,8 @@ function register(vscode,context,sessions) {
         target.panel.reveal(target.panel.viewColumn,false);target.viewport=place;send(target,{action:"restore-viewport",...place});
       },()=>binding.target.viewport);
       m.navigation=binding.entry;
-      add(history.subscribe(()=>send(m,{action:"navigation",...history.state(session)})));
+      historySub=history.subscribe(()=>send(m,{action:"navigation",...history.state(session)}));
+      add(historySub);
       add(panel.onDidChangeViewState(()=>{if(panel.active)m.navigation.visit(m.viewport||{line:m.current?.line||2,top:0,left:0});}));
     }
     panel.webview.options={enableScripts:true,localResourceRoots:[vscode.Uri.file(context.extensionPath)]};
@@ -296,7 +308,7 @@ function register(vscode,context,sessions) {
       .replaceAll("__CSS__",asset("wasm_view.css")).replaceAll("__SCRIPT__",asset("wasm_view_webview.js"));
     const received=panel.webview.onDidReceiveMessage(message=>void request(m,message));
     panel.onDidDispose(()=>{
-      m.disposed=true;++m.revision;panels.delete(m);received.dispose();
+      m.disposed=true;++m.revision;panels.delete(m);received.dispose();historySub?.dispose();
       if(![...panels].some(p=>p.id.session===id.session) && sessions.get(id.session)===session)
         void session.customRequest("uwvm/wasmView",{visible:false}).catch(()=>{});
     });
@@ -352,7 +364,13 @@ function register(vscode,context,sessions) {
     let source;
     if(selection && selection.sessionId===session.id && selection.source?.path?.startsWith("uwvm-wasm:") && Number.isSafeInteger(selection.line) && selection.line>0) source=selection.source;
     else {
-      const result=await session.customRequest("uwvm/codeLocation",{level:"wasm"});source=result.source;selection=result;
+      try {
+        const result=await session.customRequest("uwvm/codeLocation",{level:"wasm"});source=result.source;selection=result;
+      } catch (err) {
+        const fallback=await session.customRequest("uwvm/currentWasmDocument",{}).catch(()=>undefined);
+        if(!fallback?.source?.path)throw err;
+        source=fallback.source;selection={...selection,source};
+      }
     }
     if(!live())return;
     if(!source?.path?.startsWith("uwvm-wasm:"))throw new Error("A current Wasm document is required.");
@@ -360,10 +378,10 @@ function register(vscode,context,sessions) {
     // Reveal the instance that is already open (never a second copy), and
     // open new ones in the code group, not in the inspector group beside it.
     const existing=[...panels].find(p=>!p.disposed&&p.document.uri.toString()===uri.toString());
-    if(existing){existing.panel.reveal(existing.panel.viewColumn,selection?.preserveFocus===true);if(selection?.line){existing.navigation?.visit({line:selection.line,top:Math.max(0,selection.line-2),left:0});send(existing,{action:"reveal",line:selection.line});}return;}
+    if(existing){existing.panel.reveal(selection?.viewColumn||existing.panel.viewColumn,selection?.preserveFocus===true);if(selection?.line){existing.navigation?.visit({line:selection.line,top:Math.max(0,selection.line-2),left:0});send(existing,{action:"reveal",line:selection.line});}return;}
     if(selection?.viewport)restores.set(uri.toString(),{place:selection.viewport,binding:selection.historyBinding});
     else if(selection?.line)reveals.set(uri.toString(),selection.line);
-    return vscode.commands.executeCommand("vscode.openWith",uri,VIEW,{preview:selection?.preview!==false,preserveFocus:selection?.preserveFocus===true,viewColumn:codeColumn()});
+    return vscode.commands.executeCommand("vscode.openWith",uri,VIEW,{preview:selection?.preview!==false,preserveFocus:selection?.preserveFocus===true,viewColumn:selection?.viewColumn||codeColumn()});
   }
   function codeColumn() {
     const groups=vscode.window.tabGroups?vscode.window.tabGroups.all:[];

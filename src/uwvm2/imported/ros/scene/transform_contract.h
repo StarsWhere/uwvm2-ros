@@ -44,13 +44,14 @@ namespace uwvm2::imported::ros::transform_contract
     {name target,source,fixed;stamp target_time,source_time;bool target_stamped{},source_stamped{},has_fixed{};};
     struct velocity_query
     {name tracking,observation,reference,point_frame;math::vector point;stamp time;std::uint64_t averaging_ns{};};
-    struct request
+    struct request_fields
     {
         scene::buffers::profile profile;
         std::uint64_t clock_capability{},clock{},key_session{},key_sequence{},buffer{},request_id{},deadline{},expected_generation{};
-        std::array<transform,maximum_batch> transforms{};std::size_t count{};
+        std::size_t count{};
         query lookup;velocity_query velocity;
     };
+    struct request : request_fields {std::array<transform,maximum_batch> transforms{};};
     inline bool read_name(wire::reader& input,name& output) noexcept
     {
         std::string_view value;
@@ -83,10 +84,12 @@ namespace uwvm2::imported::ros::transform_contract
             read_name(input,value.source)&&input.boolean(value.source_stamped)&&(!value.source_stamped||read_stamp(input,value.source_time))&&
             input.boolean(value.has_fixed)&&(!value.has_fixed||read_name(input,value.fixed));
     }
-    /** @brief Decode exactly one operation with no heap allocation or borrowed guest span. */
-    inline bool decode(operation action,wire::bytes bytes,request& output) noexcept
+    /** @brief Parse into fresh private staging. Only publication needs record storage.
+     * @details On failure discard both staging arguments. No guest memory is retained.
+     */
+    inline bool decode_into(operation action,wire::bytes bytes,request_fields& value,std::span<transform> batch) noexcept
     {
-        wire::reader input{bytes};request value;
+        wire::reader input{bytes};
         auto key=[&]{return input.u64(value.key_session)&&value.key_session&&input.u64(value.key_sequence)&&value.key_sequence;};
         switch(action)
         {
@@ -101,9 +104,10 @@ namespace uwvm2::imported::ros::transform_contract
         case operation::publish:
         {
             std::uint64_t count{};
-            if(!key()||!input.u64(value.buffer)||!value.buffer||!input.u64(value.expected_generation)||!input.u64(count)||!count||count>maximum_batch)return false;
+            if(!key()||!input.u64(value.buffer)||!value.buffer||!input.u64(value.expected_generation)||
+               !input.u64(count)||!count||count>maximum_batch||count>batch.size())return false;
             value.count=static_cast<std::size_t>(count);
-            for(std::size_t i{};i<value.count;++i)if(!read_transform(input,value.transforms[i]))return false;
+            for(std::size_t i{};i<value.count;++i)if(!read_transform(input,batch[i]))return false;
             break;
         }
         case operation::lookup:case operation::available:
@@ -127,7 +131,13 @@ namespace uwvm2::imported::ros::transform_contract
             break;
         default:return false;
         }
-        if(!input.done())return false;
+        return input.done();
+    }
+    /** @brief Decode an owned complete request, leaving the caller's output intact on error. */
+    inline bool decode(operation action,wire::bytes bytes,request& output) noexcept
+    {
+        request value;
+        if(!decode_into(action,bytes,value,value.transforms))return false;
         output=value;return true;
     }
     /** @brief Bound carrier allocation before decoding a publication batch. */

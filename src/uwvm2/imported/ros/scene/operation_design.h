@@ -15,11 +15,11 @@ namespace uwvm2::imported::ros::scene::operation_design
     {std::string_view name,behavior,meaning;unsigned primary_domain;bool registered;};
     inline constexpr std::array operations{
         /** @brief abi: discovery.
-         * @details Returns major 2 only when explicitly exposed; errors encoded in same i32 result.
+         * @details ABI discovery returns the constant major version 2 to a bound caller by default. The host may deny the call (13) or hide the import. Reading the version does not enroll a caller, prepare a provider or consume a resource grant.
          * Apply the complete origin, bounded delivery and recovery contract;
          * this descriptor neither exposes the operation nor grants authority.
          */
-        descriptor{"abi","discovery","Returns major 2 only when explicitly exposed; errors encoded in same i32 result.",1,true},
+        descriptor{"abi","discovery","ABI discovery returns the constant major version 2 to a bound caller by default. The host may deny the call (13) or hide the import. Reading the version does not enroll a caller, prepare a provider or consume a resource grant.",1,true},
         /** @brief capability.open: capability acquisition.
          * @details Exact existing alias; no grant creation or upgrade; undelivered handle rolled back.
          * Apply the complete origin, bounded delivery and recovery contract;
@@ -231,11 +231,11 @@ namespace uwvm2::imported::ros::scene::operation_design
          */
         descriptor{"service.respond","keyed_effect","Respond once to an exact live owned received request.",5,true},
         /** @brief service.available: owned observation.
-         * @details Observation is not a promise for the next request.
+         * @details Observe native readiness on the exact live client. Direct client grants supply source_capability zero. A service-observer grant requires its separately authorized registered source service.submit capability. Only the observer is charged. Either authorization may prevent result delivery.
          * Apply the complete origin, bounded delivery and recovery contract;
          * this descriptor neither exposes the operation nor grants authority.
          */
-        descriptor{"service.available","owned_observation","Observation is not a promise for the next request.",5,true},
+        descriptor{"service.available","owned_observation","Observe native readiness on the exact live client. Direct client grants supply source_capability zero. A service-observer grant requires its separately authorized registered source service.submit capability. Only the observer is charged. Either authorization may prevent result delivery.",5,true},
         /** @brief service.abandon: owned cancellation.
          * @details Retire local wait/response interest; never claim remote cancellation.
          * Apply the complete origin, bounded delivery and recovery contract;

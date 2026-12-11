@@ -246,7 +246,10 @@
         return {.memory64 = curr_module.memory_declarations_require_memory64,
                 .table64 = curr_module.table_declarations_require_table64,
                 .shared = curr_module.memory_declarations_require_threads,
-                .multi_memory = curr_module.memory_declarations_require_multi_memory};
+                .multi_memory = curr_module.memory_declarations_require_multi_memory,
+                .adm = curr_module.memory_declarations_require_adm,
+                .memtag = curr_module.memory_declarations_require_memtag,
+                .custom_pages = curr_module.memory_declarations_require_custom_pages};
     }
     [[nodiscard]] inline constexpr ::uwvm2::validation::standard::wasm3::core3_constant_declaration_requirements
         runtime_constant_declaration_requirements(::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& curr_module) noexcept
@@ -303,7 +306,7 @@
     { require_runtime_module_declaration_policy(curr_module, parameters, err); }
 
     [[nodiscard]] inline constexpr validation_module_storage_t
-        build_runtime_validation_module(::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& curr_module) noexcept
+        build_runtime_validation_module(::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& curr_module) UWVM_THROWS
     {
         validate_runtime_module_storage(curr_module);
 
@@ -359,6 +362,9 @@
         elemsec.reference_types_diagnostic_value = curr_module.element_reference_types_diagnostic_value;
         memsec.requires_memory64 = curr_module.memory_declarations_require_memory64;
         memsec.requires_threads = curr_module.memory_declarations_require_threads;
+        memsec.requires_memtag = curr_module.memory_declarations_require_memtag;
+        memsec.requires_adm = curr_module.memory_declarations_require_adm;
+        memsec.requires_custom_pages = curr_module.memory_declarations_require_custom_pages;
         tablesec.requires_table64 = curr_module.table_declarations_require_table64;
         tablesec.requires_table_initializer = curr_module.table_declarations_require_table_initializer;
         globalsec.constant_expressions_require_extended_const = curr_module.constant_expressions_require_extended_const;
@@ -573,5 +579,6 @@
         datacountsec.present = curr_module.data_count_section_present;
         datacountsec.count = curr_module.data_count_section_count;
 
+        ::uwvm2::parser::wasm::standard::wasm1p1::features::collect_function_reference_declarations(validation_module);
         return validation_module;
     }

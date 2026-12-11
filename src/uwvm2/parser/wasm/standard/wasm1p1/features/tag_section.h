@@ -27,7 +27,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
         inline static constexpr ::uwvm2::utils::container::u8string_view section_name{u8"Tag"};
         inline static constexpr ::uwvm2::parser::wasm::standard::wasm1::type::wasm_byte section_id{13u};
         ::uwvm2::parser::wasm::standard::wasm1::section::section_span_view sec_span{};
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32> type_indices{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32> type_indices{};
         bool present{};
     };
 
@@ -176,6 +176,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
             err.err_curr = curr; err.err_code = code::wasm3_invalid_tag_count; err.err_selectable.u8 = 0u;
             ::uwvm2::parser::wasm::base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
         }
+        ::uwvm2::parser::wasm::standard::wasm1::features::count_section_storage(
+            module, parameters, count, sizeof(typename decltype(section.type_indices)::value_type), begin, err);
         section.type_indices.reserve(static_cast<::std::size_t>(count));
         for(::std::size_t i{}; i != count; ++i)
         {

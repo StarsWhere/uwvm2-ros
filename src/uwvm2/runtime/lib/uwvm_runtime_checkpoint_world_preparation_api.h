@@ -117,7 +117,7 @@ extern "C++"
                     if(target.origin_module_id!=actual || target.frame.function_index!=function ||
                        checkpoint_effect_actual_cached_leaf(target,true,::std::addressof(builtin))!=checkpoint_resolved_effect::checkpoint_builtin_host)
                     {out.data_error=cp::error::non_replayable_import;return;}
-                    bool const phased=builtin.phased_memory || (builtin.ros_family>=1u && builtin.ros_family<=4u);
+                    bool const phased=builtin.phased_memory || (builtin.ros_family>=1u && (builtin.ros_family<=4u || builtin.ros_family==9u));
                     if(phased!=(event.flags!=ex::import_kind))
                     {out.data_error=cp::error::non_replayable_import;return;}
                     auto const parameters=event.flags==ex::import_finish_kind?0u:builtin.parameter_count;
@@ -152,7 +152,7 @@ extern "C++"
             auto const policy{runtime_llvm_jit_unwind_call_stack_requested()};
             auto const granularity{g_runtime.debug_granularity==llvm_jit_debug_safe_point_granularity::instruction?
                 compile::llvm_jit_debug_safe_point_granularity::instruction:compile::llvm_jit_debug_safe_point_granularity::entry_loop};
-            if(!profile || !prepared->prepare_all_native_engines(profile,policy,granularity,request.maximum_private_native_endpoint_functions))
+            if(!profile || !prepared->prepare_all_native_engines(profile,policy,granularity,request.maximum_private_native_endpoint_functions,out.engine_location))
             {
                 out.engine_diagnostic=prepared->engine_diagnostic_;out.native_payload_bytes=prepared->native_bytes_;
                 out.resource_diagnostic=static_cast<unsigned>(prepared->phase_);return;
@@ -164,7 +164,15 @@ extern "C++"
             out.runtime_native_endpoint_capture_prepared=prepared->prepared_native_endpoint_capture_;
             out.status=llvm_jit_checkpoint_prepare_status::frame_preparation_declined;
             if(!prepared->prepare_all_world_frames())
-            { out.frame_diagnostic=static_cast<unsigned>(prepared->phase_);out.native_payload_bytes=prepared->native_bytes_;return; }
+            {
+                out.frame_diagnostic=static_cast<unsigned>(prepared->phase_);
+                if(prepared->phase_ == world::preparation_status::allocation_failed)
+                {
+                    out.status=llvm_jit_checkpoint_prepare_status::resource_preparation_declined;
+                    out.resource_diagnostic=out.frame_diagnostic;
+                }
+                out.native_payload_bytes=prepared->native_bytes_;return;
+            }
             out.prepared_threads=prepared->prepared_threads_.size();out.prepared_frames=prepared->prepared_frames_;
             out.status=llvm_jit_checkpoint_prepare_status::dispatch_binding_preparation_declined;
             if(!prepared->prepare_world_dispatch_bindings(source,request.maximum_private_dispatch_bindings,out))

@@ -2,7 +2,7 @@ name: Linux ROS release qualification
 on:
   push:
     branches: [main]
-    paths: ['src/**', 'xmake/**', 'xmake.lua', 'third-parties/**', 'tools/ci/**', 'test/0006.check_module/**', 'test/0073.ros-tests/**', 'test/0080.product-qualification/**', 'test/0083.ros-product-policy/**', '.github/**']
+    paths: ['src/**', 'xmake/**', 'xmake.lua', 'third-parties/**', 'tools/ci/**', 'tools/ros_distro/**', 'tools/ros_scene/interface-catalogue.json', 'test/0006.check_module/**', 'test/0073.ros-tests/**', 'test/0080.product-qualification/**', 'test/0083.ros-product-policy/**', 'test/0084.ros-runtime/**', '.github/**']
   schedule:
     - cron: '31 3 * * 1'
   workflow_dispatch:
@@ -16,10 +16,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ros-product-global-qualification
-  cancel-in-progress: false
-
 jobs:
   selection:
     if: github.ref == 'refs/heads/main' && github.repository == 'UlteSoft/uwvm2-ros'
@@ -31,12 +27,21 @@ jobs:
       - id: plan
         env:
           FULL: ${{ github.event_name == 'schedule' || inputs.matrix == 'full' }}
+          PRIMARY_CONFIGURED: ${{ vars.ROS_X86_64_ADMISSION != '' && vars.ROS_X86_64_LLVM23_PREFIX != '' }}
+          ARM_CONFIGURED: ${{ vars.ROS_AARCH64_ADMISSION != '' && vars.ROS_AARCH64_LLVM23_PREFIX != '' }}
         run: |
           python3 - <<'PY'
           import json, os
-          rows = [{'name':'Linux x86_64 release candidate','label':'ros-x86_64-cgroup64','admission':'ROS_X86_64_ADMISSION','llvm':'ROS_X86_64_LLVM23_PREFIX'}]
+          requested = [('PRIMARY_CONFIGURED', {'name':'Linux x86_64 release candidate','label':'ros-x86_64-cgroup64','admission':'ROS_X86_64_ADMISSION','llvm':'ROS_X86_64_LLVM23_PREFIX'})]
           if os.environ['FULL'] == 'true':
-              rows.append({'name':'Linux AArch64 qualification candidate','label':'ros-aarch64-cgroup64','admission':'ROS_AARCH64_ADMISSION','llvm':'ROS_AARCH64_LLVM23_PREFIX'})
+              requested.append(('ARM_CONFIGURED', {'name':'Linux AArch64 qualification candidate','label':'ros-aarch64-cgroup64','admission':'ROS_AARCH64_ADMISSION','llvm':'ROS_AARCH64_LLVM23_PREFIX'}))
+          missing = [row['label'] for flag, row in requested if os.environ[flag] != 'true']
+          if missing:
+              message = 'Guarded release qualification unavailable for ' + ', '.join(missing) + '. Configure its admission file and LLVM prefix on a registered runner.'
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                  print(message, file=summary)
+              raise SystemExit(message)
+          rows = [row for _, row in requested]
           with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
               stream.write('matrix='+json.dumps({'include': rows}, separators=(',', ':'))+'\n')
           PY
@@ -45,6 +50,9 @@ jobs:
     name: ${{ matrix.name }} / guarded contracts, ROS units and AOT
     needs: selection
     if: github.ref == 'refs/heads/main' && github.repository == 'UlteSoft/uwvm2-ros'
+    concurrency:
+      group: ros-product-global-qualification
+      cancel-in-progress: false
     runs-on: [self-hosted, linux, '${{ matrix.label }}']
     timeout-minutes: 350
     strategy:
@@ -70,7 +78,7 @@ jobs:
           printf 'EVIDENCE=%s\n' "$EVIDENCE" >> "$GITHUB_ENV"
           python3 -B test/0080.product-qualification/receipt.py init --source "$GITHUB_WORKSPACE" --out "$EVIDENCE" --lane "$LANE_NAME" \
             --require resource --require toolchain --require module-source --require module-checker-tests \
-            --require ros-profile-tests --require qualification-helper-tests --require ros-security-units --require ros-ipc-units \
+            --require ros-profile-tests --require qualification-helper-tests --require ros-scene-authority-units --require ros-sdk-v2-wire-units --require ros-ipc-units \
             --require configure --require build --require target --require closure --require version --require basic
       - name: Admit the existing runner and hold the global lease through build and execution
         run: |

@@ -5,6 +5,7 @@
  *************************************************************/
 #pragma once
 #ifndef UWVM_MODULE
+# include <cstdint>
 # include <span>
 # include <llvm/IR/IRBuilder.h>
 # include <uwvm2/extension/memtag/instruction.h>
@@ -20,15 +21,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_fro
         ::llvm::Value* value{};
     };
 
-    // No runtime flag test, shadow address, tag arithmetic or helper call is
-    // emitted in ignore mode. Zeroing and ordinary subtraction are actual data
-    // effects and must survive. The caller supplies its normal checked fill
-    // path, including memory64, shared-memory and imported-memory handling.
+    // Tag-only operations fold without a shadow or runtime flag test. Preserve
+    // the ADM address mask on subtraction and lower zeroing to a bounded fill.
     template<typename EmitZero>
     [[nodiscard]] inline disabled_memtag_ir_result emit_disabled_memtag_ir(
         ::llvm::IRBuilder<>& builder, ::uwvm2::extension::memtag::opcode operation,
         ::llvm::IntegerType* address_type, ::std::span<::llvm::Value* const> arguments,
-        EmitZero&& emit_zero) noexcept
+        EmitZero&& emit_zero, ::std::uint64_t address_mask = UINT64_MAX) noexcept
     {
         namespace mt = ::uwvm2::extension::memtag;
         auto const* descriptor{mt::find_instruction(static_cast<unsigned>(operation))};
@@ -43,7 +42,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_fro
         if(operation == mt::opcode::startbit)
         { return {true, ::llvm::ConstantInt::get(address_type, address_type->getBitWidth())}; }
         if(operation == mt::opcode::sub)
-        { return {true, builder.CreateSub(arguments[0], arguments[1])}; }
+        {
+            auto const left{arguments[0]}, right{arguments[1]};
+            auto* const mask{::llvm::ConstantInt::get(address_type,address_mask)};
+            return {true, mask->isAllOnesValue() ? builder.CreateSub(left,right) :
+                builder.CreateSub(builder.CreateAnd(left,mask),builder.CreateAnd(right,mask))};
+        }
         if(descriptor->zeroes_memory && !emit_zero(arguments[0], arguments[1])) { return {}; }
         return {true, descriptor->result_count == 0u ? nullptr : arguments[0]};
     }

@@ -50,6 +50,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             using store_type = ::uwvm2::uwvm::runtime::storage::gc_object_store;
             using reference = ::uwvm2::uwvm::runtime::storage::gc_reference;
             using staged_gc = ::uwvm2::uwvm::runtime::storage::checkpoint_gc_staging;
+            using gc_status = ::uwvm2::uwvm::runtime::storage::gc_object_status;
             static constexpr auto purpose{details::initialization_purpose::unpublished_restore};
             enum class skeleton_result : unsigned { empty, built, invalid_source, duplicate_module, dependency_error };
             source_owner source_{};
@@ -112,7 +113,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 auto valid_file = [&](file_type const& file) noexcept
                 {
                     auto const count{file.source_size()};
-                    if(file.binfmt_ver != 1u || !file.has_owned_source_image() || count < 8u ||
+                    ::uwvm2::uwvm::wasm::storage::input::input_policy policy{file.wasm_parameter, file.file_name, file.module_name};
+                    if(count > policy.initial_limit() || file.binfmt_ver != 1u || !file.has_owned_source_image() || count < 8u ||
                         count > image_type::maximum_bytes || count > maximum_total_bytes - total ||
                         count > static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()) ||
                         file.source_cbegin() == nullptr || count > UINTPTR_MAX -
@@ -143,8 +145,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         // above BEFORE forming native span/copy. No address is
                         // read from serialized DATA; factory copies into fresh
                         // exclusive storage and retains no old parser pointers.
-                        return image_type::copy_owned_bytes({reinterpret_cast<::std::byte const*>(
-                            file.source_cbegin()), file.source_size()}, image_type::maximum_bytes);
+                        ::uwvm2::uwvm::wasm::storage::input::input_policy policy{file.wasm_parameter, file.file_name, file.module_name};
+                        return image_type::copy_wasm_bytes({reinterpret_cast<::std::byte const*>(
+                            file.source_cbegin()), file.source_size()}, ::std::min(image_type::maximum_bytes, policy.initial_limit()));
                     };
                     auto main_image{copy_image(actual->file_)};
                     if(!main_image) { return {{}, source_copy_status::copy_failed}; }
@@ -171,6 +174,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     // This does not reopen files or follow a new filesystem name.
                     auto prepared{source_type::create_unparsed(actual->file_name_storage_,
                         actual->rename_storage_, ::std::move(inputs))};
+                    if(!prepared) { return {{}, source_copy_status::source_limit}; }
                     using parsed = ::uwvm2::uwvm::wasm::loader::load_wasm_file_rtl;
                     if(::uwvm2::uwvm::wasm::loader::load_wasm_file(prepared->file_, prepared->owned_file_name(),
                         prepared->owned_rename(), actual->file_.wasm_parameter, ::std::move(main_image.image)) != parsed::ok ||
@@ -258,7 +262,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             { ::std::uintptr_t address{}; bool completed{}; };
             // Fixed sorted actual native comparison keys, never authority or wire
             // pointers. Fill/final checks cost O(log R), not a growing O(R) scan.
-            ::uwvm2::utils::container::std_vector<completion_record> completed_resource_records_{};
+            ::uwvm2::utils::container::std_vector<completion_record, ::uwvm2::utils::allocator::resource::std_allocator<completion_record,
+                ::uwvm2::utils::allocator::resource::pool::initializer>> completed_resource_records_{};
             ::std::size_t expected_resource_records_{}, completed_resource_count_{}, function_import_hop_limit_{};
             bool resource_fixups_attempted_{}, resource_fixups_started_{};
             struct element_allocation
@@ -267,7 +272,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 ::std::size_t function_count{}, opaque_count{}, gc_count{};
                 ::std::size_t function_cursor{}, opaque_cursor{}, gc_cursor{};
             };
-            ::uwvm2::utils::container::std_vector<element_allocation> element_allocations_{};
+            ::uwvm2::utils::container::std_vector<element_allocation, ::uwvm2::utils::allocator::resource::std_allocator<element_allocation,
+                ::uwvm2::utils::allocator::resource::pool::initializer>> element_allocations_{};
             [[nodiscard]] bool begin_resource_fixups(::std::size_t max_records, ::std::size_t maximum_native_element_bytes)
             {
                 if(state_ != skeleton_result::built || resource_fixups_attempted_ || !source_ || source_->initialized_ ||
@@ -337,7 +343,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         // declarations from its owned file; no supplied pointer is read.
                         auto const& segment{record.element_type_ptr->storage.segment};
                         auto const count{segment.vec_expr.size()};
-                        if(count == 0u) { continue; }
+                        if(segment.active || segment.declarative || count == 0u) { continue; }
                         if(!segment.vec_funcidx.empty()) { return false; }
                         auto const kind{::uwvm2::uwvm::runtime::storage::runtime_element_family(record, module)};
                         auto& total{kind == family::function ? allocation.function_count :
@@ -359,6 +365,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 // installed, so later segment fill cannot relocate an earlier range.
                 for(auto const& allocation : element_allocations_)
                 {
+                    if(!::uwvm2::utils::container::try_reserve_initializer_vector(allocation.module->element_expr_funcref_vec_storage, allocation.function_count) ||
+                       !::uwvm2::utils::container::try_reserve_initializer_vector(allocation.module->element_expr_externref_vec_storage, allocation.opaque_count) ||
+                       !::uwvm2::utils::container::try_reserve_initializer_vector(allocation.module->element_expr_gc_ref_vec_storage, allocation.gc_count))
+                    { return false; }
                     allocation.module->element_expr_funcref_vec_storage.resize(allocation.function_count);
                     allocation.module->element_expr_externref_vec_storage.resize(allocation.opaque_count);
                     allocation.module->element_expr_gc_ref_vec_storage.resize(allocation.gc_count);
@@ -442,7 +452,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             }
             template<typename Record, typename Selector>
             [[nodiscard]] storage_module* locate_unpublished_record(Record const* candidate, Selector select,
-                ::std::size_t& local) noexcept
+                ::std::size_t& local, ::uwvm2::utils::container::u8string_view* owner_name = nullptr) noexcept
             {
                 if(state_ != skeleton_result::built || !resource_fixups_started_ || !source_ || source_->initialized_ ||
                     candidate == nullptr || record_completed(candidate)) { return nullptr; }
@@ -452,7 +462,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     // [actual FINAL source registry][its actual bounded record vector]
                     // [safe] supplied candidate address is only COMPARED by exact
                     // aligned element membership before any candidate pointee read.
-                    if(details::linked_function_record_index(candidate, select(module), local)) { return ::std::addressof(module); }
+                    if(details::linked_function_record_index(candidate, select(module), local))
+                    {
+                        if(owner_name) { *owner_name = name; }
+                        return ::std::addressof(module);
+                    }
                 }
                 return nullptr;
             }
@@ -460,11 +474,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 ::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t* candidate,
                 unsigned address_bits, bool shared, ::std::uint64_t pages, ::std::uint64_t minimum,
                 ::std::uint64_t maximum, ::std::span<saved_memory_chunk const> chunks,
-                unsigned tag_bits, ::std::span<::std::byte const> allocation_tags,
+                unsigned tag_bits, ::std::uint64_t layout_word, ::uwvm2::extension::memtag::checkpoint_tag_image image,
                 ::std::size_t maximum_native_bytes) noexcept
             {
                 ::std::size_t local{};
-                auto* module{locate_unpublished_record(candidate, [](auto& m)->auto& { return m.local_defined_memory_vec_storage; }, local)};
+                ::uwvm2::utils::container::u8string_view name{};
+                auto* module{locate_unpublished_record(candidate, [](auto& m)->auto& { return m.local_defined_memory_vec_storage; }, local, ::std::addressof(name))};
                 if(module == nullptr) { return false; }
                 // [actual owned metadata-only memory record][real immutable type]
                 // [safe] candidate was authenticated to the actual vector above.
@@ -473,21 +488,26 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     actual.memory.custom_page_size_log2 != 16u || chunks.size() >
                     static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)())/sizeof(saved_memory_chunk) ||
                     (!chunks.empty() && chunks.data() == nullptr)) { return false; }
+                auto const* file{unpublished_file_for_module(module)};
+                if(file == nullptr || pages > details::initializer_backing_limit(file->wasm_parameter.initializer_limits) / 65536u) { return false; }
                 auto const& declaration{*actual.memory_type_ptr};
                 // Actual configured overrides replace declared min/max,
                 // including accepted warned widening; cold census uses the SAME
                 // pure address-domain projection, never a second intersection.
                 auto const saved_bounds{::uwvm2::uwvm::runtime::storage::checkpoint_effective_memory_bounds(
-                    declaration.address64, actual.effective_limits)};
+                    declaration.address64, actual.effective_limits, declaration.adm_bits, declaration.memtag)};
                 auto const real_min{saved_bounds.minimum}, real_max{saved_bounds.maximum};
                 if(address_bits != (declaration.address64?64u:32u) || shared != declaration.shared ||
                     (shared && !declaration.limits.present_max) || minimum != real_min || maximum != real_max ||
                     pages < minimum || pages > maximum || pages > maximum_native_bytes/65536u ||
                     pages > static_cast<::std::uint64_t>((::std::numeric_limits<::std::ptrdiff_t>::max)())/65536u) { return false; }
                 auto const bytes{static_cast<::std::size_t>(pages)*65536u}; // both native/ptrdiff quotients checked BEFORE multiplication.
-                if(!::uwvm2::extension::memtag::valid_tag_image(address_bits,tag_bits,bytes,allocation_tags) ||
-                    allocation_tags.size()>maximum_native_bytes-bytes ||
-                    (tag_bits!=0u && ::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag)) { return false; }
+                namespace mt=::uwvm2::extension::memtag;
+                namespace ml=::uwvm2::runtime::checkpoint::memory_layout;
+                if(!ml::valid(layout_word,address_bits,tag_bits) || ml::ignored_bits(layout_word) != declaration.adm_bits ||
+                    (tag_bits != 0u) != actual.stores_memory_tags() || !image.valid(address_bits,tag_bits,bytes) || image.tags.size()>maximum_native_bytes-bytes ||
+                    image.records.size()/mt::checkpoint_extent_bytes >
+                        (maximum_native_bytes-bytes-image.tags.size())/mt::managed_allocations::bytes_per_extent) { return false; }
                 ::std::uint64_t last_end{}; bool seen{};
                 for(auto const& chunk : chunks)
                 {
@@ -499,21 +519,26 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 }
                 auto initialize = [&]<typename Memory>(Memory& memory) noexcept
                 {
+                    if(module->imported_memory_vec_storage.size() > SIZE_MAX-local) { return false; }
                     if(shared && !Memory::support_multi_thread) { return false; }
                     if constexpr(Memory::can_mmap)
                     {
-                        // Match the allocator's actual reservation ceiling before
-                        // invoking its fatal-on-invalid native initialization API.
-                        constexpr ::std::uint64_t host64_wasm32{(::std::uint64_t{1u}<<32u)};
-                        constexpr ::std::uint64_t host64_wasm64{(::std::uint64_t{1u}<<40u)};
-                        constexpr ::std::uint64_t host32_memory{(::std::uint64_t{1u}<<28u)};
-                        auto const ceiling{sizeof(::std::size_t)>=8u ? (declaration.address64?host64_wasm64:host64_wasm32) : host32_memory};
-                        if(bytes > ceiling || bytes > memory.reservation_limit_bytes) { return false; }
+                        if(pages > memory.maximum_initial_page_count() || (tag_bits && address_bits == 64u &&
+                           memory.reservation_budget_bytes > ::uwvm2::object::memory::linear::mmap_reservation::tagged_wasm64_span_limit))
+                        { return false; }
+                        memory.sequentially_consistent_size = shared;
+                        if(!memory.try_init_by_page_count(static_cast<::std::size_t>(pages),
+                            actual.effective_limits.present_max ? actual.effective_limits.max : SIZE_MAX,
+                            module->imported_memory_vec_storage.size() + local)) { return false; }
+                        details::report_mmap_owner(memory, declaration.limits, name, local);
                     }
-                    auto restored_limits{actual.effective_limits}; restored_limits.min=static_cast<::std::size_t>(pages);
-                    if(module->imported_memory_vec_storage.size() > SIZE_MAX-local) { return false; }
-                    details::initialize_native_memory(memory, restored_limits,
-                        module->imported_memory_vec_storage.size()+local, shared, declaration.address64);
+                    else
+                    {
+                        auto restored_limits{actual.effective_limits};
+                        restored_limits.min = static_cast<::std::size_t>(pages);
+                        details::initialize_native_memory(memory, restored_limits, module->imported_memory_vec_storage.size() + local,
+                            shared, declaration.address64);
+                    }
                     if((bytes!=0u && memory.memory_begin==nullptr) ||
                         bytes > UINTPTR_MAX-reinterpret_cast<::std::uintptr_t>(memory.memory_begin)) { return false; }
                     for(auto const& chunk : chunks)
@@ -526,12 +551,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         ::fast_io::freestanding::my_memcpy(memory.memory_begin+static_cast<::std::size_t>(chunk.offset),
                             chunk.bytes.data(), chunk.bytes.size());
                     }
+                    auto const saved_tag_start{tag_bits ? ::std::optional<unsigned>{ml::tag_start(layout_word)} : ::std::nullopt};
+                    if(!details::configure_owner_addressing(actual, name, actual.checks_memory_tags(), saved_tag_start) ||
+                       ml::encode(memory.memtag_shadow) != layout_word) { return false; }
                     if(tag_bits!=0u)
                     {
-                        namespace mt=::uwvm2::extension::memtag;
-                        auto const width{address_bits==32u?mt::address_width::i32:mt::address_width::i64};
-                        if(memory.enable_memtag(width,shared)!=mt::storage_error::none ||
-                            !mt::restore_tag_image(memory.memtag_shadow,bytes,allocation_tags)) { return false; }
+                        if(!mt::restore_checkpoint_tag_image(memory.memtag_shadow,bytes,image)) { return false; }
                         auto const hardware{::uwvm2::runtime::memtag::activate_owner_hardware(memory)};
                         if(!hardware && (hardware.error!=mt::hardware_mte::setup_error::unsupported || memory.memtag_shadow.hardware_selected())) { return false; }
                     }
@@ -575,9 +600,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 actual.init_state=::uwvm2::uwvm::runtime::storage::wasm_global_init_state::initialized;
                 return note_completed(::std::addressof(actual));
             }
+            [[nodiscard]] bool accept_saved_reference(storage_module const& module, saved_core_type expected,
+                reference const& relocated, gc_status& status) noexcept
+            {
+                if(!staged_gc_.pending_value_matches(native_value::reference(relocated), {expected}, module.gc_store))
+                { status = gc_status::invalid_value; return false; }
+                status = staged_gc_.retain_staged_reference(module.gc_store, relocated);
+                return status == gc_status::ok;
+            }
             [[nodiscard]] bool stage_saved_reference_global(
                 ::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t* candidate,
-                saved_core_type expected, bool mutable_value, reference const& relocated) noexcept
+                saved_core_type expected, bool mutable_value, reference const& relocated, gc_status& status) noexcept
             {
                 ::std::size_t local{};
                 auto* module{locate_unpublished_record(candidate, [](auto& m)->auto& { return m.local_defined_global_vec_storage; }, local)};
@@ -587,8 +620,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     actual.global.kind!=::uwvm2::object::global::global_type::wasm_ref || actual.global.is_mutable!=mutable_value ||
                     actual.global.ref_lease_store!=module->gc_store.get() || expected.kind!=saved_core_kind::reference ||
                     ::uwvm2::parser::wasm::standard::wasm1p1::features::core3_initializer_type_details::declared_value_type(*actual.global_type_ptr)!=expected ||
-                    !staged_gc_.pending_value_matches(native_value::reference(relocated), {expected}, module->gc_store) ||
-                    staged_gc_.retain_staged_reference(module->gc_store, relocated)!=::uwvm2::uwvm::runtime::storage::gc_object_status::ok)
+                    !accept_saved_reference(*module, expected, relocated, status))
                 { return false; }
                 actual.global.storage.ref=relocated;
                 actual.init_state=::uwvm2::uwvm::runtime::storage::wasm_global_init_state::initialized;
@@ -611,7 +643,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 ::uwvm2::uwvm::runtime::storage::local_defined_table_storage_t* candidate,
                 unsigned address_bits, ::std::uint64_t length, ::std::uint64_t minimum, ::std::uint64_t maximum,
                 saved_core_type expected, reference const& default_value,
-                ::std::span<saved_table_chunk const> chunks, ::std::size_t maximum_native_bytes) noexcept
+                ::std::span<saved_table_chunk const> chunks, ::std::size_t maximum_native_bytes, gc_status& status) noexcept
             {
                 namespace storage=::uwvm2::uwvm::runtime::storage;
                 ::std::size_t local{};
@@ -621,18 +653,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 if(actual.table_type_ptr==nullptr || actual.owner_module_rt_ptr!=module || !actual.elems.empty() ||
                     chunks.size()>static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)())/sizeof(saved_table_chunk) ||
                     (!chunks.empty() && chunks.data()==nullptr)) { return false; }
+                auto const* file{unpublished_file_for_module(module)};
+                if(file == nullptr) { return false; }
                 auto const& declaration{*actual.table_type_ptr}; saved_core_type real_type{};
                 auto const real_max{(::std::min)(declaration.address64 ? (::std::numeric_limits<::std::uint64_t>::max)() :
                     ::std::uint64_t{0xffffffffu}, static_cast<::std::uint64_t>(declaration.limits.max))};
                 if(!saved_reference_declaration(declaration,real_type) || expected!=real_type ||
                     address_bits!=(declaration.address64?64u:32u) || minimum!=declaration.limits.min || maximum!=real_max ||
-                    length<minimum || length>maximum || length>maximum_native_bytes/sizeof(storage::local_defined_table_elem_storage_t) ||
+                    length<minimum || length>maximum ||
+                    length>details::initializer_backing_limit(file->wasm_parameter.initializer_limits)/sizeof(storage::local_defined_table_elem_storage_t) ||
+                    length>maximum_native_bytes/sizeof(storage::local_defined_table_elem_storage_t) ||
                     length>static_cast<::std::uint64_t>((::std::numeric_limits<::std::ptrdiff_t>::max)())/sizeof(storage::local_defined_table_elem_storage_t))
                 { return false; }
                 auto accept_reference = [&](reference const& relocated) noexcept
                 {
-                    return staged_gc_.pending_value_matches(native_value::reference(relocated), {expected}, module->gc_store) &&
-                        staged_gc_.retain_staged_reference(module->gc_store,relocated)==storage::gc_object_status::ok;
+                    return accept_saved_reference(*module, expected, relocated, status);
                 };
                 // Empty nonnullable tables have only a declared descriptor: do
                 // not invent or validate a null DEFAULT VALUE that does not exist.
@@ -719,7 +754,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             }
             [[nodiscard]] bool stage_saved_element_segment(
                 ::uwvm2::uwvm::runtime::storage::local_defined_element_storage_t* candidate,
-                bool dropped, saved_core_type expected, ::std::span<reference const> saved_values) noexcept
+                bool dropped, saved_core_type expected, ::std::span<reference const> saved_values, gc_status& status) noexcept
             {
                 namespace storage = ::uwvm2::uwvm::runtime::storage;
                 using family = storage::runtime_table_reference_family;
@@ -756,8 +791,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 if(allocation == nullptr) { return false; }
                 auto accept = [&](reference const& relocated) noexcept
                 {
-                    return staged_gc_.pending_value_matches(native_value::reference(relocated), {expected}, module->gc_store) &&
-                        staged_gc_.retain_staged_reference(module->gc_store, relocated) == storage::gc_object_status::ok;
+                    return accept_saved_reference(*module, expected, relocated, status);
                 };
                 if(expressions == 0u)
                 {
@@ -909,23 +943,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 auto& memory{source_->checkpoint_memory_limits_};
                 for(auto const& [name, actual] : ::uwvm2::uwvm::wasm::storage::configured_module_memory_limit)
                 {
-                    auto const inserted{memory.try_emplace(::uwvm2::utils::container::u8string{name})};
-                    auto& copied{inserted.first->second}; copied.all_limits = actual.all_limits;
-                    copied.apply_to_all_memories = actual.apply_to_all_memories;
-                    for(auto const& [index, limit] : actual.local_defined_memory_limits)
-                    { copied.local_defined_memory_limits.try_emplace(index, limit); }
+                    // Reservation bytes use current host policy. Logical page limits come from the pinned predecessor.
+                    if(actual.local_defined_mmap_reservations.empty()) { continue; }
+                    details::check_reserve_limit_in_context(world_, u8"memory_limit_modules", memory.size() + 1uz, limits_.max_runtime_modules);
+                    auto& copied{memory.try_emplace(::uwvm2::utils::container::u8string{name}).first->second};
+                    for(auto const& [index, value] : actual.local_defined_mmap_reservations)
+                    { copied.local_defined_mmap_reservations.try_emplace(index, value); }
                 }
             }
-            [[nodiscard]] skeleton_result build_resource_skeleton()
+            [[nodiscard]] skeleton_result build_resource_skeleton(source_type const& predecessor, bool includes_memtag_directory)
             {
                 if(state_ != skeleton_result::empty) { return state_; }
                 auto const& main{source_->file_};
                 if(main.binfmt_ver != 1u || !main.has_owned_source_image())
                 { return state_ = skeleton_result::invalid_source; }
-                if(!::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag)
                 {
-                    auto const compatible{[](auto const& file) noexcept
-                        { return ::uwvm2::uwvm::runtime::validator::admits_tag_only_checkpoint(file); }};
+                    auto const compatible{[&](auto const& file) noexcept
+                        { return ::uwvm2::uwvm::runtime::validator::admits_memtag_checkpoint(file,includes_memtag_directory); }};
                     if(!compatible(main)) { return state_ = skeleton_result::invalid_source; }
                     for(auto const& file : source_->preload_files_)
                     { if(!compatible(file)) { return state_ = skeleton_result::invalid_source; } }
@@ -946,7 +980,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 details::check_reserve_limit_in_context(world_, u8"declaration_modules", declared_count, limits_.max_runtime_modules);
                 details::check_reserve_limit_in_context(world_, u8"runtime_modules", wasm_count, limits_.max_runtime_modules);
                 auto& declared{source_->checkpoint_declarations_};
-                auto insert = [&](auto const& file, ::uwvm2::uwvm::wasm::type::module_type_t kind) noexcept
+                declared.reserve(declared_count);
+                auto insert = [&](auto const& file, ::uwvm2::uwvm::wasm::type::module_type_t kind)
                 {
                     if(file.binfmt_ver != 1u || !file.has_owned_source_image()) { return false; }
                     return declared.try_emplace(file.module_name, ::uwvm2::uwvm::wasm::type::all_module_t{
@@ -974,13 +1009,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 }
                 details::check_reserve_limit_in_context(world_, u8"import_reset_modules",
                     ::uwvm2::uwvm::wasm::storage::configured_module_import_reset.size(), limits_.max_runtime_modules);
-                details::check_reserve_limit_in_context(world_, u8"memory_limit_modules",
-                    ::uwvm2::uwvm::wasm::storage::configured_module_memory_limit.size(), limits_.max_runtime_modules);
                 copy_native_policy();
-                auto const dependencies{::uwvm2::uwvm::wasm::loader::
-                    build_dependency_graph_and_check_import_exist_and_construct_all_module_export_in_context(world_)};
-                if(dependencies.ok != ::uwvm2::uwvm::wasm::loader::load_and_check_modules_rtl::ok)
-                { return state_ = skeleton_result::dependency_error; }
+                using graph_status = ::uwvm2::uwvm::wasm::loader::load_and_check_modules_rtl;
+                auto const graph{::uwvm2::uwvm::wasm::loader::
+                    build_dependency_graph_and_check_import_exist_and_construct_all_module_export_in_context(world_).ok};
+                if(graph == graph_status::resource_limit) { details::initializer_metadata_failure<purpose>(); }
+                if(graph != graph_status::ok) { return state_ = skeleton_result::dependency_error; }
+                details::mmap_reservation_plan reservation_plan{};
+                reservation_plan.defer_owner_mapping = true;
+                reservation_plan.live_predecessor = ::std::addressof(predecessor.registry());
                 auto& modules{world_.modules()};
                 modules.reserve(wasm_count);
                 for(auto const& [name, declaration] : declared)
@@ -989,7 +1026,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     if(declaration.type != kind::exec_wasm && declaration.type != kind::preloaded_wasm) { continue; }
                     current_module_ = name;
                     storage_module module{};
-                    details::initialize_from_wasm_file_in_context(world_, *declaration.module_storage_ptr.wf, module);
+                    auto const& file{*declaration.module_storage_ptr.wf};
+                    auto const prior{predecessor.registry().find(name)};
+                    if(prior == predecessor.registry().end() || prior->second.local_defined_memory_vec_storage.size() !=
+                        details::local_mmap_declarations(file.wasm_module_storage.wasm_binfmt_ver1_storage).size())
+                    { return state_ = skeleton_result::invalid_source; }
+                    details::initialize_from_wasm_file_in_context(world_, file, module, ::std::addressof(reservation_plan), ::std::addressof(prior->second));
 #if defined(UWVM_RUNTIME_LLVM_JIT)
                     module.module_name = name;
 #endif
@@ -1006,6 +1048,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 if(!details::validate_and_resolve_core3_tags_after_linking_in_context(world_) ||
                    !details::validate_wasm_file_module_import_types_after_linking_in_context(world_))
                 { return state_ = skeleton_result::dependency_error; }
+                details::mt_init::linked_plan memtag_plan{};
+                if(!details::plan_linked_memtag(world_, memtag_plan) ||
+                   !details::plan_world_mmap_reservations(world_, reservation_plan))
+                { return state_ = skeleton_result::invalid_source; }
+                for(auto& [name, module] : modules)
+                {
+                    auto const* config{world_.find_memory_limit(name)};
+                    ::std::size_t index{};
+                    for(auto& local : module.local_defined_memory_vec_storage)
+                    { details::configure_mmap_owner(local, config, index++, reservation_plan); }
+                }
                 // Actual in-map addresses are now stable. No original global/table
                 // initializer runs and no ref value is read from an uninitialized slot.
                 for(auto& [name, module] : modules)
@@ -1099,7 +1152,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             ::std::shared_ptr<::uwvm2::uwvm::runtime::storage::gc_lease_owner> const& leases,
             ::uwvm2::uwvm::runtime::storage::gc_function_type_match_callback callback) const noexcept
         {
-            return ::uwvm2::utils::container::make_shared<::uwvm2::uwvm::runtime::storage::gc_object_store>(section, leases, callback);
+            return make_initializer_shared<initialization_purpose::ordinary, ::uwvm2::uwvm::runtime::storage::gc_object_store>(section, leases, callback);
         }
         template<initialization_purpose Purpose>
         inline ::std::shared_ptr<::uwvm2::uwvm::runtime::storage::gc_object_store>
@@ -1109,7 +1162,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             ::uwvm2::uwvm::runtime::storage::gc_function_type_match_callback callback) const noexcept(Purpose == initialization_purpose::ordinary)
         {
             if constexpr(Purpose == initialization_purpose::ordinary)
-            { return ::uwvm2::utils::container::make_shared<::uwvm2::uwvm::runtime::storage::gc_object_store>(section, leases, callback); }
+            { return make_initializer_shared<initialization_purpose::ordinary, ::uwvm2::uwvm::runtime::storage::gc_object_store>(section, leases, callback); }
             else
             {
                 if(restoration_ == nullptr) { ::fast_io::fast_terminate(); }

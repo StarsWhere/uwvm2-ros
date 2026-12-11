@@ -225,7 +225,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
         // Renumbering a standard stream cannot reveal metadata denied for the
         // original resource just because its current number is no longer 0..2.
         if(curr_fd.wasi_fd.ptr && curr_fd.wasi_fd.ptr->checkpoint_stdio_index >= 0 &&
-           !env.permits(::uwvm2::imported::wasi::wasip1::environment::permission_t::stdio_metadata))
+           ((curr_fd.wasi_fd.ptr->checkpoint_stdio_index < 3 &&
+             !env.grants_stdio(static_cast<unsigned>(curr_fd.wasi_fd.ptr->checkpoint_stdio_index))) ||
+            !env.permits(::uwvm2::imported::wasi::wasip1::environment::permission_t::stdio_metadata)))
         { return ::uwvm2::imported::wasi::wasip1::abi::errno_t::enotcapable; }
 #endif
 #if defined(UWVM_ROS_ZERO_HOST_DEFAULTS) && defined(__linux__)

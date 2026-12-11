@@ -5,8 +5,8 @@
  * pair's finite supervisor; native traffic is enabled only after bilateral
  * authority checks. No in-process plugin load or ambient guest socket exists.
  *
- * Pair supervisors have separately reserved guarded stacks and finite poll
- * periods. They inherit the preparing thread's CPU/NUMA placement; native peer
+ * Pair supervisors have separately reserved guarded stacks and finite idle
+ * waits. They inherit the preparing thread's CPU/NUMA placement; native peer
  * placement and sandbox verification belong to external deployment. Neither affinity
  * nor a poll period promises a real-time latency bound or exclusive core. A
  * stalled pair's cleanup does not occupy another pair's supervisor. Stop fences
@@ -58,10 +58,11 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
      */
     class supervisor final:public communication::provider_lifetime
     {
-        communication_host* host{};
+        communication_host& host;
         std::shared_ptr<worker::paired_factory> factory;
-        vector<string> aliases;
         vector<std::shared_ptr<communication_node_open_provider>> nodes;
+        vector<std::shared_ptr<worker::endpoint_open_provider>> topics,services;
+        vector<std::shared_ptr<worker::action_open_provider>> actions;
         model_worker::supervisor_stack stack;
         pthread_t thread{};pid_t process{::getpid()};
         std::mutex retirement;
@@ -73,16 +74,32 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
             auto& self=*static_cast<supervisor*>(opaque);
             sigset_t blocked;::sigemptyset(&blocked);::sigaddset(&blocked,SIGPIPE);::pthread_sigmask(SIG_BLOCK,&blocked,nullptr);
             self.running.store(true,std::memory_order_release);
-            while(!self.stopped.load(std::memory_order_acquire))
+            while(!self.stopped.load(std::memory_order_acquire)&&!self.factory->stop_requested())
             {
-                for(auto const& alias:self.aliases)
-                {if(self.stopped.load())break;(void)self.host->pump(alias);}
-                if(!self.stopped.load())(void)self.factory->pump_graphs();
-                if(self.factory->inspect().stopping)break;
-                timespec delay{static_cast<time_t>(self.poll_ns/1000000000),static_cast<long>(self.poll_ns%1000000000)};
-                // The finite cadence is explicit deployment policy, not a rate
-                // grant or evidence that a native result completed by a deadline.
-                while(::nanosleep(&delay,&delay)&&errno==EINTR&&!self.stopped.load()){}
+                // Bounded passes can settle a ready reply and advance the next
+                // frame before sleeping. Idle work waits for kernel readiness.
+                for(unsigned pass{};pass!=4&&!self.stopped.load()&&!self.factory->stop_requested();++pass)
+                {
+                    bool progressed{};
+                    auto available=[&]{return !self.stopped.load()&&self.host.available();};
+                    for(auto const& node:self.nodes)
+                        if(available())progressed|=node->pump()==communication::error::ok;
+                    // The factory already visits both peers. Run each transport family
+                    // once, then publish completions against their individual bindings.
+                    auto pump_family=[&](auto const& bindings,auto pump)
+                    {
+                        if(bindings.empty()||!available())return;
+                        progressed|=((*self.factory).*pump)()==communication::error::ok;
+                        for(auto const& binding:bindings)
+                            if(available())progressed|=binding->settle_ready()==communication::error::ok;
+                    };
+                    pump_family(self.topics,&worker::paired_factory::pump_topics);
+                    pump_family(self.services,&worker::paired_factory::pump_services);
+                    pump_family(self.actions,&worker::paired_factory::pump_actions);
+                    if(!self.stopped.load())progressed|=self.factory->pump_graphs()==communication::error::ok;
+                    if(!progressed)break;
+                }
+                if(!self.stopped.load())self.factory->wait_for_work(self.poll_ns);
             }
             // A pair failure may end the loop before the other node receives
             // another pump. Fence every ledger before any potentially slow
@@ -93,10 +110,12 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
         }
     public:
         supervisor(communication_host& target,std::shared_ptr<worker::paired_factory> actual,std::uint64_t interval)
-            :host(&target),factory(std::move(actual)),poll_ns(interval){}
+            :host(target),factory(std::move(actual)),poll_ns(interval){}
         ~supervisor()override{retire();}
-        void add(string alias,std::shared_ptr<communication_node_open_provider> node={})
-        {aliases.push_back(std::move(alias));if(node)nodes.push_back(std::move(node));}
+        void add(std::shared_ptr<communication_node_open_provider> node){nodes.push_back(std::move(node));}
+        void add(std::shared_ptr<worker::action_open_provider> action){actions.push_back(std::move(action));}
+        void add(std::shared_ptr<worker::endpoint_open_provider> endpoint,communication_open_contract::endpoint_kind kind)
+        {(kind==communication_open_contract::endpoint_kind::topic?topics:services).push_back(std::move(endpoint));}
         error start(std::uint64_t bytes)noexcept
         {
             if(!same_process()||started||stopped.load()||!factory||!poll_ns||poll_ns>100000000)return error::invalid;
@@ -189,7 +208,7 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
                             creation.authority=peer.node.authority;creation.kind=kind::node;creation.max_deadline_ns=limits.dispatch.node_deadline_ns;
                             auto node=::uwvm2::utils::container::make_shared<communication_node_open_provider>();
                             status=communication_dispatch::convert(node->configure(alias,creation,dispatcher,factory));if(status!=error::success)return status;
-                            status=host.bind(alias,kind::node,node);if(status!=error::success)return status;owner->add(alias,std::move(node));continue;
+                            status=host.bind(alias,kind::node,node);if(status!=error::success)return status;owner->add(std::move(node));continue;
                         }
                         if(definition.kind==family::action)
                         {
@@ -198,7 +217,7 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
                             creation.authority=plan.policy.authority;creation.kind=kind::action;creation.max_deadline_ns=plan.policy.max_deadline_ns;actions[i].push_back(creation);
                             auto endpoint=::uwvm2::utils::container::make_shared<worker::action_open_provider>();
                             status=communication_dispatch::convert(endpoint->configure(alias,action_dispatcher,factory));if(status!=error::success)return status;
-                            status=host.bind(alias,kind::action,endpoint);if(status!=error::success)return status;owner->add(alias);continue;
+                            status=host.bind(alias,kind::action,endpoint);if(status!=error::success)return status;owner->add(std::move(endpoint));continue;
                         }
                         if(definition.kind==family::topic)
                         {communication::topic_plan plan;status=dispatcher->describe_plan(alias,plan);if(status!=error::success)return status;
@@ -209,7 +228,7 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
                         else return error::unsupported;
                         auto endpoint=::uwvm2::utils::container::make_shared<worker::endpoint_open_provider>();
                         status=communication_dispatch::convert(endpoint->configure(alias,creation.kind,dispatcher,factory));if(status!=error::success)return status;
-                        status=host.bind(alias,creation.kind,endpoint);if(status!=error::success)return status;owner->add(alias);
+                        status=host.bind(alias,creation.kind,endpoint);if(status!=error::success)return status;owner->add(std::move(endpoint),creation.kind);
                     }
                     peer.topic_openings=topics[i];peer.topic_carrier_bytes=bound[4];peer.topic_bytes=bound[5];
                     if(!topics[i].empty()){peer.admit_topic=worker::dispatch_admission::admit_open;peer.charge_topic=worker::dispatch_admission::charge_open;peer.topic_authority=admission.get();peer.topic_authority_owner=admission;}

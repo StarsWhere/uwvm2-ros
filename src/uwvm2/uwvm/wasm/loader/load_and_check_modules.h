@@ -23,10 +23,12 @@
 #pragma once
 #if !defined(UWVM_MODULE) && defined(UWVM_IMPORT_ROSV2)
 #include <uwvm2/uwvm/imported/scene/storage.h>
+#include <uwvm2/utils/thread/monotonic_clock.h>
 #endif
 #include <uwvm2/uwvm/io/host_diagnostics.h>
 
 #ifndef UWVM_MODULE
+# include <uwvm2/uwvm/runtime/initializer/init_limit.h>
 // std
 # include <cstddef>
 # include <cstdint>
@@ -82,15 +84,62 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
         ok,
         module_dependency_error,
         duplicate_module_name,
-        local_imported_module_init_error
+        local_imported_module_init_error,
+        resource_limit
     };
 
+    [[nodiscard]] inline constexpr bool permits_registered_modules(::std::size_t additional = 0uz, ::std::size_t* count = nullptr) noexcept
+    {
+        ::std::size_t native_drivers{};
+#if defined(UWVM_SUPPORT_PRELOAD_DL)
+        native_drivers = ::uwvm2::uwvm::wasm::storage::preloaded_dl.size();
+#endif
+        auto const preloads{::uwvm2::uwvm::wasm::storage::active_preloaded_wasm().size()};
+        auto const local{::uwvm2::uwvm::wasm::storage::preload_local_imported.size()};
+        if(!::uwvm2::uwvm::runtime::initializer::initializer_limit.permits_module_counts(preloads, native_drivers, local, additional))
+        { return false; }
+        if(count != nullptr) { *count = 1uz + preloads + native_drivers + local + additional; }
+        return true;
+    }
+
     inline constexpr load_and_check_modules_rtl construct_all_module_and_check_duplicate_module(bool initialize_local_imports = true) noexcept
+#ifdef UWVM_CPP_EXCEPTIONS
+    try
+#endif
     {
 #ifdef UWVM_TIMER
         ::uwvm2::utils::debug::timer parsing_timer{u8"construct all module and check duplicate module"};
 #endif
 
+        auto& modules{::uwvm2::uwvm::wasm::storage::all_module};
+        if(!modules.empty())
+        {
+            // A second registration of an existing name has always been a duplicate.
+            // Check before adding the two extents to avoid counting the same owner twice.
+            auto duplicate = [&](auto name)
+            {
+                if(!modules.contains(name)) { return false; }
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] Duplicate module name: ", name);
+                return true;
+            };
+            for(auto const& preload : ::uwvm2::uwvm::wasm::storage::active_preloaded_wasm())
+            { if(duplicate(preload.module_name)) { return load_and_check_modules_rtl::duplicate_module_name; } }
+#if defined(UWVM_SUPPORT_PRELOAD_DL)
+            for(auto const& driver : ::uwvm2::uwvm::wasm::storage::preloaded_dl)
+            { if(duplicate(driver.module_name)) { return load_and_check_modules_rtl::duplicate_module_name; } }
+#endif
+            for(auto& provider : ::uwvm2::uwvm::wasm::storage::preload_local_imported)
+            { if(duplicate(provider.get_module_name())) { return load_and_check_modules_rtl::duplicate_module_name; } }
+            if(duplicate(::uwvm2::uwvm::wasm::storage::active_execute_wasm().module_name))
+            { return load_and_check_modules_rtl::duplicate_module_name; }
+        }
+        ::std::size_t declared_count{};
+        if(!permits_registered_modules(modules.size(), ::std::addressof(declared_count)))
+        {
+            ::uwvm2::uwvm::io::host_diagnostic_write("uwvm: [error] loader: runtime_modules limit exceeded by the linked module graph.");
+            return load_and_check_modules_rtl::module_dependency_error;
+        }
+        modules.reserve(declared_count); // allocate all registry buckets before any native provider initializes.
         // preloaded wasm
         for(auto const& lwc: ::uwvm2::uwvm::wasm::storage::active_preloaded_wasm())
         {
@@ -121,6 +170,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
         // preloaded dl
         for(auto const& ldc: ::uwvm2::uwvm::wasm::storage::preloaded_dl)
         {
+            if(ldc.module_name.starts_with(u8"app."))
+            {
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] app.* names require a Wasm guest provider");
+                return load_and_check_modules_rtl::module_dependency_error;
+            }
             if(!::uwvm2::uwvm::wasm::storage::all_module
                     .try_emplace(ldc.module_name,
                                  ::uwvm2::uwvm::wasm::type::all_module_t{.module_storage_ptr = {.wd = ::std::addressof(ldc)},
@@ -150,6 +204,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
             for(auto& lim: ::uwvm2::uwvm::wasm::storage::preload_local_imported)
             {
                 auto const module_name{lim.get_module_name()};
+                if(module_name.starts_with(u8"app."))
+                {
+                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] app.* names require a Wasm guest provider");
+                    return load_and_check_modules_rtl::module_dependency_error;
+                }
 
                 // initialize local imported module
                 if(initialize_local_imports && !lim.init_local_imported_module()) [[unlikely]]
@@ -239,12 +298,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
         return load_and_check_modules_rtl::ok;
     }
 
+#ifdef UWVM_CPP_EXCEPTIONS
+    catch(::std::bad_alloc const&)
+    {
+        ::uwvm2::uwvm::io::host_diagnostic_write("uwvm: [error] loader: module registry exceeds the initializer metadata budget.");
+        return load_and_check_modules_rtl::module_dependency_error;
+    }
+#endif
+
     // this struct is utilized for temporary variables on the stack and doesnt store the global variables
     struct build_dependency_graph_and_check_import_exist_ret_t
     {
         using module_name_t = ::uwvm2::utils::container::u8string_view;
         using import_export_name_t = ::uwvm2::utils::container::u8string_view;
-        using adjacency_list_t = ::uwvm2::utils::container::unordered_flat_map<module_name_t, ::uwvm2::utils::container::vector<module_name_t>>;
+        using adjacency_list_t = ::uwvm2::utils::container::initializer_map<module_name_t, ::uwvm2::utils::container::initializer_std_vector<module_name_t>>;
 
         load_and_check_modules_rtl ok;
         adjacency_list_t adj;
@@ -272,29 +339,40 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
     template<typename GraphContext>
     inline constexpr build_dependency_graph_and_check_import_exist_ret_t
         build_dependency_graph_and_check_import_exist_and_construct_all_module_export_in_context(GraphContext& world) noexcept
+#ifdef UWVM_CPP_EXCEPTIONS
+    try
+#endif
     {
 #ifdef UWVM_TIMER
         ::uwvm2::utils::debug::timer build_dependency_graph_and_check_import_exist_timer{u8"build dependency graph and check import exist"};
 #endif
 
         using module_name_t = ::uwvm2::utils::container::u8string_view;
-        using adjacency_list_t = ::uwvm2::utils::container::unordered_flat_map<module_name_t, ::uwvm2::utils::container::vector<module_name_t>>;
+        using adjacency_list_t = build_dependency_graph_and_check_import_exist_ret_t::adjacency_list_t;
 
         auto const all_module_size{world.declarations().size()};
 
+        auto const& limits{::uwvm2::uwvm::runtime::initializer::initializer_limit};
+        if(all_module_size > limits.max_runtime_modules)
+        {
+            ::uwvm2::uwvm::io::host_diagnostic_write("uwvm: [error] loader: runtime_modules limit exceeded before graph allocation.");
+            return {load_and_check_modules_rtl::resource_limit, {}};
+        }
+        ::std::size_t remaining_edges{limits.max_dependency_edges};
         adjacency_list_t adjacency_list{};
         adjacency_list.reserve(all_module_size);  // Reserve space for all modules
 
         // Initialize all module nodes
         for(auto const& module: world.declarations())
         {
-            adjacency_list.emplace(module.first, ::uwvm2::utils::container::vector<module_name_t>{});
+            adjacency_list.try_emplace(module.first);
         }
 
         // Used to record the contents exported by each module. Persist globally.
         // Rebuild every run to avoid stale `u8string_view` keys and mismatched module sets.
-        world.exports().clear();
-        world.exports().reserve(all_module_size);  // Reserve space for all modules to avoid reallocations
+        ::std::remove_reference_t<decltype(world.exports())> next_exports{};
+        // The previous graph stays live until every name and binding in its replacement has been admitted.
+        next_exports.reserve(all_module_size);  // Reserve space for all modules to avoid reallocations
 
 #ifndef UWVM_DISABLE_LOCAL_IMPORTED_WASIP1
 # if defined(UWVM_IMPORT_WASI_WASIP1)
@@ -388,7 +466,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                                 auto const& exec_wasm_module_storage_exportsec{
                                     get_exec_wasm_module_storage_exportsec_from_feature_tuple(::uwvm2::uwvm::wasm::feature::all_features)};
 
-                                auto [curr_exported_module, inserted]{world.exports().try_emplace(curr_module_name)};
+                                auto [curr_exported_module, inserted]{next_exports.try_emplace(curr_module_name)};
                                 if(inserted) [[unlikely]]
                                 {
                                     curr_exported_module->second.reserve(exec_wasm_module_storage_exportsec.exports.size());  // Reserve space for exports
@@ -417,8 +495,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                                 get_exec_wasm_module_storage_importsec_from_feature_tuple(::uwvm2::uwvm::wasm::feature::all_features)};
 
                             // Deduplicate dependency edges per current module to avoid repeated edges to the same import module
-                            ::uwvm2::utils::container::unordered_flat_set<module_name_t> seen_import_modules{};
-                            seen_import_modules.reserve(exec_wasm_module_storage_importsec.imports.size());
+                            ::uwvm2::utils::container::initializer_set<module_name_t> seen_import_modules{};
 
                             for(auto const& imports: exec_wasm_module_storage_importsec.imports)
                             {
@@ -442,15 +519,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                                 if(adjacency_list.contains(import_module_name))
                                 {
                                     // Only insert one edge per unique import module for the current module
-                                    if(seen_import_modules.insert(import_module_name).second)
+                                    if(!seen_import_modules.contains(import_module_name))
                                     {
-                                        auto& deps{adjacency_list[curr_module_name]};
-                                        if(deps.empty())
+                                        if(remaining_edges == 0uz)
                                         {
-                                            deps.reserve(exec_wasm_module_storage_importsec.imports.size());  // Reserve space for all imports
+                                            ::uwvm2::uwvm::io::host_diagnostic_write("uwvm: [error] loader: dependency_edges limit exceeded.");
+                                            return {load_and_check_modules_rtl::resource_limit, {}};
                                         }
-                                        // Safe: we just reserved space for all imports
-                                        deps.push_back_unchecked(import_module_name);
+                                        --remaining_edges;
+                                        seen_import_modules.insert(import_module_name);
+                                        adjacency_list[curr_module_name].push_back(import_module_name);
                                     }
                                 }
 
@@ -462,7 +540,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                                        {reinterpret_cast<char const*>(import_extern_name.data()),import_extern_name.size()})==
                                        ::uwvm2::imported::ros::scene::exposure::hidden)
                                 {
-                                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,u8"uwvm: [error] ROS scene interface is hidden; configure an exact --ros-scene-interface and --ros-scene-bind.");
+                                    auto& policy{::uwvm2::uwvm::imported::scene::configuration};
+                                    if(policy.auditing_calls())
+                                    {
+                                        // Linking precedes runtime activation, so there is no generation or guest result.
+                                        auto const now{::uwvm2::utils::host_clock::now()};
+                                        auto const ns{::uwvm2::utils::host_clock::available() ?
+                                            ::std::chrono::duration_cast<::std::chrono::nanoseconds>(now.time_since_epoch()).count() : 0};
+                                        policy.observe_call({reinterpret_cast<char const*>(curr_module_name.data()),curr_module_name.size()}, 0,
+                                            {reinterpret_cast<char const*>(import_extern_name.data()),import_extern_name.size()}, 0,
+                                            ns > 0 ? static_cast<::std::uint64_t>(ns) : 0,
+                                            [](auto record) noexcept { return ::uwvm2::imported::ros::audit_io::write_record(record); },
+                                            ::uwvm2::imported::ros::scene::call_audit::phase::hidden_import);
+                                    }
+                                    ::uwvm2::uwvm::io::host_diagnostic_write("uwvm: [error] ROS scene interface is hidden; configure an exact --ros-scene-interface and --ros-scene-bind.");
                                     return {load_and_check_modules_rtl::module_dependency_error, ::std::move(adjacency_list)};
                                 }
 #endif
@@ -549,7 +640,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                                     if(import_module_name == u8"wasi" && import_extern_name == u8"thread-spawn")
                                     {
                                         ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
-                                            u8"uwvm: [error] wasi.thread-spawn is exposed but the WASI Threads execution profile is disabled. Configure: --wasm-feature-enable-threads --wasi-threads <max-active> <max-spawns> <native-stack-bytes> <per-child-storage> <per-child-code> <shared-memory-bytes>; see --help runtime.");
+                                            u8"uwvm: [error] wasi.thread-spawn is exposed but the WASI Threads execution profile is disabled. Configure --wasi-threads <max-active> <max-spawns> <native-stack-bytes> <per-child-storage> <per-child-code> <shared-memory-bytes>. Modules using Wasm thread features require parser.threads on. See --help runtime.");
                                     }
                                     else
                                     {
@@ -580,8 +671,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 
                                 // export -> import
                                 auto const& imported_module{*import_module};
+                                using module_kind = ::uwvm2::uwvm::wasm::type::module_type_t;
+                                if((imports.module_name.starts_with(u8"app.") || import_module_name.starts_with(u8"app.")) &&
+                                   imported_module.second.type != module_kind::preloaded_wasm &&
+                                   imported_module.second.type != module_kind::exec_wasm)
+                                {
+                                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] app.* imports require a Wasm guest provider");
+                                    return {load_and_check_modules_rtl::module_dependency_error, ::std::move(adjacency_list)};
+                                }
 
-                                using exported_iterator = typename ::std::remove_reference_t<decltype(world.exports())>::iterator;
+                                using exported_iterator = typename ::std::remove_reference_t<decltype(next_exports)>::iterator;
 
                                 exported_iterator curr_exported;  // No init
 
@@ -611,7 +710,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 
                                                 // Check if there is an exported map. If not, build one.
                                                 auto [curr_exported_module,
-                                                      inserted]{world.exports().try_emplace(import_module_name)};
+                                                      inserted]{next_exports.try_emplace(import_module_name)};
                                                 if(inserted) [[unlikely]]
                                                 {
                                                     curr_exported_module->second.reserve(
@@ -652,7 +751,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                                         auto const imported_dl_ptr{imported_module.second.module_storage_ptr.wd};
 
                                         // Check if there is an exported map. If not, build one.
-                                        auto [curr_exported_module, inserted]{world.exports().try_emplace(import_module_name)};
+                                        auto [curr_exported_module, inserted]{next_exports.try_emplace(import_module_name)};
                                         if(inserted) [[unlikely]]
                                         {
                                             auto const dl_func{imported_dl_ptr->wasm_dl_storage.capi_function_vec};
@@ -687,7 +786,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                                     {
                                         auto const imported_local_ptr{imported_module.second.module_storage_ptr.li};
 
-                                        auto [curr_exported_module, inserted]{world.exports().try_emplace(import_module_name)};
+                                        auto [curr_exported_module, inserted]{next_exports.try_emplace(import_module_name)};
 
                                         if(inserted) [[unlikely]]
                                         {
@@ -752,7 +851,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
 
 // curr_exported should never be end() here
 #if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                                if(curr_exported == world.exports().end()) [[unlikely]]
+                                if(curr_exported == next_exports.end()) [[unlikely]]
                                 {
                                     ::uwvm2::utils::debug::trap_and_inform_bug_pos();
                                 }
@@ -852,7 +951,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                         auto const dl_ptr{curr_module.second.module_storage_ptr.wd};
                         if(dl_ptr != nullptr)
                         {
-                            auto [curr_exported_module, inserted]{world.exports().try_emplace(curr_module_name)};
+                            auto [curr_exported_module, inserted]{next_exports.try_emplace(curr_module_name)};
                             if(inserted) [[unlikely]]
                             {
                                 auto const dl_func_vec{dl_ptr->wasm_dl_storage.capi_function_vec};
@@ -888,7 +987,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                         auto const imported_local_ptr{curr_module.second.module_storage_ptr.li};
                         if(imported_local_ptr != nullptr)
                         {
-                            auto [curr_exported_module, inserted]{world.exports().try_emplace(curr_module_name)};
+                            auto [curr_exported_module, inserted]{next_exports.try_emplace(curr_module_name)};
                             if(inserted) [[unlikely]]
                             {
                                 auto const fn_all{imported_local_ptr->get_all_function_information()};
@@ -947,8 +1046,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
             }
         }
 
+        world.exports().swap(next_exports);
         return {load_and_check_modules_rtl::ok, ::std::move(adjacency_list)};
     }
+
+#ifdef UWVM_CPP_EXCEPTIONS
+    catch(::std::bad_alloc const&)
+    {
+        ::uwvm2::uwvm::io::host_diagnostic_write("uwvm: [error] loader: dependency/export graph exceeds the initializer metadata budget.");
+        return {load_and_check_modules_rtl::resource_limit, {}};
+    }
+#endif
 
     namespace details
     {

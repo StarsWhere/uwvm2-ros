@@ -252,35 +252,24 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func::socket_capabil
         resource.wasi_fd_storage.reset_type(manager::wasi_fd_type_e::file);
         resource.wasi_fd_storage.storage.file_fd=::std::move(native);
         parent.unlock();
-        auto& table=env.fd_storage;int new_number{};
-        {
-            ::uwvm2::utils::mutex::rw_fair_unique_guard_t lock{table.fds_rwlock};
-            auto const live=table.opens.size()-table.closes.size()+table.renumber_map.size();
-            if(live>=table.fd_limit)return error::emfile;
-            if(!table.closes.empty())
-            {
-                auto index=table.closes.back_unchecked();table.closes.pop_back_unchecked();
-                table.opens[index]=::std::move(child);new_number=static_cast<int>(index);
-            }
-            else
-            {
-                if(table.opens.size()>=INT32_MAX)return error::emfile;
-                new_number=static_cast<int>(table.opens.size());table.opens.emplace_back(::std::move(child));
-                while(table.opens.size()<INT32_MAX)
-                {
-                    auto it=table.renumber_map.find(static_cast<int>(table.opens.size()));
-                    if(it==table.renumber_map.end())break;
-                    table.opens.push_back(it->second.release());table.renumber_map.erase(it);
-                }
-            }
-        }
+        auto& table=env.fd_storage;
+        manager::fd_slot_reservation reserved{};
+        auto const reserve_err=reserved.reserve(table,[]() noexcept { return policy::host_wait_cancelled(); });
+        if(reserve_err!=error::esuccess)return reserve_err;
+        auto const new_number=reserved.descriptor();
         ::uwvm2::runtime::checkpoint::host_memory_phase::scope replay_memory{true};
         [[maybe_unused]] auto guard=memops::lock_memory(*memory);
         // Memory cannot shrink during the active call. Resolve its potentially
         // grown base again; never retain a pointer across native accept.
         if(!wasip1_guest_range_valid_unlocked(*memory,result,::std::uint64_t{4}) ||
            (with_address&&!wasip1_guest_range_valid_unlocked(*memory,address,::std::uint64_t{20})))return error::efault;
-        write_word<4>(*memory,result,static_cast<unsigned>(new_number));
+        auto const fd_u32{static_cast<::std::uint32_t>(new_number)};
+        ::std::array<::std::byte,4u> fd_raw{
+            static_cast<::std::byte>(fd_u32 & 0xffu),
+            static_cast<::std::byte>((fd_u32 >> 8u) & 0xffu),
+            static_cast<::std::byte>((fd_u32 >> 16u) & 0xffu),
+            static_cast<::std::byte>((fd_u32 >> 24u) & 0xffu)};
+        if(!memops::copy_guest_bytes_unlocked<true>(*memory,result,fd_raw.data(),fd_raw.size()))return error::efault;
         if(with_address)
         {
             ::std::array<::std::byte,20> raw{};
@@ -296,6 +285,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func::socket_capabil
             }
             if(!memops::copy_guest_bytes_unlocked<true>(*memory,address,raw.data(),raw.size()))return error::efault;
         }
+        reserved.commit(*child.fd_p);
         if(env.debug_fd_created)env.debug_fd_created(static_cast<unsigned>(new_number));
         return error::esuccess;
     }

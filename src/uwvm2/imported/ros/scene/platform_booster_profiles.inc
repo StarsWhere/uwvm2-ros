@@ -1,0 +1,3 @@
+{"dds@0.1.0",0x808aaf89u,0x100u,2u},
+{"robocup@0.0.0",0xddb2afa3u,0x0u,2u},
+{"ros2@0.0.0",0x525257c7u,0x0u,2u},

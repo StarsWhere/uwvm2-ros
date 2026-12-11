@@ -15,9 +15,99 @@ see [logging controls](logging.md). New robot deployments should select the
 specific qualified ROSv2 provider for each required capability. A planned
 provider name does not establish a working replacement for a legacy operation.
 
+See the [authorization and usage limits](../runtime/ros-host-interfaces.md#authority-and-ownership) or the [Chinese permission guide](../runtime/ros-permissions.zh.md).
+
+## Review a scene policy offline
+
+Use `--ros-scene-dump-effective-policy` as the last option in a scene-only
+command. The process validates the declarations and writes one JSON document to
+stdout. It exits before guest loading, native provider preparation or journal
+activation. Redirect stdout to save the inventory.
+
+```sh
+uwvm --ros-scene-create robot --ros-scene-bind robot main \
+  --ros-scene-interface robot guard.trigger deny \
+  --ros-scene-dump-effective-policy > robot-policy.json
+```
+
+The schema version is 1. To find a module’s policy, locate its exact
+`moduleHex` in `memberships`, then inspect the matching `environments` entry.
+Printable ASCII names also have a `module` display string. Unbound modules are
+hidden. For members, an explicit `configuredImports` rule wins. Absent rules allow `abi` to return the public ABI major and
+`permission.report` to report the caller’s own settings. All other imports
+start hidden. Resource authority also requires a grant. Each grant includes its
+purpose, resource and binding IDs, exact action set, platform owner, handle,
+resource and wait limits, delivery policy, and call/byte window ceilings.
+`platformSelections` reports explicit enable and disable choices. A bound
+alias inherits its platform switch. `observationDenials` identifies reductions
+to a permission report, with a null function for an entire family.
+
+`sessions` gives each external driver, model or communication registration’s
+logical owner, transport, expected PID/UID/GID, deployment, VM, scope, provider
+and session IDs, pinned contract digest, absolute monotonic expiry and local
+channel bounds. For a driver, the scope identifies the module and the provider
+identifies the driver. The exact Wasm module, grant alias and schema traversal
+limits also appear. Communication records include the authenticated startup
+profile and worker limits. `communicationBindings` and `communicationPairs`
+associate aliases and coupled workers with these sessions.
+
+`callAuditRules` holds the configured global, group and single ceilings.
+`payloadJournal` reports declared capture capacity. Per-route entries include
+the client, server, schemas, limits, sender input erasure and selected capture
+stages. Integer limits and timestamps are decimal strings so readers can
+preserve all 64 bits. The literal `"unlimited"` distinguishes an unlimited
+ceiling from a finite zero.
+
+`validation: "declarations-only"` describes the evidence available before
+launch. Provisioner descriptor numbers are checked for syntax and endpoint
+reuse by number. The real launch must check kernel identity, duplicate kernel
+objects, secret seals, transport availability and peer authentication.
+Operator-specified hashed configuration definition files are read when their
+CLI options require them. Artifact input paths, private journal files, TLS
+identities and provider channels stay unopened. Paths, descriptor numbers,
+key material and payloads have no JSON fields. Module names and logical IDs
+are supplied by the operator and appear as declared.
+
+The machine-readable `excluded` list identifies the rest of deployment policy
+outside this inventory, including provider-specific definitions and aggregate
+budgets, platform operation mappings, other host modules and live state.
+The exporter accepts at most 4,096 variable rows and 4 MiB of JSON.
+Invalid declarations, mixed host commands or either bound being exceeded
+produce a failing exit status and empty stdout.
+
+## Inspect a stopped scene archive
+
+A full `dump wasm` at a cooperative stop can write a partial Wasm Core Dump
+when executable state is unavailable. With debugger inspection permission,
+that archive also records the first eight rows of each available process-owned
+scene view (`authority`, `resources` and `audit`) when at least one grant,
+resource or configured audit counter set is observed. Each page is sampled
+independently while the guest stays stopped. The snapshot reader displays the
+stop ID, logical labels, counters, total rows and the recorded page boundary:
+
+```sh
+python3 tools/debug/snapshot.py info guard.uwsnap
+```
+
+Inspect `sceneObservation.pages` in the JSON output. A page with `more: true`
+has additional live rows beyond the saved first page. A busy or scan-limited
+page carries an unavailable status. An absent observation means the file has
+no recorded scene pages. Diagnostic-only dumps, typed-state captures and older
+archives can all lack this optional record. The three pages exclude buffers,
+credentials, descriptors, operation history and provider internals. They grant
+no restore, replay or device authority.
+
+The UWSNAP1 inspection record with id 0 and schema 1 still contains the Wasm
+Core Dump. The optional partial inspection record has id 1 and schema
+`0x52534331`. Its payload starts with the eight bytes `UWSCN1\0\0`, a
+little-endian 64-bit diagnostic stop ID and three pages in the order above.
+Each page is a little-endian 32-bit byte count followed by up to 65,536 bytes
+of the existing ASCII scene debugger response. Readers can retain unknown
+inspection schemas as opaque records.
+
 ## Current implementation boundary
 
-The VM source registers 160 imports: `abi`, `capability.open`, `capability.close`, `capability.revoke`, and
+The VM source registers 163 imports, including `abi`, `capability.open`, `capability.close`, `capability.revoke`, and
 the 16 scheduling operations, `artifact.open/read/describe`, eight volatile
 cache operations, six managed lifecycle operations and five bounded-buffer
 operations, plus five model, two shared request, nine transform and two private
@@ -41,7 +131,7 @@ the older direct-take dispatcher path does not consume from these providers.
 The CLI rejects unsupported purposes and provider bindings.
 
 The [complete design reference](../runtime/ros-operation-reference.md) covers all
-160 operations. The [robot binding guide](../runtime/ros-robot-bindings.md) lists
+163 operations. The [robot binding guide](../runtime/ros-robot-bindings.md) lists
 the exact registered device/control/media/bridge/component options, complete
 mandatory limits, directional grants, recovery and platform boundaries. Their
 [profile and deployment procedures](../runtime/ros-robot-provider-procedures.md)
@@ -49,6 +139,10 @@ also define the obligations for additional adapters. Only registered options
 should be advertised by an IDE.
 
 ## Module observation and registered messages
+
+Both bound queries support independent `allow`, `deny` and `hidden` rules.
+For example, `--ros-scene-interface robot abi deny` makes the version call
+return 13. With `hidden`, a module that imports it fails to link.
 
 `permission.report` is a read-only self query. Binding a module to a ROSv2
 environment exposes this query by default; it does not enable resource use.
@@ -209,7 +303,7 @@ All numeric values are exact unsigned decimal integers. Digests are exactly
 32 bytes in lowercase hexadecimal. Unknown names, duplicate assignments,
 missing fields, arithmetic overflow and unsupported families fail closed.
 An explicit zero remains zero. Capacity settings never issue a capability or
-silently add a traffic rate. Optional rate attenuation remains controlled by
+silently add a traffic rate. Optional rate limits are configured by
 the separate exact grant policy.
 
 ### Communication capacities
@@ -273,3 +367,36 @@ The former component process-lifecycle imports and launcher options are removed.
 Native driver lifetime belongs to the external deployment. See the
 [driver attachment protocol](../runtime/ros-driver-attachment.md) for inherited
 channels, fixed canonical schemas, exact module grants and detached status.
+
+### Host audit of ROSv2 imports and call results
+
+Use `--ros-scene-call-audit SCOPE LABEL MODE RECORDS BYTES RATE_HZ BURST` before the deployment is frozen. The default emits no records. This option changes host diagnostics only. It cannot expose an import, enroll a guest, grant a resource or poll a provider.
+
+| Scope | Label | Charged events |
+| --- | --- | --- |
+| `global` | Literal `*` | Core ROSv2 call returns and hidden imports in the process |
+| `group` | A previously created scene environment | Calls from a member of that environment |
+| `single` | Exact loaded module label | Calls attributed to that module |
+
+For example, use the following pair of options to observe refused calls for the `body` module with a shared process ceiling. Quote the asterisk in a shell.
+
+```sh
+--ros-scene-call-audit global '*' all 10000 4194304 1000 50
+--ros-scene-call-audit single body denied 100 32768 10 4
+```
+
+All matching ceilings apply. A process-wide rule also selects calls outside the single module. To select only that module, use the single rule alone. The `denied` selection includes hidden imports at link time. At runtime it covers access denied (13), bad handle (9) and stale identity or generation (116). The `all` selection preserves the raw return value, including `abi` success (2). Every limit is an explicit finite decimal integer. Byte counts include the newline. Record and byte quotas last for the deployment. The rate budget refills against monotonic time with the configured burst capacity. Zero in any ceiling prevents delivery. Repeating the same scope and label is an error.
+
+NDJSON records are emitted to host standard error. They contain the completed operation, raw result, admission sequence number, monotonic timestamp and the runtime caller's generation. The group and caller label use hexadecimal bytes. Caller labels exceeding 255 bytes are marked truncated. Diagnostic loss counters distinguish lock contention, admission limits, clock failure and sink failure. A sink failure consumes the admission. Concurrent outputs can arrive out of sequence. Each accepted record carries the earlier loss counters. At a cooperative debugger stop, use `info scene audit` to inspect the latest counters, including trailing losses. A regular-file sink can add I/O latency; the writer holds no scene authority lock while emitting. Observation never alters the underlying operation's result.
+
+The loader records each observed visibility rejection as `phase="link"`, `reason="hidden"`, `generation=0` and `result=null`. The import name reflects host rewrites. A raw identifier outside the bounded ASCII operation alphabet is encoded as a hexadecimal prefix of up to 128 bytes with the original byte count and an explicit truncation field. Unbound callers can match process and single-module rules. Linking stops at the first fatal dependency error. A trap or process loss can prevent a normal return. The completed-call stream does not establish execution, cancellation or safe physical shutdown for any of those cases. It contains no arguments, request/response contents, native addresses, file descriptors or capability handles. Sensor values, model prompts and sealed cross-module messages remain outside this stream.
+
+For explicitly authorized cross-Wasm message bytes, see [Private payload capture](../runtime/ros-module-buffer-audit.md) for the separate file registration, route and stage selection, and fixed capture budgets.
+
+
+At a cooperative debugger stop, `info scene policy environment=robot
+operation=permission.report` displays the configured and effective import
+exposure for members of that environment. The debugger operator can inspect
+this metadata with full or read-only inspection authority. See the
+[scene inspector](../../tools/debug/README.scene.md) for pagination and
+the distinction between interface exposure and resource grants.

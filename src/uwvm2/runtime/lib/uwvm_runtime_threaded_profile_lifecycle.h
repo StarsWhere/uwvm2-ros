@@ -3,6 +3,7 @@
 #include "uwvm_runtime_threaded_signal_host.h"
     private:
         enum class backend : unsigned { integer, llvm };
+        using llvm_limits_type = ::uwvm2::runtime::wasm_threads::threaded_llvm_limits;
         struct main_result
         {
             ::uwvm2::utils::container::std_vector<::std::byte> bytes;
@@ -24,6 +25,10 @@
             int signal_retirement_error{};
             ::uwvm2::uwvm::runtime::full::full_source_destruction_completion::owner old_source_completion;
             backend selected{};
+            llvm_limits_type llvm_limits{};
+#if defined(UWVM_RUNTIME_LLVM_JIT)
+            ThreadedLlvmChild::object_cache llvm_objects;
+#endif
             ::std::uint_least64_t generation{};
             bool joined{}, ordinary_reopened{}, requires_reset{};
             ::uwvm2::runtime::wasm_threads::group_outcome outcome{};
@@ -71,6 +76,7 @@
             ::std::atomic_bool builtin_requested{};
             ::uwvm2::runtime::wasm_threads::threaded_debug_observation observation{::uwvm2::runtime::wasm_threads::threaded_debug_observation::none};
             ::uwvm2::runtime::wasm_threads::threaded_profile_limits configured{};
+            llvm_limits_type llvm_limits{};
             bool cli_storage_derived{};
             ::uwvm2::runtime::wasm_threads::threaded_debug_control_limits debug_control{};
             ::std::shared_ptr<::uwvm2::runtime::wasm_threads::threaded_execution_journal> journal{};
@@ -153,15 +159,25 @@
                 // worker. Ordinary/idle execution pays no additional poll.
                 ::uwvm2::runtime::memtag::deferred::poll(true);
             }
-            [[nodiscard]] bool prepare(backend selected, group::CompilerLease const& compiler) noexcept
+            [[nodiscard]] bool prepare(profile_state& state, group::CompilerLease const& compiler,
+                ::uwvm2::runtime::wasm_threads::termination_kind& failure)
             {
                 if(!compiler.owns_current_native_thread() || &compiler.admission() != admission_.get() ||
                    compiler.cancellation().stop_requested()) { return false; }
                 auto const& limits{admission_->limits()};
+                auto reject_budget=[&](char const* stage)
+                {
+                    failure=::uwvm2::runtime::wasm_threads::termination_kind::preparation_rejected;
+                    ::fast_io::perrln("uwvm: [error] WASI Threads ",::fast_io::mnp::os_c_str(stage),
+                        " exceeded a preparation resource limit (per-child-storage=",limits.max_child_storage_bytes,
+                        ", per-child-code=",limits.max_child_code_bytes,").");
+                    return false;
+                };
                 // Cold, quota-checked dependency traversal. No allocation is
                 // introduced on a running Guest stack for module-start order.
                 auto const count=world_->module_count();
-                if(count>limits.max_child_storage_bytes/(4u*sizeof(::std::size_t)))return false;
+                if(count==0u)return false;
+                if(count>limits.max_child_storage_bytes/(4u*sizeof(::std::size_t)))return reject_budget("module traversal");
                 struct start_frame{::std::size_t module{},next{};};
                 ::uwvm2::utils::container::std_vector<unsigned char> visited(count);
                 ::uwvm2::utils::container::std_vector<start_frame> starts;
@@ -181,8 +197,8 @@
                     if(world_->initialization_function_index(module))initialization_order_.push_back(module);
                 }
                 auto const before{owned_storage_bytes()};
-                if(before >= limits.max_child_storage_bytes) { return false; }
-                if(selected == backend::integer)
+                if(before >= limits.max_child_storage_bytes) { return reject_budget("instance storage"); }
+                if(state.selected == backend::integer)
                 {
                     namespace integer = ::uwvm2::runtime::compiler::uwvm_int::threaded;
                     integer::limits budget{};
@@ -196,22 +212,36 @@
                     for(::std::size_t m{};m<world_->module_count();++m)
                     {
                         auto const* module=world_->module(m);
-                        auto const n=module->imported_function_vec_storage.size()+module->local_defined_function_vec_storage.size();
-                        if(n>SIZE_MAX-budget.functions)return false;budget.functions+=n;
+                        for(auto n : {module->imported_function_vec_storage.size(),module->local_defined_function_vec_storage.size()})
+                        {
+                            if(n>SIZE_MAX-budget.functions)return reject_budget("function count");
+                            budget.functions+=n;
+                        }
                     }
                     budget.host_bytes = limits.max_value_stack_bytes;
                     budget.exception_objects = limits.max_call_frames;
                     budget.exception_values = budget.values;
                     ::uwvm2::validation::error::code_validation_error_impl error{};
-                    auto built{integer::engine::compile(world_, budget, error,!::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag)};
-                    if(!built.code || !built.outcome.normal()) { ::fast_io::perrln("uwvm: [error] WASI Threads interpreter preparation rejected: ",static_cast<unsigned>(built.outcome.code)); return false; }
+                    auto built{integer::engine::compile(world_, budget, error)};
+                    if(!built.code && built.outcome.code==integer::status::resource_limit)return reject_budget("interpreter");
+                    if(!built.code || !built.outcome.normal())
+                    {
+                        ::fast_io::perrln("uwvm: [error] WASI Threads interpreter preparation failed: ",static_cast<unsigned>(built.outcome.code));
+                        return false;
+                    }
                     integer_ = ::std::move(built.code);
                 }
 #if defined(UWVM_RUNTIME_LLVM_JIT)
                 else
                 {
-                    auto built{ThreadedLlvmChild::prepare(world_, compiler, limits.max_child_storage_bytes - before)};
-                    if(!built.child || built.status != ThreadedLlvmChild::preparation_status::ok) { ::fast_io::perrln("uwvm: [error] WASI Threads LLVM preparation rejected: ",static_cast<unsigned>(built.status)); return false; }
+                    auto built{ThreadedLlvmChild::prepare(world_,compiler,limits.max_child_storage_bytes-before,state.llvm_limits,
+                        &state.llvm_objects)};
+                    if(!built.child && built.status==ThreadedLlvmChild::preparation_status::budget)return reject_budget("LLVM");
+                    if(!built.child || built.status!=ThreadedLlvmChild::preparation_status::ok)
+                    {
+                        ::fast_io::perrln("uwvm: [error] WASI Threads LLVM preparation failed: ",static_cast<unsigned>(built.status));
+                        return false;
+                    }
                     llvm_ = ::std::move(built.child);
                 }
 #else
@@ -219,9 +249,10 @@
 #endif
                 auto const storage{owned_storage_bytes()};
                 auto const world_storage{world_->owned_storage_bytes()};
-                return storage <= limits.max_child_storage_bytes && storage >= world_storage &&
-                    owned_code_bytes() <= limits.max_child_code_bytes &&
-                    world_->reserve_execution_storage(storage - world_storage);
+                if(storage<world_storage)return false;
+                if(storage>limits.max_child_storage_bytes || owned_code_bytes()>limits.max_child_code_bytes)
+                    return reject_budget("retained code or storage");
+                return world_->reserve_execution_storage(storage-world_storage);
             }
             [[nodiscard]] bool refresh_after_actual_parent_active() noexcept
             {
@@ -370,11 +401,13 @@
                     if(recording.journal)recording.journal->release(recording);
                     return result;
                 };
-                if(!main_ && world_->initialize_imported_data() !=
-                    ::uwvm2::uwvm::runtime::initializer::details::active_segment_result::ok)
+                using active_segment_result = ::uwvm2::uwvm::runtime::initializer::details::active_segment_result;
+                auto const active_segments{main_ ? active_segment_result::ok : world_->initialize_imported_data()};
+                if(active_segments != active_segment_result::ok)
                 {
                     namespace crash=::uwvm2::runtime::diagnostic::crash;
-                    crash::report(crash::category::execution,"threaded child active data out of bounds");
+                    crash::report(crash::category::execution, active_segments == active_segment_result::memtag_initialization_failed ?
+                        "threaded child memory tag initialization failed" : "threaded child active data out of bounds");
                     crash::pause_process();
                     actual.request_trap(121u,recording.logical_module(0u),0u,0u,threads::journal_fault::execution);
                     return finish(group::child_completion::group_stopped);
@@ -411,7 +444,7 @@
 
         [[nodiscard]] static ::uwvm2::utils::container::std_unique_ptr<concrete_work> prepare_work(profile_state& state,
             group::CompilerLease const& compiler, bool main, ::std::size_t origin, ::std::size_t entry, ::std::span<::std::byte const> parameters,
-            ::uwvm2::runtime::wasm_threads::termination_kind& failure,
+            ::uwvm2::runtime::wasm_threads::termination_kind& failure, int& native_error,
             ::uwvm2::utils::control::wasithread::policy::reservation& permission) noexcept
         {
             if(!compiler.owns_current_native_thread() || compiler.retained_admission() != state.admitted ||
@@ -423,6 +456,7 @@
                 if(!created.world)
                 {
                     namespace initializer = ::uwvm2::uwvm::runtime::initializer;
+                    if(created.error == initializer::threaded_child_error::allocation_failure) { native_error = ENOMEM; }
                     if(initializer::threaded_child_error_is_profile_rejection(created.error))
                     { failure = ::uwvm2::runtime::wasm_threads::termination_kind::preparation_rejected; }
                     ::fast_io::perrln("uwvm: [error] WASI Threads instance preparation rejected: ",
@@ -433,11 +467,21 @@
                 auto work{::uwvm2::utils::container::make_unique<concrete_work>(::std::move(created.world),
                     main ? state.result : nullptr, entry, parameters, ::std::move(permission))};
                 work->bind_guest_exit(state.guest_exit);
-                if(!work->prepare(state.selected, compiler) || compiler.cancellation().stop_requested()) { return {}; }
+                if(!work->prepare(state,compiler,failure))
+                {
+                    if(failure == ::uwvm2::runtime::wasm_threads::termination_kind::preparation_rejected) { native_error = ENOMEM; }
+                    return {};
+                }
+                if(compiler.cancellation().stop_requested()) { return {}; }
                 return work;
             }
             catch(::std::bad_alloc const&)
-            { failure=::uwvm2::runtime::wasm_threads::termination_kind::preparation_rejected; return {}; }
+            {
+                native_error = ENOMEM;
+                ::fast_io::perrln("uwvm: [error] WASI Threads could not allocate instance preparation storage.");
+                failure=::uwvm2::runtime::wasm_threads::termination_kind::preparation_rejected;
+                return {};
+            }
             catch(...) { return {}; }
         }
 
@@ -506,8 +550,7 @@
                     if(!parent)return false;
                     auto const* file=instance.source_owner()->actual_validated_file(id,state.admitted->source_validation_epoch(),parent);
                     if(!file||!file->has_owned_source_image() ||
-                       (!::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag &&
-                        !::uwvm2::uwvm::runtime::validator::admits_tag_only_checkpoint(*file)))return false;
+                       !::uwvm2::uwvm::runtime::validator::admits_tag_only_checkpoint(*file))return false;
                     auto name=g_runtime.modules.index_unchecked(id).module_name;
                     number(m);number(name.size());auto* text=reinterpret_cast<::std::byte const*>(name.data());
                     if(name.size())hash.update(text,text+name.size());number(file->source_size());
@@ -519,6 +562,15 @@
                     state.journal_sources.push_back(::std::move(original));
                     // Authenticate logical initial values, never pointer bytes.
                     // Imported aliases resolve into this same owned source set.
+                    auto const memories{parent->imported_memory_vec_storage.size()+parent->local_defined_memory_vec_storage.size()};
+                    for(::std::size_t i{};i<memories;++i)
+                    {
+                        if(::uwvm2::extension::memtag::is_tagged_memory(st::runtime_memory_type(*parent,i)))
+                        {
+                            number(static_cast<unsigned>(parent->memory_requested_mode(i)));
+                            number(parent->memory_checks_tags(i));
+                        }
+                    }
                     number(parent->local_defined_global_vec_storage.size());
                     for(auto const& value:parent->local_defined_global_vec_storage)
                     {
@@ -551,6 +603,17 @@
                     for(auto const& memory:parent->local_defined_memory_vec_storage)
                     {
                         auto const& owner=memory.memory;auto length=::uwvm2::runtime::wasm_threads::threaded_memory_length(owner);
+                        // Source bytes identify default limits. Bind any owner override that changes the
+                        // initial size or growth contract, including on a peer reached only by an alias.
+                        auto const& declaration{*memory.memory_type_ptr};
+                        namespace initializer = ::uwvm2::uwvm::runtime::initializer::details;
+                        auto const declared{initializer::limit_pages_to_memory_domain(declaration,
+                            initializer::parser_memory_limits_to_runtime_limits(declaration.limits))};
+                        if(declared.policy_identity() != memory.effective_limits.policy_identity())
+                        {
+                            number(UINT64_MAX); // A guest memory length cannot occupy the complete host address space.
+                            for(auto word : memory.effective_limits.policy_identity()) { number(word); }
+                        }
                         number(length);
                         if(!::uwvm2::runtime::wasm_threads::visit_threaded_memory(owner,
                             [&](::std::byte* bytes,::std::size_t,::std::size_t count) noexcept
@@ -560,6 +623,7 @@
                         {
                             if(!tags.allocation_directory().empty())return false;
                             number(static_cast<unsigned>(tags.width()));number(tags.shared());
+                            number(tags.ignored_bits());number(tags.tag_start_bit());number(static_cast<unsigned>(tags.resolved_backend()));
                             auto const tag_count=length/16u+(length%16u!=0u);number(tag_count);
                             tag_owners.push_back({&owner,length,initial_tags.size(),tag_count});
                             if(tag_count>SIZE_MAX-initial_tags.size())return false;
@@ -655,7 +719,7 @@
                     namespace mt=::uwvm2::extension::memtag;
                     for(auto const& plan:tag_owners)
                     {
-                        unsigned const maximum=plan.memory->memtag_shadow.width()==mt::address_width::i32?15u:255u;
+                        unsigned const maximum=15u;
                         for(::std::size_t n{};n<plan.count;++n)
                             if(::std::to_integer<unsigned>(initial_tags[plan.begin+n])>maximum)return false;
                     }
@@ -666,7 +730,7 @@
                         {
                             auto view=tags.template view<Address,Shared>(plan.length);
                             for(::std::size_t n{};n<plan.count;++n)
-                                if(!view.store(view.insert(static_cast<Address>(n*16u),::std::to_integer<unsigned>(initial_tags[plan.begin+n])),
+                                if(!view.store(view.with_tag(static_cast<Address>(n*16u),::std::to_integer<unsigned>(initial_tags[plan.begin+n])),
                                     (::std::min)(::std::size_t{16u},plan.length-n*16u)))return false;
                             return true;
                         };
@@ -726,8 +790,9 @@
                 { return fail(completion::rejected, EINVAL); }
                 if(actual.cancellation().stop_requested()) { return {completion::cancelled, {}, 0}; }
                 termination failure{termination::native_failure};
-                auto work{prepare_work(*state_, actual, main_, origin_, entry_, parameters_, failure, thread_authority_)};
-                if(!work) { return fail(actual.cancellation().stop_requested() ? completion::cancelled : completion::rejected, EINVAL, failure); }
+                int native_error{EINVAL};
+                auto work{prepare_work(*state_, actual, main_, origin_, entry_, parameters_, failure, native_error, thread_authority_)};
+                if(!work) { return fail(actual.cancellation().stop_requested() ? completion::cancelled : completion::rejected, native_error, failure); }
                 if(main_)
                 {
                     auto const initialized{::uwvm2::uwvm::runtime::initializer::ThreadedMainActiveSegments::apply(
@@ -744,6 +809,8 @@
                                 static_cast<::std::uint32_t>(::uwvm2::runtime::diagnostic::crash::category::execution),0u,entry_,0u});
                             return {completion::rejected,{},EINVAL};
                         }
+                        if(initialized==active_status::allocation_failure)
+                            return fail(completion::rejected,ENOMEM,termination::preparation_rejected);
                         if(initialized==active_status::unsupported_shape || initialized==active_status::stopped)
                             return fail(completion::rejected,EINVAL,termination::preparation_rejected);
                         return fail(completion::rejected,EINVAL);
@@ -766,9 +833,8 @@
                             for(auto& record:module.local_defined_memory_vec_storage)
                             {
                                 auto& memory=record.memory;
-                                if(!memory.memtag_shadow.enabled())continue;
-                                if(!memory.memtag_shadow.hardware_selected() ||
-                                   !::uwvm2::runtime::memtag::activate_owner_hardware(memory) ||
+                                if(!memory.memtag_shadow.hardware_selected())continue;
+                                if(!::uwvm2::runtime::memtag::activate_owner_hardware(memory) ||
                                    !memory.memtag_shadow.hardware_active())
                                 {
                                     ::fast_io::perrln("uwvm: [error] WASI Threads cannot activate the selected hardware MTE mapping; no Guest was launched.");
@@ -1054,14 +1120,18 @@
             return true;
         }
         [[nodiscard]] static bool configure(::uwvm2::runtime::wasm_threads::threaded_profile_limits const& limits,
-            bool cli_storage_derived=false) noexcept
+            bool cli_storage_derived, llvm_limits_type const& llvm_limits) noexcept
         {
-            if(!group::limits_admitted(limits)) { return false; }
+            if(!group::limits_admitted(limits) || !llvm_limits.valid(limits.max_child_code_bytes)) { return false; }
             ::std::unique_lock registry{control_owner().registry, ::std::try_to_lock};
             if(!registry.owns_lock()) { return false; }
             if(control_owner().profile || control_owner().blocked_generation == current_runtime_generation()) { return false; }
             bool const accepted{g_runtime.execution_domain.with_quiescent_configuration([&]() noexcept
-            { control_owner().configured=limits;control_owner().cli_storage_derived=cli_storage_derived; })};
+            {
+                control_owner().configured=limits;
+                control_owner().llvm_limits=llvm_limits;
+                control_owner().cli_storage_derived=cli_storage_derived;
+            })};
             if(accepted) { control_owner().builtin_requested.store(true, ::std::memory_order_release); }
             return accepted;
         }
@@ -1090,6 +1160,9 @@
 #endif
                 auto maintenance{g_runtime.execution_domain.try_maintenance_transition()};
                 if(!maintenance) { return threaded_main_status::rejected; }
+#if defined(UWVM_RUNTIME_LLVM_JIT)
+                ::std::size_t object_cache_bytes{};
+#endif
                 if(control_owner().cli_storage_derived)
                 {
                     auto completed{control_owner().configured};
@@ -1114,6 +1187,24 @@
                         return threaded_main_status::rejected;
 #endif
                     }
+#if defined(UWVM_RUNTIME_LLVM_JIT)
+                    // The CLI derives its aggregate grant from per-worker and group
+                    // costs. Preserve explicit embedding caps and all space reserved
+                    // for guest GC, exception, table and compiler-job allocations.
+                    // An explicitly tight relocation cap is measured on the
+                    // original object, without adding per-instance data relocations.
+                    if(ThreadedLlvmChild::supports_group_object_cache &&
+                       control_owner().llvm_limits.relocations>=ThreadedLlvmChild::minimum_cache_relocation_limit &&
+                       runtime_compiler_requests_llvm_jit_translation() && !control_owner().journal && !signal_limits.read_fd &&
+                       control_owner().observation==::uwvm2::runtime::wasm_threads::threaded_debug_observation::none)
+                    {
+                        // Charge one bounded cache to the group. It must hold the
+                        // exact LLVM input and native object together, including
+                        // frame and binding metadata, without using worker storage.
+                        auto const bytes=(::std::min)(ThreadedLlvmChild::maximum_cached_object_storage,completed.max_child_storage_bytes);
+                        if(add(bytes))object_cache_bytes=bytes;
+                    }
+#endif
                     if(!group::limits_admitted(completed)) { return threaded_main_status::rejected; }
                     control_owner().configured=completed;
                 }
@@ -1144,7 +1235,7 @@
                     auto main_authority=i1t::runtime_policy().reserve({name.data(),name.size()},false);
                     if(!main_authority.held)
                     {
-                        ::fast_io::perrln("uwvm: [error] wasithread I1T main plus child thread capacity rejects the initial main.");
+                        ::fast_io::perrln("uwvm: [error] wasithread main plus child thread capacity rejects the initial main.");
                         throw ::std::bad_alloc{};
                     }
                     thread_authority=::std::move(main_authority.held);
@@ -1167,6 +1258,7 @@
                     state->result = ::uwvm2::utils::container::make_shared<main_result>(); state->result->bytes.resize(result_bytes);
                     if(state->result->bytes.capacity()>control_owner().configured.max_value_stack_bytes) { throw ::std::bad_alloc{}; }
                     state->selected = backend::integer;
+                    state->llvm_limits = control_owner().llvm_limits;
 #if defined(UWVM_RUNTIME_LLVM_JIT)
                     if(runtime_compiler_requests_llvm_jit_translation()) { state->selected = backend::llvm; }
 #endif
@@ -1178,6 +1270,17 @@
                     auto admitted{::std::shared_ptr<admission>{::uwvm2::utils::container::adopt_shared(::uwvm2::utils::allocator::fast_io_strict::object<admission>([&](admission* uwvm_allocated) { return ::new(static_cast<void*>(uwvm_allocated)) admission{owner, *parent, id,
                         generation, validation, control_owner().configured, ::std::move(actual_generation), control_owner().observation,
                         control_owner().debug_control.kind==::uwvm2::runtime::wasm_threads::threaded_debug_control::cooperative_all_stop}; }))}};
+                    // The public execution domain remains closed through all joins.
+                    // Seal a strictly single-worker group only when no source leaf
+                    // can spawn and no observer, journal or signal adapter is active.
+#if defined(UWVM_RUNTIME_LLVM_JIT) && (defined(__x86_64__) || defined(__i386__))
+                    namespace mt=::uwvm2::extension::memtag;
+                    admitted->initial_worker_only_=state->selected==backend::llvm &&
+                        admitted->debug_observation()==::uwvm2::runtime::wasm_threads::threaded_debug_observation::none &&
+                        !admitted->instruction_control() && !control_owner().journal && !control_owner().signal_policy.read_fd &&
+                        !mt::deferred_asynchronous_requested() && !mt::logging_requested() && !mt::hardware_checked_access_requested() &&
+                        owner->has_serial_threaded_memories(id,validation);
+#endif
                     admitted->canonical_owner_ = admitted; state->admitted = ::std::move(admitted);
                     if(control_owner().signal_policy.read_fd!=0u)
                     {
@@ -1219,6 +1322,13 @@
                         auto const bytes{state->signal->facts_.pipe_capacity+signal_owner::bookkeeping_bytes};
                         if(bytes>SIZE_MAX-control_bytes)throw ::std::bad_alloc{};
                         control_bytes+=static_cast<::std::size_t>(bytes);
+                    }
+#endif
+#if defined(UWVM_RUNTIME_LLVM_JIT)
+                    if(object_cache_bytes && !state->admitted->initial_worker_only() && object_cache_bytes<=SIZE_MAX-control_bytes)
+                    {
+                        state->llvm_objects.limit=object_cache_bytes;
+                        control_bytes+=object_cache_bytes;
                     }
 #endif
                     if(!state->native->charge_runtime_control_storage(control_bytes)) { throw ::std::bad_alloc{}; }

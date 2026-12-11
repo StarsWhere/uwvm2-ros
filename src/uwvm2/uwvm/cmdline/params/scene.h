@@ -2,7 +2,7 @@
  * @brief CLI configuration for independent robot scene environments.
  * @details These callbacks never mutate WASIp1/ROS-v1 state. Every module must
  * be bound explicitly; every function and resource remains denied until the
- * corresponding setting is present. Validation performs no native I/O.
+ * corresponding setting is present. Private payload capture explicitly consumes a provisioned host FD.
  */
 #pragma once
 #include <uwvm2/utils/container/standard.h>
@@ -10,15 +10,18 @@
 #ifndef UWVM_MODULE
 #include <uwvm2/uwvm/imported/scene/storage.h>
 #include <uwvm2/utils/cmdline/impl.h>
+#include <uwvm2/utils/security/deployer_attestation.h>
 #include <uwvm2/uwvm/io/impl.h>
 #endif
 namespace uwvm2::uwvm::cmdline::params::scene_details
 {
     namespace scene=::uwvm2::imported::ros::scene;
     using result=::uwvm2::utils::cmdline::parameter_return_type;
-    enum class operation{driver_budget,driver_kernel_channel,driver_channel,driver_schema,module_call_budget,module_call,module_call_clear_input,child,create,bind,expose,grant,limit,input_budget,input,output_budget,output,publication_budget,publication,managed_lifecycle,buffer_budget,buffer,model_budget,model,model_capacity,model_kernel_channel,model_channel,transform_budget,transform_profile,transform_limit,transform_definition,transform_definition_hex,recording_budget,recording_profile,recording_limit,recording_definition,recording_definition_hex,replay,log_diagnostic_budget,log_limit,log_logger,log_loss,diagnostic_limit,diagnostic_source,device_budget,device_endpoints,device_profile,device_limit,device_definition,device_definition_hex,control_profile,control_limit,control_definition,control_definition_hex,bridge_budget,bridge_profile,bridge_limit,bridge_definition,bridge_definition_hex,media_budget,media_profile,media_limit,media_definition,media_definition_hex,sensor_budget,sensor_profile,sensor_limit,sensor_descriptor,sensor_definition,sensor_definition_hex,proposal_budget,proposal_profile,proposal_limit,proposal_definition,proposal_definition_hex,proposal_arbiter,communication_budget,communication_worker,communication_binding,communication_event,communication_pair,communication_worker_limit,communication_channel,parameter_budget,parameter_profile,parameter_limit,parameter_definition,parameter_definition_hex,check};
+    enum class operation{call_audit,driver_budget,driver_kernel_channel,driver_channel,require_deployer_attestation,deployer_attestation,driver_schema,module_call_budget,module_call,module_call_clear_input,module_buffer_journal,module_buffer_capture,child,create,bind,expose,grant,limit,input_budget,input,output_budget,output,publication_budget,publication,managed_lifecycle,buffer_budget,buffer,model_budget,model,model_capacity,model_kernel_channel,model_channel,transform_budget,transform_profile,transform_limit,transform_definition,transform_definition_hex,recording_budget,recording_profile,recording_limit,recording_definition,recording_definition_hex,replay,log_diagnostic_budget,log_limit,log_logger,log_loss,diagnostic_limit,diagnostic_source,device_budget,device_endpoints,device_profile,device_limit,device_definition,device_definition_hex,control_profile,control_limit,control_definition,control_definition_hex,bridge_budget,bridge_profile,bridge_limit,bridge_definition,bridge_definition_hex,media_budget,media_profile,media_limit,media_definition,media_definition_hex,sensor_budget,sensor_profile,sensor_limit,sensor_descriptor,sensor_definition,sensor_definition_hex,proposal_budget,proposal_profile,proposal_limit,proposal_definition,proposal_definition_hex,proposal_arbiter,communication_budget,communication_worker,communication_binding,communication_event,communication_pair,communication_worker_limit,communication_channel,parameter_budget,parameter_profile,parameter_limit,parameter_definition,parameter_definition_hex,check,dump_effective_policy};
+    inline scene::deployment& command_configuration(::uwvm2::utils::cmdline::parameter_parsing_results* end);
+    [[nodiscard]] inline bool offline_policy_review(::uwvm2::utils::cmdline::parameter_parsing_results* end) noexcept;
     template<operation Action,std::size_t Count>
-    inline result configure(::uwvm2::utils::cmdline::parameter_parsing_results*,
+    inline result configure([[maybe_unused]] ::uwvm2::utils::cmdline::parameter_parsing_results* begin,
         ::uwvm2::utils::cmdline::parameter_parsing_results* current,
         ::uwvm2::utils::cmdline::parameter_parsing_results* end) noexcept
     {
@@ -38,7 +41,22 @@ namespace uwvm2::uwvm::cmdline::params::scene_details
                 if(current[i+1].type!=::uwvm2::utils::cmdline::parameter_parsing_results_type::arg)return failure("explicit argument required");
                 auto text=current[i+1].str;args[i]={reinterpret_cast<char const*>(text.data()),text.size()};
             }
-            auto& config=::uwvm2::uwvm::imported::scene::configuration;scene::error status{};
+            auto& config=command_configuration(end);scene::error status{};
+            if constexpr(Action==operation::call_audit)
+            {
+                scene::call_audit::scope target;
+                if(args[0]=="global")target=scene::call_audit::scope::global;
+                else if(args[0]=="group")target=scene::call_audit::scope::group;
+                else if(args[0]=="single")target=scene::call_audit::scope::single;
+                else return failure("audit scope requires global, group or single");
+                if(args[2]!="all" && args[2]!="denied")return failure("audit mode requires all or denied");
+                scene::call_audit::ceiling limits;
+                auto fields=std::array{&limits.records,&limits.bytes,&limits.rate_hz,&limits.burst};
+                for(std::size_t i{};i<fields.size();++i)
+                    if(!scene::parse_unsigned(args[3+i],*fields[i]) || *fields[i]==UINT64_MAX)
+                        return failure("audit ceilings require finite decimal integers");
+                status=config.configure_call_audit(target,args[1],args[2]=="denied",limits);
+            }
             if constexpr(Action==operation::driver_schema)
             {
                 std::array<std::uint64_t,3> values{};
@@ -86,6 +104,21 @@ namespace uwvm2::uwvm::cmdline::params::scene_details
             }
             if constexpr(Action==operation::create)status=config.create(::uwvm2::utils::container::std_string(args[0]));
             if constexpr(Action==operation::child)status=config.platform_setting(args[0],args[1],args[2],args[3]);
+            if constexpr(Action==operation::module_buffer_journal)
+            {
+                std::uint64_t fd{},records{},bytes{},payload{};
+                if(!scene::parse_unsigned(args[0],fd)||fd>1048575||!scene::parse_unsigned(args[1],records)||
+                   !scene::parse_unsigned(args[2],bytes)||!scene::parse_unsigned(args[3],payload)||
+                   config.configure_payload_journal(static_cast<int>(fd),{records,bytes,payload})!=scene::error::success)
+                    return failure("invalid private journal descriptor or limits");
+            }
+            if constexpr(Action==operation::module_buffer_capture)
+            {
+                scene::module_buffer_audit::stage stage{};
+                if(!scene::module_buffer_audit::parse_stage(args[2],stage))
+                    return failure("capture stage requires submit, take, respond or result");
+                status=config.module_call_buffer_capture(args[0],args[1],stage);
+            }
             if constexpr(Action==operation::module_call_budget)
             {
                 std::uint64_t bytes{},routes{};
@@ -560,6 +593,34 @@ namespace uwvm2::uwvm::cmdline::params::scene_details
                 registration.startup_ns=numbers[11];registration.session_until=numbers[12];registration.stderr_bytes=numbers[13];
                 status=config.communication_channel(args[0],args[1],registration);
             }
+            if constexpr(Action==operation::require_deployer_attestation)
+            {
+                ::uwvm2::utils::security::deployer_attestation::mark_required();
+            }
+            if constexpr(Action==operation::deployer_attestation)
+            {
+                if(offline_policy_review(end))
+                    return failure("deployer attestation is unavailable during offline policy review");
+                std::uint64_t fd_value{};
+                if(!scene::parse_unsigned(args[1],fd_value)||fd_value>INT32_MAX)
+                    return failure("deployer attestation requires a valid descriptor");
+                if(char const* err=::uwvm2::utils::security::deployer_attestation::configure_live_attestation(
+                    args[0],static_cast<int>(fd_value),args[2],args[3]))
+                    return failure(err);
+            }
+            if constexpr(Action==operation::dump_effective_policy)
+            {
+                if(current+1!=end)return failure("effective policy dump must terminate the host command");
+                for(auto item=begin+1;item!=current;++item)
+                    if(item->type==::uwvm2::utils::cmdline::parameter_parsing_results_type::arg)
+                        return failure("unexpected argument in offline policy review");
+                status=config.validate();
+                if(status!=scene::error::success)return failure("scene validation failed before policy output");
+                ::uwvm2::utils::container::std_string document;
+                status=config.dump_effective_policy(document);
+                if(status!=scene::error::success)return failure("effective policy unavailable or bounded output limit reached");
+                ::fast_io::io::println(::fast_io::out(),document);return result::return_imme;
+            }
             if constexpr(Action==operation::check)status=config.validate();
             if(status==scene::error::unsupported)return failure("purpose/provider has no registered implementation");
             if(status!=scene::error::success)return failure("invalid, duplicate, conflicting or late configuration");
@@ -579,16 +640,21 @@ namespace uwvm2::uwvm::cmdline::params
         .name{u8##flag},.describe{u8##description},.usage{u8##usage_text}, \
         .handle=::std::addressof(scene_details::configure<scene_details::operation::action,arguments>), \
         .cate=::uwvm2::utils::cmdline::categorization::ros_scene};
+    UWVM_SCENE_PARAMETER(ros_scene_call_audit,"--ros-scene-call-audit","Audit completed ROSv2 imports to stderr with intersecting host-only limits. No guest payload is recorded.","<scope:str> <label:str> <mode:str> <records:u64> <bytes:u64> <rate-hz:u64> <burst:u64>",call_audit,7)
     UWVM_SCENE_PARAMETER(ros_scene_driver_schema,"--ros-scene-driver-schema","Require a compiled canonical operation shape for both driver request and reply.","<environment:str> <alias:str> <operation:str> <nodes:u64> <elements:u64> <depth:u64>",driver_schema,6)
     UWVM_SCENE_PARAMETER(ros_scene_driver_budget,"--ros-scene-driver-budget","Reserve external-driver bindings and retained bytes; no process authority.","<environment:str> <bindings:u64> <bytes:u64>",driver_budget,3)
 #if defined(UWVM_ROS_TEST_KERNEL_ATTACHMENT)
     UWVM_SCENE_PARAMETER(ros_scene_driver_kernel_channel,"--ros-scene-driver-kernel-channel","Opt into kernel-only driver IPC on a private inherited local socket. This mode sends unencrypted application frames.","<environment:str> <alias:str> <module:str> <fd:u32> <peer-pid:u32> <peer-uid:u32> <peer-gid:u32> <deployment:hex128> <vm:hex128> <module:hex128> <driver:hex128> <session:hex128> <contract:sha256> <request-bytes:u64> <response-bytes:u64> <request-ns:u64> <session-until-ns:u64>",driver_kernel_channel,17)
 #endif
     UWVM_SCENE_PARAMETER(ros_scene_driver_channel,"--ros-scene-driver-channel","Require pinned mutual TLS 1.3 and provisioned peer clock evidence. Read the secret only from a sealed identity descriptor.","<environment:str> <alias:str> <module:str> <fd:u32> <peer-pid:u32> <peer-uid:u32> <peer-gid:u32> <deployment:hex128> <vm:hex128> <module:hex128> <driver:hex128> <session:hex128> <contract:sha256> <request-bytes:u64> <response-bytes:u64> <request-ns:u64> <session-until-ns:u64> <identity-fd:u32> <peer-time-namespace-fd:u32>",driver_channel,19)
+    UWVM_SCENE_PARAMETER(ros_scene_require_deployer_attestation,"--require-deployer-attestation","Require live sealed wros-deployer launch attestation before loading or running guest code.","",require_deployer_attestation,0)
+    UWVM_SCENE_PARAMETER(ros_scene_deployer_attestation,"--ros-scene-deployer-attestation","Verify live wros-deployer sealed attestation descriptor and pin expected manifest and main module SHA-256.","<vm:str> <fd:u32> <manifest-sha256:hex> <main-wasm-sha256:hex>",deployer_attestation,4)
+    UWVM_SCENE_PARAMETER(ros_scene_call_buffer_journal,"--ros-scene-call-buffer-journal","Consume a private writable file descriptor for bounded host-only message capture.","<fd:u32> <records:u64> <file-bytes:u64> <payload-bytes:u64>",module_buffer_journal,4)
+    UWVM_SCENE_PARAMETER(ros_scene_call_buffer_capture,"--ros-scene-call-buffer-capture","Persist the complete body of one successful registered message stage to the private host journal.","<environment:str> <route:str> <submit|take|respond|result>",module_buffer_capture,3)
     UWVM_SCENE_PARAMETER(ros_scene_call_budget,"--ros-scene-call-budget","Reserve cross-Wasm message storage; creates no authority.","<environment:str> <bytes:u64> <routes:u64>",module_call_budget,3)
     UWVM_SCENE_PARAMETER(ros_scene_call,"--ros-scene-call","Register an exact caller, callee and bounded message contract; no arbitrary export invocation.","<environment:str> <route:str> <caller:str> <callee:str> <operation:str> <request-schema:str> <response-schema:str> <request-bytes:u64> <response-bytes:u64> <slots:u64> <deadline-ns:u64>",module_call,11)
     UWVM_SCENE_PARAMETER(ros_scene_call_clear_input,"--ros-scene-call-clear-input","Set copied-input erasure for one registered route (default true); false risks retained sender data.","<environment:str> <route:str> <clear-after-copy:bool>",module_call_clear_input,3)
-    UWVM_SCENE_PARAMETER(ros_scene_child,"--ros-scene","Configure a ROSv2 child or reduce read-only permission reports; platform enablement grants no authority.","<environment:str> <platform_extension|platform_extension.bind|permission.report> <module-or-function:str> <enable|disable|device-alias|deny>",child,4)
+    UWVM_SCENE_PARAMETER(ros_scene_child,"--ros-scene","Configure a ROSv2 child, its SDK version, codec access or report visibility.","<environment:str> <platform_extension|platform_extension.bind|platform_extension.version|platform_extension.codec|permission.report> <module-or-function:str> <enable|disable|device-alias|version|deny>",child,4)
     UWVM_SCENE_PARAMETER(ros_scene_communication_budget,"--ros-scene-communication-budget","Reserve finite communication registries, carriers, worker images and pair supervisor resources; every named field is explicit.","<environment:str> <name:str> <value:u64>",communication_budget,3)
     UWVM_SCENE_PARAMETER(ros_scene_parameter_budget,"--ros-scene-parameter-budget","Set one mandatory finite aggregate parameter reservation; grants no node or parameter key.","<environment:str> <name:str> <value:u64>",parameter_budget,3)
     UWVM_SCENE_PARAMETER(ros_scene_parameter_profile,"--ros-scene-parameter-profile","Bind local parameter semantics to one exact node grant and immutable profiles.","<environment:str> <alias:str> <node-alias:str> <profile:str> <sha256:hex> <node-profile:str> <node-sha256:hex> <algebra:ros1|ros2>",parameter_profile,8)
@@ -605,12 +671,12 @@ namespace uwvm2::uwvm::cmdline::params
     UWVM_SCENE_PARAMETER(ros_scene_bind,"--ros-scene-bind","Bind one exact module; no fallback to any other host policy.","<environment:str> <module:str>",bind,2)
     UWVM_SCENE_PARAMETER(ros_scene_interface,"--ros-scene-interface","Configure an exact uwvm_ros_v2 function; exposure and resource authority are independent.","<environment:str> <function:str> <hidden|deny|allow>",expose,3)
     UWVM_SCENE_PARAMETER(ros_scene_grant,"--ros-scene-grant","Grant exact purpose, resource, trusted binding and action set. Opening an alias never elevates it.","<environment:str> <alias:str> <purpose:str> <resource:str> <binding:str> <actions:csv>",grant,6)
-    UWVM_SCENE_PARAMETER(ros_scene_limit,"--ros-scene-limit","Set a capacity or explicit attenuation field; finite window budgets require delivery=may-reject.","<environment:str> <alias:str> <field:str> <value:str>",limit,4)
+    UWVM_SCENE_PARAMETER(ros_scene_limit,"--ros-scene-limit","Set a capacity or rate limit. Finite window budgets require delivery=may-reject.","<environment:str> <alias:str> <field:str> <value:str>",limit,4)
     UWVM_SCENE_PARAMETER(ros_scene_buffer_budget,"--ros-scene-buffer-budget","Reserve aggregate buffer bytes, object slots, read workspace and sealed leases; defaults are zero.","<environment:str> <bytes:u64> <objects:u64> <workspace:u64> <leases:u64>",buffer_budget,5)
     UWVM_SCENE_PARAMETER(ros_scene_buffer,"--ros-scene-buffer","Bind an exact buffer schema, finite capacities and closed layout masks; allocates no payload.","<environment:str> <alias:str> <schema:str> <sha256:hex> <bytes:u64> <objects:u64> <object-bytes:u64> <transfer:u64> <workspace:u64> <leases:u64> <rank:u64> <elements:u64> <dtype-mask:u64> <order-mask:u64> <color-mask:u64>",buffer,15)
     UWVM_SCENE_PARAMETER(ros_scene_model_budget,"--ros-scene-model-budget","Reserve aggregate model sessions, requests, pinned inputs, outputs and workspace; all default to zero.","<environment:str> <sessions:u64> <requests:u64> <input-bytes:u64> <output-bytes:u64> <output-items:u64> <workspace:u64>",model_budget,7)
     UWVM_SCENE_PARAMETER(ros_scene_model,"--ros-scene-model","Bind immutable model/task profiles and transport codec; native worker preparation is independently required.","<environment:str> <alias:str> <model:str> <model-sha256:hex> <task:str> <task-sha256:hex> <parameter-type:str> <output-type:str> <text.utf8|bytes> <stream|terminal>",model,10)
-    UWVM_SCENE_PARAMETER(ros_scene_model_capacity,"--ros-scene-model-capacity","Set one model binding's finite reservations and deadline; independent of optional rate attenuation.","<environment:str> <alias:str> <sessions:u64> <requests:u64> <input-bytes:u64> <input-count:u64> <parameter-bytes:u64> <output-bytes:u64> <output-items:u64> <workspace:u64> <deadline-ns:u64>",model_capacity,11)
+    UWVM_SCENE_PARAMETER(ros_scene_model_capacity,"--ros-scene-model-capacity","Set one model binding's finite reservations and deadline independently of optional rate limits.","<environment:str> <alias:str> <sessions:u64> <requests:u64> <input-bytes:u64> <input-count:u64> <parameter-bytes:u64> <output-bytes:u64> <output-items:u64> <workspace:u64> <deadline-ns:u64>",model_capacity,11)
 #if defined(UWVM_ROS_TEST_KERNEL_ATTACHMENT)
     UWVM_SCENE_PARAMETER(ros_scene_model_kernel_channel,"--ros-scene-model-kernel-channel","Opt into kernel-only model IPC on a private inherited local socket. This mode sends unencrypted application frames.","<environment:str> <alias:str> <fd:u32> <peer-pid:u32> <peer-uid:u32> <peer-gid:u32> <deployment:hex128> <vm:hex128> <scope:hex128> <provider:hex128> <session:hex128> <contract:sha256> <request-bytes:u64> <response-bytes:u64> <startup-ns:u64> <poll-ns:u64> <supervisor-bytes:u64> <session-until-ns:u64>",model_kernel_channel,18)
 #endif
@@ -661,7 +727,7 @@ namespace uwvm2::uwvm::cmdline::params
     UWVM_SCENE_PARAMETER(ros_scene_media_definition_hex,"--ros-scene-media-definition-hex","Supply a canonical authenticated raw media definition without file access.","<environment:str> <alias:str> <canonical-bytes:hex>",media_definition_hex,3)
     UWVM_SCENE_PARAMETER(ros_scene_sensor_budget,"--ros-scene-sensor-budget","Reserve finite receive-only sensor bindings and native retained storage; grants no read authority.","<environment:str> <bindings:u64> <storage-bytes:u64>",sensor_budget,3)
     UWVM_SCENE_PARAMETER(ros_scene_sensor_profile,"--ros-scene-sensor-profile","Select an authenticated sensor definition and fixed compiled schema octets; no validator address or guest endpoint.","<environment:str> <alias:str> <identity:str> <sha256:hex> <schema:str>",sensor_profile,5)
-    UWVM_SCENE_PARAMETER(ros_scene_sensor_limit,"--ros-scene-sensor-limit","Set one mandatory finite sensor capacity after its definition; does not add rate attenuation.","<environment:str> <alias:str> <name:str> <value:u64>",sensor_limit,4)
+    UWVM_SCENE_PARAMETER(ros_scene_sensor_limit,"--ros-scene-sensor-limit","Set one mandatory finite sensor capacity after its definition. Configure rate limits separately.","<environment:str> <alias:str> <name:str> <value:u64>",sensor_limit,4)
     UWVM_SCENE_PARAMETER(ros_scene_sensor_descriptor,"--ros-scene-sensor-fd","Select a trusted inherited descriptor; activation requires a nonblocking read-only pipe or raw terminal, and check never probes it.","<environment:str> <alias:str> <descriptor:u64>",sensor_descriptor,3)
     UWVM_SCENE_PARAMETER(ros_scene_sensor_definition,"--ros-scene-sensor-definition","Load one bounded exact-hash sensor definition; no native sensor access during configuration.","<environment:str> <alias:str> <host-path:str> <bytes:u64> <sha256:hex>",sensor_definition,5)
     UWVM_SCENE_PARAMETER(ros_scene_sensor_definition_hex,"--ros-scene-sensor-definition-hex","Supply authenticated sensor definition bytes as lowercase hex without reading a configuration file.","<environment:str> <alias:str> <canonical-bytes:hex>",sensor_definition_hex,3)
@@ -671,7 +737,24 @@ namespace uwvm2::uwvm::cmdline::params
     UWVM_SCENE_PARAMETER(ros_scene_proposal_definition,"--ros-scene-proposal-definition","Load one bounded exact-hash source/tool definition; current target adapters accept local nonphysical lifecycle only.","<environment:str> <alias:str> <host-path:str> <bytes:u64> <sha256:hex>",proposal_definition,5)
     UWVM_SCENE_PARAMETER(ros_scene_proposal_definition_hex,"--ros-scene-proposal-definition-hex","Supply canonical proposal definition bytes as bounded lowercase hex.","<environment:str> <alias:str> <canonical-bytes:hex>",proposal_definition_hex,3)
     UWVM_SCENE_PARAMETER(ros_scene_proposal_arbiter,"--ros-scene-proposal-arbiter","Bind one existing arbiter grant to exact proposal and target aliases plus a finite tool mask; acceptance never executes.","<environment:str> <alias:str> <proposal-alias:str> <target-alias:str> <tool-mask:u64>",proposal_arbiter,5)
+    UWVM_SCENE_PARAMETER(ros_scene_dump_effective_policy,"--ros-scene-dump-effective-policy","Validate and print bounded core scene authorization as JSON. Place last in a scene-only offline command.","",dump_effective_policy,0)
     UWVM_SCENE_PARAMETER(ros_scene_check,"--ros-scene-check","Validate and freeze scene policy without executing guests or activating native providers.","",check,0)
 #undef UWVM_SCENE_PARAMETER
+}
+namespace uwvm2::uwvm::cmdline::params::scene_details
+{
+    inline scene::deployment& command_configuration(::uwvm2::utils::cmdline::parameter_parsing_results* end)
+    {
+        if(end[-1].para==&ros_scene_dump_effective_policy)
+        {
+            static scene::deployment review{scene::deployment::mode::offline_review};
+            return review;
+        }
+        return ::uwvm2::uwvm::imported::scene::configuration;
+    }
+    [[nodiscard]] inline bool offline_policy_review(::uwvm2::utils::cmdline::parameter_parsing_results* end) noexcept
+    {
+        return end[-1].para==&ros_scene_dump_effective_policy;
+    }
 }
 #endif

@@ -27,13 +27,13 @@ namespace
     };
     struct endpoint
     {
-        std::string directory, path;
+        uwvm2::utils::container::std_string directory, path;
         owned_socket listener{::socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0)};
         endpoint()
         {
             auto temporary{std::getenv("TMPDIR")};
             assert(temporary&&temporary[0]=='/');
-            directory=std::string{temporary}+"/ros-client-XXXXXX";
+            directory=temporary;directory+="/ros-client-XXXXXX";
             assert(::mkdtemp(directory.data()));path=directory+"/socket";
             sockaddr_un address{};address.sun_family=AF_UNIX;
             assert(listener.descriptor>=0&&path.size()<sizeof address.sun_path);
@@ -68,7 +68,8 @@ namespace
             assert(ipc::read_frame(connection.descriptor,binding,ipc::after(3000)));
             ipc::request request;
             assert(ipc::decode_request(binding.payload,request)&&request.operation=="session.bind");
-            reply.response_id=binding.request_id;reply.payload=binding_body?std::vector<std::uint8_t>{1}:std::vector<std::uint8_t>{};
+            reply.response_id=binding.request_id;
+            if(binding_body) { reply.payload.push_back(1); }
             assert(ipc::write_frame(connection.descriptor,reply,ipc::after(3000)));
         }};
         ipc::client client;

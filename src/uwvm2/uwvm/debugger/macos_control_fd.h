@@ -364,6 +364,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                     case console_command_kind::source_print_options:
                     case console_command_kind::source_printer_config:
                     case console_command_kind::wasm_disassemble:
+                    case console_command_kind::boundary_snapshot:
+                    case console_command_kind::reverse_step:
                     case console_command_kind::snapshot_record:
                     case console_command_kind::snapshot_restore:
                     case console_command_kind::wasm_dump:

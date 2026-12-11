@@ -70,7 +70,7 @@ namespace uwvm2::imported::ros::scene::platform_extensions
         error ensure_foundation(std::string_view module)noexcept
         {
             if(find(module))return error::success;
-            if(!foundation_module(module))return error::unsupported;
+            if(!foundation_module(module)&&!local_codec_module(module))return error::unsupported;
             try{return register_module({module,foundation_routes});}
             catch(std::bad_alloc const&){return error::no_memory;}
             catch(std::length_error const&){return error::too_large;}
@@ -129,7 +129,8 @@ namespace uwvm2::imported::ros::scene::platform_extensions
         error seal()noexcept
         {
             if(sealed_)return error::success;
-            for(auto const& item:children_)if(item.enabled&&!item.bindings)return error::invalid;
+            for(auto const& item:children_)
+                if(item.enabled&&!item.bindings&&!local_codec_module(item.module))return error::invalid;
             sealed_=true;return error::success;
         }
         /** @brief Resolve a route only within a sealed, enabled child and exact parent alias.
@@ -179,6 +180,11 @@ namespace uwvm2::imported::ros::scene::platform_extensions
         std::string_view owner(std::string_view alias)const noexcept
         {auto found=owners_.find(alias);return found==owners_.end()?std::string_view{}:std::string_view(children_[found->second].module);}
         /** @brief Read cached configuration only, without granting or activating a provider. */
+        template<class Visitor> bool visit_selections(Visitor visit)const
+        {
+            for(auto const& child:children_)if(child.selected&&!visit(child.module,child.enabled))return false;
+            return true;
+        }
         bool enabled(std::string_view module)const noexcept
         {auto const* item=find(module);return item&&item->selected&&item->enabled;}
     };

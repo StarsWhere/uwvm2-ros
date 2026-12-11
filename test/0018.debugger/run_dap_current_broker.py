@@ -25,8 +25,11 @@ import run_debug_source_step_cli as source_cli
 
 
 def sha(path: Path) -> str:
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while block := stream.read(1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def require(value, message, detail=None):
@@ -36,7 +39,7 @@ def require(value, message, detail=None):
 
 class Client:
     """Actual DAP stdio with bounded framing and exact queued response IDs."""
-    def __init__(self, adapter: Path, directory: Path, folder: Path, level: str):
+    def __init__(self, adapter: Path, directory: Path, folder: Path, level: str, *, source_map=None):
         self.command = [sys.executable, str(adapter)]
         self.stderr = (folder / (level + "-adapter.stderr")).open("wb")
         self.child = subprocess.Popen(self.command, stdin=subprocess.PIPE,
@@ -55,6 +58,8 @@ class Client:
             attach = {"socketDir": str(directory), "moduleId": 0}
             if level != "source":
                 attach["stepLevel"] = level
+            if source_map is not None:
+                attach["sourceMap"] = source_map
             self.request("attach", attach)
             self.request("configurationDone")
         except BaseException:
@@ -283,11 +288,11 @@ class SourceSession(source_cli.Session):
 
 
 class BrokerSession:
-    def __init__(self, product, broker, adapter, vm_args, folder):
+    def __init__(self, product, broker, adapter, vm_args, folder, *, socket_parent="/tmp"):
         self.folder, self.adapter = folder, adapter
         # Socket metadata needs a short pathname even when TMPDIR points to
         # a deep persistent build root. Large logs/products stay in folder.
-        self.directory = Path(tempfile.mkdtemp(prefix="uwvm-dap-current-", dir="/tmp"))
+        self.directory = Path(tempfile.mkdtemp(prefix="uwvm-dap-current-", dir=socket_parent))
         self.log_path = folder / "broker.raw"
         self.log = self.log_path.open("wb")
         self.command = [sys.executable, str(broker), "serve", "--uwvm", str(product),
@@ -305,11 +310,11 @@ class BrokerSession:
             self.close()
             raise
 
-    def connect(self, level):
+    def connect(self, level, *, source_map=None):
         # Use a distinct transcript basename for genuine reconnects.
         folder = self.folder / f"session-{len(self.clients)}"
         folder.mkdir()
-        client = Client(self.adapter, self.directory, folder, level)
+        client = Client(self.adapter, self.directory, folder, level, source_map=source_map)
         self.clients.append(client)
         return client
 
@@ -445,8 +450,10 @@ def source_case(server, wasm, source, sequences, markers, kind):
 
 def physical_frame(client, thread):
     frames = client.request("stackTrace", {"threadId": thread})["body"]["stackFrames"]
-    physical = [row for row in frames if row["name"].startswith("#0 ") or
-                row["name"].startswith("Native JIT instruction")]
+    # These fixtures have one current instruction owner. Its display name may be
+    # the Wasm function name, including while stopped at a native instruction.
+    physical = [row for row in frames if row.get("instructionPointerReference", "").startswith(
+        ("uwvm-native-code:", "uwvm-native-stop:", "wasm:")) and row.get("presentationHint") != "label"]
     require(len(physical) == 1, "one actual selected physical frame", frames)
     return physical[0]
 
@@ -521,12 +528,21 @@ def native_case(server, wasm, *, function_imports=()):
             executed.append(one.groups())
         native.request("disassemble", {"memoryReference": reference, "instructionCount": 1}, success=False)
         trap = physical_frame(native, thread)
-        require(trap.get("instructionPointerReference", "").startswith("uwvm-native-stop:") and "source" not in trap,
-                "actual native trap reused source/Wasm position", trap)
+        assembly = trap.get("source", {})
+        require(trap.get("instructionPointerReference") == f"uwvm-native-stop:{trap['id']}"
+                and assembly.get("sourceReference") == trap["id"] and "path" not in assembly
+                and assembly.get("origin") == "Current owned LLVM JIT instruction"
+                and assembly.get("name", "").endswith(f"-stop-{current['stop']}.asm"),
+                "native trap did not identify its current virtual assembly document", trap)
         scopes = native.request("scopes", {"frameId": trap["id"]})["body"]["scopes"]
-        require(len(scopes) == 1 and scopes[0]["name"] == "Registers",
-                "native trap must expose only its authenticated register scope", scopes)
-        registers = native.request("variables", {"variablesReference": scopes[0]["variablesReference"]})["body"]["variables"]
+        by_name = {scope["name"]: scope["variablesReference"] for scope in scopes}
+        require(len(scopes) == 2 and set(by_name) == {"Registers", "Frame details"},
+                "native trap returned unexpected scopes", scopes)
+        details = native.request("variables", {"variablesReference": by_name["Frame details"]})["body"]["variables"]
+        require({field["name"] for field in details} == {"thread", "module", "function"} and
+                all(field.get("variablesReference") == 0 and "memoryReference" not in field and "evaluateName" not in field
+                    for field in details), "native frame details must be terminal identity fields", details)
+        registers = native.request("variables", {"variablesReference": by_name["Registers"]})["body"]["variables"]
         require(registers and all(row.get("variablesReference") == 0 and "memoryReference" not in row
                                   for row in registers), "native register display gained memory access", registers)
         require(all(row["value"] == "unavailable" for row in registers
@@ -967,7 +983,7 @@ def main():
                 vm_args = ["-m", "run", *mode, "-Rct", "0", "-Rllvm-call-stack", policy,
                            "-Rllvm-exception-dispatch", "native-unwind", "-Rllvm-cache-path", "disable", "--run", str(module)]
                 if kind in gc_fixtures:
-                    vm_args[2:2] = ["-WFE-reference-types", "-WFE-function-references", "-WFE-gc", "-WFE-exceptions"]
+                    vm_args[2:2] = ["--wasm-policy-global", "parser.reference-types", "on", "--wasm-policy-global", "parser.function-references", "on", "--wasm-policy-global", "parser.gc", "on", "--wasm-policy-global", "parser.exceptions", "on"]
                 server = BrokerSession(binary, broker, adapter, vm_args, folder)
                 row = {"case": kind, "policy": policy, "passed": False, "fixture_sha256": sha(module)}
                 summary["cases"].append(row)

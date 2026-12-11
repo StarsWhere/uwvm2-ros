@@ -1,5 +1,3 @@
-// WasmMTE exposes exactly five CLI controls: parser/runtime off, timing,
-// fault action (including its independent report destination), and backend.
 #pragma once
 #ifndef UWVM_MODULE
 # include <memory>
@@ -22,7 +20,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params
 {
     namespace details
     {
-        inline bool runtime_memtag_backend_exists{},runtime_memtag_mode_exists{},runtime_memtag_action_exists{};
+        inline bool runtime_memtag_mode_exists{},runtime_memtag_action_exists{};
 #if defined(__linux__)
         // This handle belongs exclusively to MTE reporting. Never duplicate or
         // reopen the general logger; later --log-output changes cannot move it.
@@ -42,17 +40,18 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params
                 return result::return_m1_imme;
             }
             bool valid{};
-            if(current->str==u8"--runtime-memtag-backend")
+            if(current->str==u8"--runtime-memtag-mode")
             {
-                valid=value->str==u8"software" || value->str==u8"hardware";
-                if(valid) { mt::select_backend(value->str==u8"hardware"); }
-                else { ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,u8"uwvm: [error] --runtime-memtag-backend requires software or hardware."); }
-            }
-            else if(current->str==u8"--runtime-memtag-mode")
-            {
-                valid=value->str==u8"sync" || value->str==u8"async";
-                if(valid) { mt::select_delivery(value->str==u8"async"); }
-                else { ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,u8"uwvm: [error] --runtime-memtag-mode requires sync or async."); }
+                if(value->str==u8"sync") { valid=true; mt::select_memtag_mode(false,false,false); }
+                else if(value->str==u8"async") { valid=true; mt::select_memtag_mode(true,false,false); }
+                else if(value->str==u8"asymm") { valid=true; mt::select_memtag_mode(false,true,false); }
+                else if(value->str==u8"store-only") { valid=true; mt::select_memtag_mode(false,false,true); }
+                else if(value->str==u8"async-store-only") { valid=true; mt::select_memtag_mode(true,false,true); }
+                else
+                {
+                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                        u8"uwvm: [error] --runtime-memtag-mode requires sync, async, asymm, store-only, or async-store-only.");
+                }
             }
             else if(current->str==u8"--runtime-memtag-action")
             {
@@ -140,17 +139,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params
             return result::def;
         }
     }
-    inline constexpr ::uwvm2::utils::cmdline::parameter runtime_memtag_backend{
-        .name{u8"--runtime-memtag-backend"},
-        .describe{u8"MTE backend: software (default), or hardware. Unsupported hardware/OS combinations are launch errors. Silent-log diagnostics use precise software detection to preserve every violation."},
-        .usage{u8"<software|hardware>"},
-        .handle=::std::addressof(details::runtime_memtag_mode_callback),
-        .is_exist=::std::addressof(details::runtime_memtag_backend_exists),
-        .cate=::uwvm2::utils::cmdline::categorization::runtime};
     inline constexpr ::uwvm2::utils::cmdline::parameter runtime_memtag_mode{
         .name{u8"--runtime-memtag-mode"},
-        .describe{u8"MTE timing: sync (default), or async. Independent of backend and fault action; ordinary sandbox bounds remain immediate."},
-        .usage{u8"<sync|async>"},
+        .describe{u8"MTE timing/checking mode: sync (default), async, asymm (sync loads + async stores, FEAT_MTE3), store-only, or async-store-only (FEAT_MTE_STORE_ONLY / software store-only). Independent of backend and fault action; ordinary sandbox bounds remain immediate."},
+        .usage{u8"<sync|async|asymm|store-only|async-store-only>"},
         .handle=::std::addressof(details::runtime_memtag_mode_callback),
         .is_exist=::std::addressof(details::runtime_memtag_mode_exists),
         .cate=::uwvm2::utils::cmdline::categorization::runtime};

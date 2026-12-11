@@ -5,14 +5,17 @@
 #pragma once
 #include <uwvm2/utils/container/standard.h>
 #ifndef UWVM_MODULE
+# include <algorithm>
 # include <cstddef>
 # include <memory>
+# include <optional>
 # include <string>
 # include <utility>
 # include <vector>
 # include <uwvm2/utils/macro/push_macros.h>
 # include <uwvm2/uwvm/runtime/macro/push_macros.h>
 # include <fast_io.h>
+# include <uwvm2/utils/allocator/resource_limit.h>
 # include <uwvm2/utils/control/impl.h>
 # include <uwvm2/uwvm/cmdline/impl.h>
 # include <uwvm2/uwvm/wasm/impl.h>
@@ -74,11 +77,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
     // existing drained maintenance callback. Numeric eligibility is decided
     // later by the actual full validator/publisher, with native fallback.
     // Native administration/flags/preload mutations are externally serialized.
-    [[nodiscard]] inline int prepare_owned_full_cli_source(bool retain_immutable_image = false, bool restart_after_retirement = false, dev_rebuild_input* rebuild = nullptr) noexcept
+    [[nodiscard]] inline int prepare_owned_full_cli_generation(bool retain_immutable_image, bool restart_after_retirement,
+        dev_rebuild_input* rebuild, bool reserve_restore_peer) noexcept
     {
 #if (defined(UWVM_RUNTIME_UWVM_INTERPRETER) || defined(UWVM_RUNTIME_LLVM_JIT)) && \
     defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD) && defined(UWVM_CPP_EXCEPTIONS)
         namespace mode = ::uwvm2::uwvm::runtime::runtime_mode;
+        namespace source_input = ::uwvm2::uwvm::wasm::storage::input;
         bool supported_full_backend{};
 # if defined(UWVM_RUNTIME_UWVM_INTERPRETER)
         supported_full_backend = supported_full_backend ||
@@ -115,16 +120,18 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         {
             // Real owned inputs captured before the old selection is retired.
             ::uwvm2::utils::container::std_u8string path, rename;
+            source_input::input_parameters main_parameters{};
             ::uwvm2::utils::control::owned_file_image::owner image{};
             ::uwvm2::utils::container::std_vector<::uwvm2::uwvm::runtime::full::full_preload_input> preloads{};
 # if defined(UWVM_RUNTIME_LLVM_JIT)
             mode::runtime_llvm_jit_exception_dispatch_t dispatch{mode::global_runtime_llvm_jit_exception_dispatch};
 # endif
-            bool restart{}, preserve_host_state{}, private_thread_replay{};
+            bool restart{}, preserve_host_state{}, private_thread_replay{}, reserve_restore_peer{};
             bool ordinary_cache_input{}; // Derived below from actual CLI setup, never supplied as a certificate.
             int result{static_cast<int>(retval::parameter_error)};
         } state{};
         state.restart = restart_after_retirement;
+        state.reserve_restore_peer = reserve_restore_peer;
 # if UWVM2_HAS_THREADED_PROFILE_HOST_API
         // Sample the authenticated native configuration before entering Source
         // management locks. No Guest state or archive bit can set this mode.
@@ -157,18 +164,84 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                 ::uwvm2::uwvm::wasm::storage::execute_wasm.module_name};
             state.path = ::uwvm2::utils::container::u8concat(path);
             state.rename = ::uwvm2::utils::container::u8concat(rename);
+            auto remaining_bytes{source_input::input_image::maximum_bytes};
+            using image_error = ::uwvm2::utils::control::owned_image_error;
+            ::std::optional<::std::size_t> module_limit{};
+            auto input_failure = [&](::std::size_t index, ::uwvm2::utils::container::std_u8string const& file,
+                                     image_error error, ::fast_io::error native = {})
+            {
+                using name = source_input::input_name;
+                auto const kind{index ? name{u8"preload"} : name{u8"main module"}};
+                if(error == image_error::quota_exceeded)
+                {
+                    namespace resource = ::uwvm2::utils::allocator::resource;
+                    constexpr auto pool{static_cast<unsigned>(resource::pool::parser_input)};
+                    auto const caps{resource::policies[pool]};
+                    auto const used{resource::live_bytes[pool].load(::std::memory_order_relaxed)};
+                    ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
+                        u8"uwvm: [error] parser: input byte limit refused immutable Wasm ", kind, u8" \"", file,
+                        u8"\" (owned-image status=", static_cast<unsigned>(error),
+                        u8", input-bytes=", caps.single, u8", input-live-bytes=", caps.live,
+                        u8", live bytes in use=", used, u8", effective parser.limit.input-bytes=",
+                        ::fast_io::mnp::cond(module_limit.has_value(), ::fast_io::mnp::dec(module_limit.value_or(0)), u8"unresolved"),
+                        u8", immutable image bytes remaining=", remaining_bytes, u8").\n\n");
+                }
+                else
+                {
+                    auto reason = [&]() -> name
+                    {
+                        switch(error)
+                        {
+                            case image_error::invalid_path: return u8"invalid path";
+                            case image_error::unsupported_provider: return u8"unsupported file provider";
+                            case image_error::unsupported_character_width: return u8"unsupported character width";
+                            case image_error::open_failed: return u8"open failed";
+                            case image_error::status_failed: return u8"file status failed";
+                            case image_error::not_regular: return u8"file is not regular";
+                            case image_error::empty_file: return u8"empty input";
+                            case image_error::allocation_failed: return u8"allocation failed";
+                            case image_error::read_failed: return u8"read failed";
+                            case image_error::short_read: return u8"short read";
+                            case image_error::file_changed: return u8"file changed during read";
+                            case image_error::close_failed: return u8"close failed";
+                            case image_error::invalid_bytes: return u8"invalid input bytes";
+                            default: return u8"unavailable image";
+                        }
+                    };
+                    ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
+                        u8"uwvm: [error] Unable to retain immutable Wasm ", kind, u8" \"", file, u8"\" before parsing: ",
+                        reason(), u8" (owned-image status=", static_cast<unsigned>(error),
+                        ::fast_io::mnp::cond(native.code != 0u, u8", native error="),
+                        ::fast_io::mnp::cond(native.code != 0u, ::fast_io::mnp::dec(native.code)), u8").\n\n");
+                }
+                return static_cast<int>(retval::load_main_module_error);
+            };
+            auto const& original_main{::uwvm2::uwvm::wasm::storage::active_execute_wasm()};
+            state.main_parameters = rebuild ? original_main.wasm_parameter : ::uwvm2::uwvm::wasm::storage::wasm_parameter;
+            auto copy_original = [&](auto const& file)
+            {
+                module_limit.reset();
+                source_input::input_policy policy{file.wasm_parameter, file.file_name, file.module_name, &module_limit};
+                return source_input::input_image::copy_wasm_bytes(
+                    {reinterpret_cast<::std::byte const*>(file.source_cbegin()), file.source_size()},
+                    ::std::min(remaining_bytes, policy.initial_limit()));
+            };
             if(rebuild)
             {
+                // The replacement is already live while the other original modules are copied.
+                auto const& target{rebuild->module_index == 0u ? original_main :
+                    ::uwvm2::uwvm::wasm::storage::active_preloaded_wasm().index_unchecked(rebuild->module_index - 1u)};
+                source_input::input_policy policy{target.wasm_parameter, target.file_name, target.module_name, &module_limit};
+                if(rebuild->image->size() > remaining_bytes || !source_input::admit_owned_input(rebuild->image, policy))
+                { return input_failure(rebuild->module_index, rebuild->path, image_error::quota_exceeded); }
+                remaining_bytes -= rebuild->image->size();
                 if(rebuild->module_index == 0u)
                 { state.path = ::std::move(rebuild->path); state.image = ::std::move(rebuild->image); }
                 else
                 {
-                    auto const& original{::uwvm2::uwvm::wasm::storage::active_execute_wasm()};
-                    state.path = ::uwvm2::utils::container::u8concat(original.file_name);
-                    auto input{::uwvm2::utils::control::owned_file_image::copy_owned_bytes(
-                        {reinterpret_cast<::std::byte const*>(original.source_cbegin()), original.source_size()},
-                        ::uwvm2::utils::control::owned_file_image::maximum_bytes)};
-                    if(!input) { return static_cast<int>(retval::load_main_module_error); }
+                    state.path = ::uwvm2::utils::container::u8concat(original_main.file_name);
+                    auto input{copy_original(original_main)};
+                    if(!input) { return input_failure(0u, state.path, input.error, input.native_error); }
                     state.image = ::std::move(input.image);
                 }
             }
@@ -178,15 +251,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                 // any parser/initializer body/type/segment pointer can escape.
                 // Never hash/copy an already parsed map and pretend its borrows
                 // were rebound. This performs no code-body validation/translation.
-                auto loaded{::uwvm2::utils::control::owned_file_image::read(state.path,
-                    ::uwvm2::utils::control::owned_file_image::maximum_bytes)};
+                auto loaded{source_input::read_wasm_image(state.path, rename, state.main_parameters, remaining_bytes, &module_limit)};
                 if(!loaded)
-                {
-                    ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
-                        u8"uwvm: [error] Unable to retain immutable debugger Wasm input before parsing; owned-image status=",
-                        ::fast_io::mnp::dec(static_cast<unsigned>(loaded.error)), u8".\n\n");
-                    return static_cast<int>(retval::load_main_module_error);
-                }
+                { return input_failure(0u, state.path, loaded.error, loaded.native_error); }
                 state.image = ::std::move(loaded.image);
             }
             // Copy command-line preload INPUTS before old source selection is
@@ -195,12 +262,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             auto const& original_preloads{rebuild ? ::uwvm2::uwvm::wasm::storage::active_preloaded_wasm() :
                 ::uwvm2::uwvm::wasm::storage::preloaded_wasm};
             state.preloads.reserve(original_preloads.size());
-            auto remaining_bytes{::uwvm2::utils::control::owned_file_image::maximum_bytes};
-            if(state.image)
-            {
-                if(state.image->size() > remaining_bytes) { return static_cast<int>(retval::load_main_module_error); }
-                remaining_bytes -= state.image->size(); // BEFORE any next private-image allocation.
-            }
+            if(state.image && (!rebuild || rebuild->module_index != 0u)) { remaining_bytes -= state.image->size(); }
             ::std::size_t preload_index{};
             for(auto const& original : original_preloads)
             {
@@ -211,21 +273,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                 input.parameters = original.wasm_parameter; // Exact original per-module feature policy.
                 if(rebuild && rebuild->module_index == preload_index)
                 {
-                    if(!rebuild->image || rebuild->image->size() > remaining_bytes)
-                    { return static_cast<int>(retval::load_main_module_error); }
-                    remaining_bytes -= rebuild->image->size();
                     input.image = ::std::move(rebuild->image); input.file_name = ::std::move(rebuild->path);
                 }
                 else if(retain_immutable_image)
                 {
-                    auto loaded{rebuild ? ::uwvm2::utils::control::owned_file_image::copy_owned_bytes(
-                        {reinterpret_cast<::std::byte const*>(original.source_cbegin()), original.source_size()}, remaining_bytes) :
-                        ::uwvm2::utils::control::owned_file_image::read(input.file_name, remaining_bytes)};
+                    auto loaded{rebuild ? copy_original(original) :
+                        source_input::read_wasm_image(input.file_name, original.module_name, input.parameters, remaining_bytes, &module_limit)};
                     if(!loaded || loaded.image->size() > remaining_bytes)
                     {
-                        ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
-                            u8"uwvm: [error] Unable to retain immutable debugger preload before parsing; shared owned-image quota=1 GiB.\n\n");
-                        return static_cast<int>(retval::load_main_module_error);
+                        return input_failure(preload_index, input.file_name, loaded ? image_error::quota_exceeded : loaded.error, loaded.native_error);
                     }
                     remaining_bytes -= loaded.image->size(); input.image = ::std::move(loaded.image);
                 }
@@ -240,10 +296,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                     { return false; }
                     auto candidate{::uwvm2::uwvm::runtime::full::full_source_instance::create_unparsed(
                         ::std::move(ctx.path), ::std::move(ctx.rename), ::std::move(ctx.preloads))};
-                    if(!::uwvm2::uwvm::runtime::full::select_unparsed_full_source_after_drain(candidate)) { return false; }
+                    if(!candidate || !::uwvm2::uwvm::runtime::full::select_unparsed_full_source_after_drain(candidate)) { return false; }
                     auto const loaded{::uwvm2::uwvm::wasm::loader::load_wasm_file(
                         candidate->file_for_native_initialization(), candidate->owned_file_name(), candidate->owned_rename(),
-                        ::uwvm2::uwvm::wasm::storage::wasm_parameter, ::std::move(ctx.image))};
+                        ctx.main_parameters, ::std::move(ctx.image))};
                     if(loaded != ::uwvm2::uwvm::wasm::loader::load_wasm_file_rtl::ok)
                     { ctx.result = static_cast<int>(retval::load_main_module_error); return false; }
                     auto& preloads{candidate->preloaded_files_for_native_initialization()};
@@ -283,9 +339,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                         }
                     }
 #endif
+#if defined(UWVM_IMPORT_ROSV2)
+                    if(ctx.private_thread_replay)
+                    { ::uwvm2::uwvm::imported::scene::configuration.enter_virtual_replay(); }
+#endif
                     // Native standard pipeline, with original provider behavior.
                     // No guest may execute inside this maintenance callback.
-                    if(auto const code{load_local_modules(ctx.preserve_host_state)}; code != static_cast<int>(retval::ok))
+                    if(auto const code{load_local_modules(ctx.preserve_host_state, !ctx.private_thread_replay)}; code != static_cast<int>(retval::ok))
                     { ctx.result = code; return false; }
 
                     if(::uwvm2::uwvm::wasm::loader::construct_all_module_and_check_duplicate_module() !=
@@ -293,7 +353,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                        ::uwvm2::uwvm::wasm::loader::check_import_exist_and_detect_cycles() !=
                        ::uwvm2::uwvm::wasm::loader::load_and_check_modules_rtl::ok)
                     { ctx.result = static_cast<int>(retval::check_module_error); return false; }
-                    if(!::uwvm2::uwvm::runtime::initializer::initialize_runtime(true))
+                    if(!::uwvm2::uwvm::runtime::initializer::details::initialize_runtime_storage(true, ctx.reserve_restore_peer))
                     { ctx.result = static_cast<int>(retval::check_module_error); return false; }
                     if(!candidate->seal_actual_initializer()) { return false; }
                     auto const* main{candidate->initialized_main_module()};
@@ -329,9 +389,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         static_cast<void>(retain_immutable_image);
         static_cast<void>(restart_after_retirement);
         static_cast<void>(rebuild);
+        static_cast<void>(reserve_restore_peer);
         return static_cast<int>(retval::parameter_error);
 #endif
     }
+
+    [[nodiscard]] inline int prepare_owned_full_cli_source(bool retain_immutable_image = false,
+        bool restart_after_retirement = false, dev_rebuild_input* rebuild = nullptr) noexcept
+    { return prepare_owned_full_cli_generation(retain_immutable_image, restart_after_retirement, rebuild, false); }
 }
 #ifndef UWVM_MODULE
 # include <uwvm2/uwvm/runtime/macro/pop_macros.h>

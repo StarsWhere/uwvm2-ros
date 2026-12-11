@@ -4,6 +4,8 @@
 > VM-owned component launch/stop interfaces in historical sections below are
 > removed. Their receipts qualify the historical implementation only. The VM
 > does not implement the deployment process supervisor.
+> Historical launcher code now lives only under
+> `test/0084.ros-runtime/support/legacy_process`, outside production sources.
 
 This design extends the [native driver boundary](ros-native-driver-isolation.md).
 The final driver boundary is attachment-only: the deployment layer creates,
@@ -449,7 +451,7 @@ evidence, not full RealMan driver, firmware, transport or hardware acceptance.
 
 Authority starts at zero. A stable grant authorizes an exact role and resource
 within fixed physical, storage, queue, lifetime and freshness constraints.
-Optional traffic attenuation is a later reduction and explicitly permits
+Optional traffic limiting is a later reduction and explicitly permits
 refusal. It cannot reduce the reserved stop/revocation lane or invalidate an
 already committed command by silently dropping its remaining phases.
 

@@ -249,6 +249,18 @@ namespace uwvm2::imported::ros::scene
         }
         error reserve_workspace(caller who,operation action,handle cap,std::size_t size,workspace_lease& output)
         {auto result=preflight(who,action,cap,size);return result==error::success?workspace.reserve(size,output):result;}
+        void rebind_principals(std::span<std::pair<caller,caller> const> mapping) noexcept
+        {
+            std::lock_guard lock{mutex};
+            auto remap=[&](caller& who) noexcept
+            {if(!who.instance)return;for(auto const& [from,to]:mapping)if(same(who,from)){who=to;return;}};
+            for(auto& b:recordings)
+            {
+                remap(b->writer_owner);
+                for(std::size_t i{};b->objects&&i<b->plan.segments;++i)remap(b->objects[i].owner);
+            }
+            for(auto& r:replays)for(std::size_t i{};r->handles&&i<r->plan.handles;++i)remap(r->handles[i].owner);
+        }
         /** @brief Invoke one canonical carrier under complete authority and exact caller ownership. */
         error invoke(caller who,operation action,handle cap,bytes input,std::size_t output_capacity,std::size_t& required,sink emit,cancellation cancelled={})
         {

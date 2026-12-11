@@ -57,7 +57,9 @@
     if(state.branch_target_stack.size() != outer_frame_count + 1uz || state.local_func_storage_ptr == nullptr) { return false; }
     auto const module{state.local_func_storage_ptr->runtime_module_ptr};
     if(module == nullptr) { return false; }
-    auto& output{state.control_stack.back().exception_handlers};
+    auto& frame{state.control_stack.back()};
+    frame.is_try_table = true;
+    auto& output{frame.exception_handlers};
     output.reserve(handlers.size());
     for(auto const& handler: handlers)
     {
@@ -91,6 +93,166 @@
             .params = target.params, .block = target.block, .phis = target.phis, .control_stack_index = target.control_stack_index});
     }
     return true;
+}
+
+enum class llvm_jit_leaf_throw_branch { use_call, emitted, invalid };
+
+struct llvm_jit_leaf_handler_match
+{
+    llvm_jit_exception_handler_t const* handler{};
+    ::std::size_t depth{};
+};
+
+/// @brief Select the first matching clause in the supplied live frame prefix.
+[[nodiscard]] inline constexpr llvm_jit_leaf_handler_match find_llvm_jit_leaf_handler(
+    runtime_local_func_llvm_jit_emit_state_t const& state, ::std::size_t depth, ::std::size_t tag_index) noexcept
+{
+    for(; depth != 0uz; --depth)
+    {
+        for(auto const& handler : state.control_stack.index_unchecked(depth - 1uz).exception_handlers)
+        {
+            if(handler.catch_all || handler.tag_index == tag_index) { return {::std::addressof(handler), depth}; }
+        }
+    }
+    return {};
+}
+
+/// @brief Prove that the captured reference feeds only an immediate throw_ref.
+/// @details The matching try branches out of its immediately enclosing plain
+/// block. Its continuation consumes the genuine non-null caught reference as
+/// the first operation. The skipped fallthrough can only drop call results
+/// and trap, and cannot execute on the recognized leaf's exceptional edge.
+/// The returned depth is the exact remaining frame prefix at throw_ref.
+[[nodiscard]] inline constexpr ::std::size_t try_llvm_jit_leaf_rethrow_depth(
+    runtime_local_func_llvm_jit_emit_state_t const& state, llvm_jit_leaf_handler_match capture,
+    ::std::byte const* continuation, ::std::size_t payload_count) noexcept
+{
+    if(continuation == nullptr || capture.depth < 3uz || capture.depth != state.control_stack.size()) { return 0uz; }
+    auto const& handler{*capture.handler};
+    auto const reference_block{capture.depth - 2uz};
+    if(handler.control_stack_index != reference_block) { return 0uz; }
+    auto const& frame{state.control_stack.index_unchecked(reference_block)};
+    if(frame.type != llvm_jit_control_context_type::block || frame.is_try_table || handler.block != frame.end_block) { return 0uz; }
+    auto const tuple_count{handler.catch_all ? 1uz : payload_count + 1uz};
+    if(get_runtime_block_result_count(handler.params) != tuple_count ||
+       get_runtime_wasm_value_type_encoding(handler.params.begin[tuple_count - 1uz]) != 0x69u) { return 0uz; }
+
+    // [validated call immediate][continuation ... original body end]
+    // The fused caller supplies an instruction boundary in this pinned body.
+    // Each advance is capped and checks for the one-past boundary first.
+    auto const end{state.local_func_storage_ptr->code_end};
+    for(::std::size_t drops{}; drops != 8uz && continuation != end && *continuation == ::std::byte{0x1au}; ++drops)
+    { ++continuation; }
+    constexpr ::std::array suffix{::std::byte{0x0bu}, ::std::byte{0x00u}, ::std::byte{0x0bu}, ::std::byte{0x0au}};
+    for(auto const opcode : suffix) // end, unreachable, end, throw_ref
+    {
+        if(continuation == end || *continuation != opcode) { return 0uz; }
+        ++continuation;
+    }
+    return reference_block;
+}
+
+/// @brief Forward a side-effect-free local throw directly to its first lexical catch.
+/// @details The whole callee expression must consist of numeric parameter reads and
+/// its terminal throw. There is no live callee instruction after the edge, no
+/// callee-owned reference, and no exception identity that the catch can observe.
+/// An immediate rethrow can forward the same payload to its first plain catch.
+/// The normal full-module validator still checks every original function body.
+[[nodiscard]] inline constexpr llvm_jit_leaf_throw_branch try_emit_llvm_jit_leaf_throw_branch(
+    runtime_local_func_llvm_jit_emit_state_t& state,
+    ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& module,
+    validation_module_traits_t::wasm_u32 func_index, ::std::byte const* call_continuation) noexcept
+{
+    using result = llvm_jit_leaf_throw_branch;
+    using index_type = validation_module_traits_t::wasm_u32;
+    constexpr ::std::size_t max_fields{8uz};
+    if(!state.emit_leaf_throw_branches || module.local_defined_tag_vec_storage.empty()) { return result::use_call; }
+
+    // These index comparisons admit only this module's immutable definitions.
+    // An imported tag can alias other tag indices and needs the runtime matcher.
+    auto const imports{module.imported_function_vec_storage.size()};
+    if(func_index < imports || !module.imported_tag_vec_storage.empty()) { return result::use_call; }
+    auto const local{static_cast<::std::size_t>(func_index) - imports};
+    if(local >= module.local_defined_function_vec_storage.size()) { return result::use_call; }
+    auto const& callee{module.local_defined_function_vec_storage.index_unchecked(local)};
+    if(callee.function_type_ptr == nullptr || callee.wasm_code_ptr == nullptr ||
+       callee.wasm_code_ptr->all_local_count != 0u) { return result::use_call; }
+    auto const& parameters{callee.function_type_ptr->parameter};
+    auto const count{parameters.begin == nullptr ? 0uz : static_cast<::std::size_t>(parameters.end - parameters.begin)};
+    if(count > max_fields || state.operand_stack.size() < count) { return result::use_call; }
+
+    auto cursor{reinterpret_cast<::std::byte const*>(callee.wasm_code_ptr->body.expr_begin)};
+    auto const end{reinterpret_cast<::std::byte const*>(callee.wasm_code_ptr->body.code_end)};
+    if(cursor == nullptr || end == nullptr || cursor == end) { return result::use_call; }
+    auto const consume{[&](::std::byte opcode) constexpr noexcept
+    {
+        if(cursor == end || *cursor != opcode) { return false; }
+        ++cursor;
+        return true;
+    }};
+    ::std::array<index_type, max_fields> fields{};
+    ::std::size_t field_count{};
+    while(cursor != end && *cursor == ::std::byte{0x20u}) // local.get
+    {
+        ++cursor;
+        if(field_count == fields.size() || !parse_wasm_leb128_immediate(cursor, end, fields[field_count]) ||
+           fields[field_count] >= count) { return result::use_call; }
+        ++field_count;
+    }
+    index_type tag_index{};
+    if(!consume(::std::byte{0x08u}) || !parse_wasm_leb128_immediate(cursor, end, tag_index) || // throw
+       !consume(::std::byte{0x0bu}) || cursor != end ||                                     // end
+       tag_index >= module.local_defined_tag_vec_storage.size()) { return result::use_call; }
+
+    auto const* tag_type{module.local_defined_tag_vec_storage.index_unchecked(tag_index).function_type_ptr};
+    if(tag_type == nullptr) { return result::use_call; }
+    auto const& payload{tag_type->parameter};
+    auto const payload_count{payload.begin == nullptr ? 0uz : static_cast<::std::size_t>(payload.end - payload.begin)};
+    if(payload_count != field_count) { return result::use_call; }
+    auto const numeric{[](auto parameter) constexpr noexcept
+    {
+        using type = runtime_operand_stack_value_type;
+        auto const value{static_cast<type>(parameter)};
+        return value == type::i32 || value == type::i64 || value == type::f32 || value == type::f64 || value == type::v128;
+    }};
+    for(::std::size_t i{}; i != count; ++i)
+    {
+        if(!numeric(parameters.begin[i])) { return result::use_call; }
+    }
+    for(::std::size_t i{}; i != payload_count; ++i)
+    {
+        if(payload.begin[i] != parameters.begin[fields[i]]) { return result::use_call; }
+    }
+
+    auto match{find_llvm_jit_leaf_handler(state, state.control_stack.size(), tag_index)};
+    if(match.handler != nullptr && match.handler->with_reference)
+    {
+        auto const rethrow_depth{try_llvm_jit_leaf_rethrow_depth(state, match, call_continuation, payload_count)};
+        if(rethrow_depth == 0uz) { return result::use_call; }
+        match = find_llvm_jit_leaf_handler(state, rethrow_depth, tag_index);
+    }
+    if(match.handler == nullptr || match.handler->with_reference) { return result::use_call; }
+    auto const& handler{*match.handler};
+    auto const arity{handler.catch_all ? 0uz : payload_count};
+    if(arity != get_runtime_block_result_count(handler.params)) { return result::invalid; }
+    auto& builder{*state.ir_builder};
+    auto const block{builder.GetInsertBlock()};
+    if(block == nullptr || llvm_jit_basic_block_has_terminator(block)) { return result::invalid; }
+
+    auto const first_argument{state.operand_stack.size() - count};
+    ::uwvm2::utils::container::validation_vector<llvm_jit_stack_value_t> values{};
+    values.reserve(arity);
+    for(::std::size_t i{}; i != arity; ++i)
+    {
+        values.push_back(state.operand_stack.index_unchecked(first_argument + fields[i]));
+    }
+    llvm_jit_branch_target_t const target{.params = handler.params, .block = handler.block,
+        .phis = handler.phis, .control_stack_index = handler.control_stack_index};
+    if(!try_add_runtime_local_func_llvm_jit_branch_target_incoming(state, target, values, block))
+    { return result::invalid; }
+    builder.CreateBr(target.block);
+    enter_runtime_local_func_llvm_jit_unreachable_control_context(state);
+    return result::emitted;
 }
 
 #if defined(UWVM_RUNTIME_LLVM_JIT) && defined(UWVM_USE_THREAD_LOCAL) && defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD) && defined(UWVM_CPP_EXCEPTIONS) && !defined(UWVM_TERMINATE_IMME_WHEN_PARSE) && defined(__linux__)
@@ -365,6 +527,89 @@
     return builder.CreateCall(type, callee, arguments);
 }
 
+#if defined(UWVM_CPP_EXCEPTIONS) && \
+    !(defined(UWVM_EXPERIMENTAL_EXCEPTION_SOURCE_RETENTION) && UWVM_EXPERIMENTAL_EXCEPTION_SOURCE_RETENTION == 1) && \
+    !(defined(UWVM_EXPERIMENTAL_LOCAL_FULL_GC_EXCEPTIONS) && UWVM_EXPERIMENTAL_LOCAL_FULL_GC_EXCEPTIONS == 1)
+/// @brief Materialize the numeric throw in its actual frame and enter the reference catch.
+/// @details The synchronous bridge captures the existing trace, constructs an
+/// owned immutable value and issues the normal GC reference. The throw-site
+/// operands are already rooted and its native byte tuple is initialized.
+[[nodiscard]] inline bool emit_llvm_jit_local_numeric_capture(
+    runtime_local_func_llvm_jit_emit_state_t& state, llvm_jit_exception_handler_t const& handler,
+    ::std::size_t tag_index, ::std::size_t first_argument, ::std::size_t count,
+    ::llvm::Value* address, ::std::size_t bytes) noexcept
+{
+    auto const payload_count{handler.catch_all ? 0uz : count};
+    auto const arity{payload_count + 1uz};
+    auto const exnref_type{static_cast<runtime_operand_stack_value_type>(0x69u)};
+    if(get_runtime_block_result_count(handler.params) != arity ||
+       get_runtime_wasm_value_type_encoding(handler.params.begin[payload_count]) != 0x69u) { return false; }
+
+    auto& builder{*state.ir_builder};
+    auto const ref_type{get_llvm_type_from_wasm_value_type(builder.getContext(), exnref_type)};
+    if(ref_type == nullptr ||
+       !ref_type->isIntegerTy(static_cast<unsigned>(sizeof(::uwvm2::uwvm::runtime::storage::gc_reference) * CHAR_BIT))) { return false; }
+    auto const slot{create_llvm_jit_entry_block_alloca(builder, ref_type, nullptr, "guest.eh.local.reference")};
+    if(slot == nullptr) { return false; }
+
+    auto const intptr{builder.getIntNTy(static_cast<unsigned>(sizeof(::std::uintptr_t) * CHAR_BIT))};
+    ::llvm::SmallVector<::llvm::Value*, 8u> arguments{
+        ::llvm::ConstantInt::get(intptr, state.local_func_storage_ptr->module_id), ::llvm::ConstantInt::get(intptr, tag_index),
+        address, ::llvm::ConstantInt::get(intptr, bytes), builder.CreatePtrToInt(slot, intptr)};
+    ::llvm::FunctionType* bridge_type{};
+    ::llvm::Value* bridge{};
+#if defined(__linux__) && defined(__x86_64__)
+    if(!state.emitted_exception_trace_token && state.emit_unwind_call_stack_frames && state.self_tail_entry_block != nullptr &&
+       ::std::ranges::any_of(state.control_stack, [](auto const& context) constexpr noexcept
+       { return context.type == llvm_jit_control_context_type::loop; }))
+    {
+        auto const token_slot{create_llvm_jit_entry_block_alloca(builder, intptr, nullptr, "guest.eh.trace.token")};
+        if(token_slot == nullptr) { return false; }
+        token_slot->setAlignment(::llvm::Align{alignof(::std::uintptr_t)});
+        // A self-tail backedge begins a logical activation here too. Explicit
+        // initialization prevents reuse across either kind of frame reentry.
+        auto const entry{state.self_tail_entry_block};
+        ::llvm::IRBuilder<> activation_entry{entry, entry->getFirstInsertionPt()};
+        auto const reset{activation_entry.CreateStore(::llvm::ConstantInt::get(intptr, 0u), token_slot)};
+        reset->setAlignment(::llvm::Align{alignof(::std::uintptr_t)});
+        arguments.push_back(::llvm::ConstantInt::get(intptr, state.local_func_storage_ptr->function_index));
+        arguments.push_back(state.gc_root_frame.frame == nullptr ? ::llvm::ConstantInt::get(intptr, 0u) :
+                            builder.CreatePtrToInt(state.gc_root_frame.frame, intptr));
+        arguments.push_back(builder.CreatePtrToInt(token_slot, intptr));
+        bridge_type = ::llvm::FunctionType::get(builder.getVoidTy(), {intptr, intptr, intptr, intptr, intptr, intptr, intptr, intptr}, false);
+        bridge = get_llvm_runtime_bridge_function_symbol_value<
+            ::uwvm2::runtime::lib::details::llvm_jit_capture_numeric_exception_reuse_trace_abi_bridge>(builder, bridge_type);
+        state.emitted_exception_trace_token = true;
+    }
+    else
+#endif
+    {
+        bridge_type = ::llvm::FunctionType::get(builder.getVoidTy(), {intptr, intptr, intptr, intptr, intptr}, false);
+        bridge = get_llvm_runtime_bridge_function_symbol_value<
+            ::uwvm2::runtime::lib::details::llvm_jit_capture_numeric_exception_abi_bridge>(builder, bridge_type);
+    }
+    if(bridge == nullptr) { return false; }
+    // Host errors still retire this frame's GC and logical owners. The bridge
+    // returns a normal carrier on success and never raises a guest exception.
+    auto const issued{apply_llvm_jit_host_calling_conv(
+        emit_runtime_local_func_llvm_jit_may_throw_call(state, bridge_type, bridge, arguments, false))};
+    if(issued == nullptr) { return false; }
+
+    ::uwvm2::utils::container::validation_vector<llvm_jit_stack_value_t> values{};
+    values.reserve(arity);
+    for(::std::size_t i{}; i != payload_count; ++i)
+    { values.push_back(state.operand_stack.index_unchecked(first_argument + i)); }
+    values.push_back({.type = exnref_type, .value = builder.CreateLoad(ref_type, slot)});
+    if(!snapshot_runtime_local_func_llvm_jit_gc_roots(state, {values.data(), values.size()})) { return false; }
+    llvm_jit_branch_target_t const target{.params = handler.params, .block = handler.block,
+        .phis = handler.phis, .control_stack_index = handler.control_stack_index};
+    if(!try_add_runtime_local_func_llvm_jit_branch_target_incoming(state, target, values, builder.GetInsertBlock())) { return false; }
+    builder.CreateBr(target.block);
+    enter_runtime_local_func_llvm_jit_unreachable_control_context(state);
+    return true;
+}
+#endif
+
 [[nodiscard]] inline bool try_emit_runtime_local_func_llvm_jit_throw_tuple(runtime_local_func_llvm_jit_emit_state_t& state,
     ::std::size_t tag_index, runtime_block_result_type params) noexcept
 {
@@ -418,6 +663,19 @@
         stored->setAlignment(::llvm::Align{1u});
         offset += width;
     }
+#if !(defined(UWVM_EXPERIMENTAL_EXCEPTION_SOURCE_RETENTION) && UWVM_EXPERIMENTAL_EXCEPTION_SOURCE_RETENTION == 1) && \
+    !(defined(UWVM_EXPERIMENTAL_LOCAL_FULL_GC_EXCEPTIONS) && UWVM_EXPERIMENTAL_LOCAL_FULL_GC_EXCEPTIONS == 1)
+    if(state.emit_leaf_throw_branches && !contains_reference && count <= 8uz)
+    {
+        auto const* module{state.local_func_storage_ptr->runtime_module_ptr};
+        if(module != nullptr && module->imported_tag_vec_storage.empty() && tag_index < module->local_defined_tag_vec_storage.size())
+        {
+            auto const match{find_llvm_jit_leaf_handler(state, state.control_stack.size(), tag_index)};
+            if(match.handler != nullptr && match.handler->with_reference)
+            { return emit_llvm_jit_local_numeric_capture(state, *match.handler, tag_index, first, count, address, bytes); }
+        }
+    }
+#endif
     auto const throw_type{::llvm::FunctionType::get(builder.getVoidTy(), {intptr, intptr, intptr, intptr}, false)};
     // These debug-only observers retain the current Wasm activation until
     // unwind. A foreign-host wrapper would clear its real wait point first.

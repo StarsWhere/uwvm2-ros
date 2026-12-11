@@ -7,8 +7,11 @@ unwind witness and crash stack recovery are mandatory and cannot be disabled.
 
 Interpreter-enabled builds also accept `--runtime-int` (`-Rint`). Both backends
 use the same host namespace, exact interface and operation/resource policy.
-The interpreter does not provide the LLVM source/Wasm/assembly debugger. LLVM
-AOT rejects unsupported lowering instead of silently falling back to the
+Live debugging requires LLVM AOT. The interpreter rejects `-Rdbg`,
+`--runtime-debug`, `-m debug` and `--mode debug` at every debugger permission
+level. It exits with status 126 before starting the guest. An inherited debugger
+control endpoint also requires LLVM AOT, including with `--wasi-threads`.
+LLVM AOT rejects unsupported lowering instead of silently falling back to the
 interpreter or instruction-based exception propagation.
 
 Source focus:
@@ -28,13 +31,75 @@ Source focus:
 | `--runtime-compiler-log` | `-Rclog` | `[out\|err\|file <path>]` | Runtime backend support | Route compiler diagnostics. |
 | `--runtime-compile-threads` | `-Rct` | `[default\|aggressive\|<count>]` | Runtime backend support | Configure full-module translation workers. |
 | `--runtime-scheduling-policy` | `-Rsp` | `[func_count <count>\|code_size <bytes>]` | Runtime backend support | Split full-module translation work. |
-| `--runtime-llvm-jit-policy` | `-Rllvm-policy` | `[debug\|default\|fast-compile\|balanced\|max]` | LLVM backend | Select an AOT optimization preset. |
-| `--runtime-llvm-jit-full-policy` | `-Rllvm-full-policy` | `[auto\|debug\|legacy-light\|pb-o1\|pb-o2\|pb-o3]` | LLVM backend | Select the concrete full-module optimizer pipeline. |
 | `--runtime-llvm-jit-cache-path` | `-Rllvm-cache-path` | `[disable\|default\|path <path>]` | LLVM backend | Configure the AOT object cache. |
 
 The independent WASI Threads execution profile has its own backend admission.
 Its LLVM implementation is currently limited to x86_64; ordinary non-threaded
 interpreter/AOT results do not qualify threaded AOT on other architectures.
+
+## Linear memory reservations
+
+Use `--runtime-memory-reservation` before `--run`. Sizes are decimal bytes.
+The process pool accounts for mappings, including inaccessible guard pages.
+The initial committed data size comes from the memory's minimum in Wasm pages.
+
+```sh
+uwvm2-ros --runtime-memory-reservation pool 17592186044416 --run app.wasm
+uwvm2-ros --runtime-memory-reservation participants 300 --run app.wasm
+uwvm2-ros --runtime-memory-reservation memory app 0 16777216 --run app.wasm
+```
+
+The default pool is 16 TiB on 64-bit hosts and 2 GiB on 32-bit hosts. On a
+64-bit host the pool accepts the inclusive endpoint `18446744073709551616`.
+The OS must still be able to map each selected window. Each local memory
+definition has one owner. All its imports and re-exports share the same
+reservation. A stable participant count allows for future owners when
+calculating the common power-of-two share. The `memory` selector uses the
+defining module name and a zero-based index among its local memory definitions.
+
+With a full-permission LLVM debugger and automatic participant sizing, the
+initial graph can use up to half the free pool. The paused graph keeps its
+mappings while `dump restore` prepares its replacement. On i686 with the
+default 2 GiB pool and one debugger session, each graph has a 1 GiB budget
+across all its owners and guards, including on subsequent restores. The VM
+keeps the old graph alive through worker and thread-local cleanup. After
+publication, the pool recovers its reservation when the last source or code
+owner releases it. The CLI keeps a receipt for the completed join. Other live
+mappings reduce the budget available to the pair. Initialization fails if
+the required data quotas and minimum guard windows exceed a graph's budget.
+An explicit `participants` count selects the participant-based plan. The private
+WASI Threads driver and sessions with preloaded native drivers use the ordinary
+plan.
+
+On a 64-bit host an ordinary memory32 owner keeps a fixed full guard window.
+A manual reservation for that owner is an initialization error. A memory32
+owner with ignored address bits can use a manual quota. For memory64, request a
+power-of-two data quota. A request above a declared maximum is clipped with a
+warning. A quota below a finite declared maximum also produces a warning. The
+planner must cover every declared minimum, the per-owner guard and the host
+mapping floor. For ADM it prefers a full protection window even for a small
+manual data quota. A partial window preserves the accepted data quota when the
+process pool or OS cannot provide the full window. Use `--verbose` to see
+each owner's data quota and mapping size.
+
+## Passing pointers between modules with different MTE compiler settings
+
+An instrumented producer can pass an object pointer to a separately compiled
+ordinary consumer. Both modules must address the same memory instance with the
+same pointer width. The call, return, or pointer-sized slot used to transfer
+the pointer carries all its bits. A consumer with comparisons enabled checks its tag against the owning memory when it dereferences the pointer. The consumer can use its
+ordinary load and store instructions for this purpose.
+
+A protocol that transmits a linear byte offset discards any pointer tag. For
+example, a consumer that independently computes offset `0x1000` gets a
+pointer with tag zero, even if its producer allocated a nonzero-tagged object
+there. On a checked owner the consumer can dereference that offset only when
+the corresponding granule has tag zero. A bare-offset interface needs storage
+kept at tag zero for the entire exposure period, including every granule of the
+buffer. A pointer-passing interface can instead carry the complete pointer
+produced for the current lifetime of the object.
+
+Use `runtime.memtag unchecked` on a module to skip its ordinary tag comparisons. Tag queries, allocation operations, zeroing, address masking and bounds checks still run. Other modules can check tags on the same software owner. [Module policies](wasm-module-policy.md)
 
 ## Runtime Selection
 
@@ -74,11 +139,11 @@ The retained high-level presets are:
 - `balanced`: use the tuned PassBuilder O1 path.
 - `max`: use the tuned PassBuilder O3 path and aggressive code generation.
 
-The scoped full-module policies map directly to `auto`, `debug`, `legacy-light`, `pb-o1`, `pb-o2`, and `pb-o3`. The high-level and scoped policy commands are mutually exclusive.
+The scoped full-module policies map directly to `auto`, `debug`, `legacy-light`, `pb-o1`, `pb-o2`, and `pb-o3`. A concrete full policy takes precedence over the high-level preset.
 
 ```bash
-uwvm2-ros --runtime-aot --runtime-llvm-jit-policy max --run app.wasm
-uwvm2-ros --runtime-aot --runtime-llvm-jit-full-policy pb-o2 --run app.wasm
+uwvm2-ros --runtime-aot --wasm-policy-global runtime.llvm.policy max --run app.wasm
+uwvm2-ros --runtime-aot --wasm-policy-global runtime.llvm.full-policy pb-o2 --run app.wasm
 ```
 
 All generated Wasm functions carry LLVM `NoInline`, including under `max`/`pb-o3`. Optimizers may still transform code inside each function, but they do not merge one Wasm function body into another. This keeps patchable AOT boundaries and native stack identities stable.
@@ -148,10 +213,8 @@ uwvm \
 
 ## MTE execution and independent violation reports
 
-WasmMTE exposes five controls: parser disable, runtime disable, backend, timing
-and violation action. Backend and timing remain independent:
-`--runtime-memtag-backend software|hardware` and
-`--runtime-memtag-mode sync|async`. Defaults are **software + sync + crash**.
+Use `runtime.memtag-backend` on the defining module or `--wasm-policy-memory-backend` on one local memory. The values are `auto`, `software`, `arm-mte` and `x86-mtt`. The default is `auto` with synchronous crash delivery. For both guest widths, Arm MTE supports ADM 4 and above on an eligible checked mapping. Its new-owner tag moves from the guest’s top four bits to the direct guest layout at ADM 8. Intel MTT reserves an analogous transition at ADM 7. The VM rejects explicit Intel requests until checked mappings are implemented. Set process delivery with `--runtime-memtag-mode sync|async`. [Per-owner tag fields](../runtime/memtag-extension.md)
+[Module and individual owner overrides](wasm-module-policy.md)
 
 The action grammar is:
 
@@ -176,12 +239,14 @@ write failure is a controlled runtime error (exit123), never silent record loss.
 The report descriptor is not inserted into a guest FD table or granted as a
 WASI/ROS capability. Crash mode opens no report stream.
 
-Use `--wasm-feature-disable-memtag-extension` to reject the extension at parse
-validation, or `--runtime-disable-memtag` to disable execution while retaining
-required zeroing. Unsupported explicit hardware selection is a launch error.
-Hardware + silent-log requires a supported host but uses precise software
-checking to enumerate all violations and safely continue, rather than claiming
-physical fault replay or hardware diagnostic acceleration.
+Use `--wasm-policy-global parser.memtag off` to reject WasmMTE during validation.
+`runtime.memtag` accepts `checked`, `unchecked` and `no`. Use
+`--wasm-policy-memory MODULE INDEX runtime.memtag MODE` to override the module's
+mode for one memory. The index includes imports before local definitions.
+Every module memory that resolves to a disabled owner must select `no`.
+ADM addressing, bounds checks and zeroing still apply. Explicit hardware
+selection requires a checked mapping. Select software or auto for precise,
+continuing silent-log reports.
 
 Old `silent`/`log` values, misspellings, mixed backend/timing values, worker
 controls and dedicated report-output switches are rejected. There are no

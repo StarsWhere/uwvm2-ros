@@ -212,7 +212,7 @@ def main():
         (out/(name+'.stdout')).write_bytes(done.stdout);(out/(name+'.stderr')).write_bytes(done.stderr);errors=done.stderr.decode(errors='replace')
         passed=(done.returncode==0)==success;violations=[json.loads(line)for line in errors.splitlines()if line.startswith('{"schema":"uwvm.memtag.violation.')]
         if crash:
-            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(28 if width==32 else 56))
+            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(width-4))
             passed=done.returncode==-signal.SIGILL and all(t in errors for t in ['[crash] memory-protection','Exit status: 122',f'Memory index: {memory}',f'Pointer: {pointer}','Pointer tag: 5','Allocation tag: 3'])
         if aliases:passed=passed and len(violations)>=12 and all(v['pointer_tag']==0 and v['allocation_tag']==3 and v['pointer']in[128,512,2048]for v in violations)
         pending=[]
@@ -233,7 +233,7 @@ def main():
                     for rd,wr in pipes:assert os.write(wr,sensor.PACKET)==len(sensor.PACKET)
                 descriptors=tuple(rd for rd,wr in pipes);selected=configured(descriptors,images)if native else policy(OPERATIONS,'deny'if scenario=='denied'else'allow')
                 flags=['--runtime-'+engine,*selected]
-                if guest['tagged']:flags+=['--runtime-memtag-backend','software','--runtime-memtag-mode','sync']
+                if guest['tagged']:flags+=['--wasm-policy-global', 'runtime.memtag-backend','software','--runtime-memtag-mode','sync']
                 if scenario=='tag-aliases':flags+=['--runtime-memtag-action','silent-log','err']
                 crash=(guest['width'],guest['memory'],scenario.split('-')[2])if scenario.startswith('mismatch-')else None
                 queues=[0,len(sensor.PACKET),len(sensor.PACKET)]if scenario in ['success','fp']else[len(sensor.PACKET)]*3 if native else None

@@ -72,14 +72,18 @@ static void restored_complete(void* context,domain_type const* domain,
         before.mtim==after.mtim && before.ctim==after.ctim;
 }
 [[nodiscard]] controller_reply restore_snapshot(console_command const& command,controller_reply initial,
-    ::std::chrono::milliseconds timeout,management_wait_interrupt interrupt)
+    ::std::chrono::milliseconds timeout,management_wait_interrupt interrupt,
+    ::std::span<::std::byte const> in_memory_archive={})
 {
     namespace lib=::uwvm2::runtime::lib;
     namespace archive=::uwvm2::runtime::diagnostic::snapshot_archive;
     namespace snapshot=::uwvm2::runtime::diagnostic::snapshot_state;
     using state=lib::llvm_jit_checkpoint_native_retirement_status;
     initial.status=control_error::invalid_state;
-    auto deadline=clock_type::now()+(::std::max)(timeout,::std::chrono::milliseconds{30000});
+    // Decoding the archive and compiling the private LLVM world are synchronous.
+    // Start each bounded native wait when its own phase is submitted.
+    auto const wait_budget=(::std::max)(timeout,::std::chrono::milliseconds{30000});
+    auto const wait_deadline=[wait_budget]() noexcept { return clock_type::now()+wait_budget; };
     try
     {
         if(command.operation!=operation::status || command.payload_size || command.wait_for_event ||
@@ -104,7 +108,9 @@ static void restored_complete(void* context,domain_type const* domain,
                 {initial.restore_phase=1u;return initial;}
             }
             ::uwvm2::utils::container::std_vector<::std::byte> input{};archive::decoded decoded{};
-            if(!read_snapshot_file(command.dump_path,input)) {initial.restore_phase=2u;return initial;}
+            if(!in_memory_archive.empty())
+            { input.assign(in_memory_archive.begin(),in_memory_archive.end()); }
+            else if(!read_snapshot_file(command.dump_path,input)) {initial.restore_phase=2u;return initial;}
             auto envelope=archive::decode(input,decoded);
             if(!envelope) {initial.restore_phase=3u;initial.restore_detail=static_cast<unsigned>(envelope.status);return initial;}
             if(::std::any_of(decoded.records.begin(),decoded.records.end(),[](auto const& record)
@@ -121,6 +127,11 @@ static void restored_complete(void* context,domain_type const* domain,
                 if(valid!=cp::error::none){initial.restore_phase=4u;initial.restore_state_error=static_cast<unsigned>(valid);return initial;}
                 requested.replay_graph=requested.saved_graph;
                 requested.saved_graph=::uwvm2::utils::container::make_shared<cp::state const>(::std::move(journal.origin));
+                if(in_memory_archive.empty()){::std::lock_guard lock{mutex_};active_replay_archive_=input;}
+            }
+            else
+            {
+                ::std::lock_guard lock{mutex_};active_replay_archive_.clear();
             }
             requested.recording_label=requested.saved_graph->recording_id;
             auto history=select_snapshot_history(decoded,requested.recording_label);
@@ -131,7 +142,7 @@ static void restored_complete(void* context,domain_type const* domain,
                 namespace wasi=::uwvm2::runtime::diagnostic::snapshot_wasip1;
                 for(auto const& record:decoded.records)
                 {
-                    if(record.kind==archive::component::ros1 || record.kind==archive::component::ros2)
+                    if(record.kind==archive::component::ros1 || record.kind==archive::component::ros2 || record.kind==archive::component::rosv2)
                     {
                         namespace ros=::uwvm2::runtime::diagnostic::snapshot_ros;
                         auto environment=::uwvm2::utils::container::make_shared<ros::environment>();
@@ -159,7 +170,7 @@ static void restored_complete(void* context,domain_type const* domain,
             }
             // Never retain mutex_ over worker retirement: native completion and
             // the new before-park callback must acquire this same controller.
-            auto result=lib::llvm_jit_checkpoint_prepare_retire_instance_host_api(ticket,captures,requested,deadline);
+            auto result=lib::llvm_jit_checkpoint_prepare_retire_instance_host_api(ticket,captures,requested,wait_deadline());
             {::std::lock_guard lock{mutex_};snapshot_result_=result;snapshot_operation_=result.operation;}
         }
         else
@@ -172,7 +183,7 @@ static void restored_complete(void* context,domain_type const* domain,
             }
             if(!published && pending)
             {
-                auto result=lib::llvm_jit_checkpoint_continue_native_retirement_host_api(pending,deadline);
+                auto result=lib::llvm_jit_checkpoint_continue_native_retirement_host_api(pending,wait_deadline());
                 ::std::lock_guard lock{mutex_};snapshot_result_=result;
             }
         }
@@ -180,12 +191,19 @@ static void restored_complete(void* context,domain_type const* domain,
         {::std::lock_guard lock{mutex_};result=snapshot_result_;published=snapshot_published_;}
         if(!published && result.status==state::prepared_world_ready_closed)
         {
-            result=lib::llvm_jit_checkpoint_publish_prepared_instance_host_api(result.operation,deadline);
+            result=lib::llvm_jit_checkpoint_publish_prepared_instance_host_api(result.operation,wait_deadline());
             ::std::lock_guard lock{mutex_};snapshot_result_=result;published=snapshot_published_;
         }
         initial.restore_detail=static_cast<unsigned>(result.status);
         initial.restore_preparation=static_cast<unsigned>(result.preparation.status);
         initial.restore_state_error=static_cast<unsigned>(result.preparation.data_error);
+        if(result.status==state::preparation_declined &&
+           result.preparation.status==lib::llvm_jit_checkpoint_prepare_status::engine_preparation_declined)
+        {
+            auto const& prepared=result.preparation;
+            initial.restore_engine=controller_reply::engine_decline{
+                prepared.engine_location,prepared.native_payload_bytes,prepared.engine_diagnostic,prepared.resource_diagnostic};
+        }
         if(result.status==state::pending_execution || result.status==state::pending_native_join || result.status==state::busy)
         {initial.restore_phase=7u;initial.restore_pending=true;return initial;}
         if(result.status!=state::restored_execution_started)
@@ -194,6 +212,11 @@ static void restored_complete(void* context,domain_type const* domain,
             ::std::lock_guard lock{mutex_};
             if(!result.operation && !published)
             {
+                // A deadline can also expire before the native call starts.
+                // The deadline guard leaves an existing retirement operation
+                // untouched. Keep its owner for dump restore continue.
+                if(result.status==state::invalid_deadline && snapshot_operation_)
+                {initial.restore_phase=7u;initial.restore_pending=true;return initial;}
                 restoration_in_progress_=false;snapshot_operation_.reset();
                 // This explicit native outcome is issued before retirement.
                 // A missing operation token alone is not proof that an unknown
@@ -202,7 +225,7 @@ static void restored_complete(void* context,domain_type const* domain,
             }
             return initial;
         }
-        if(!wait_for_stop(deadline,interrupt))
+        if(!wait_for_stop(wait_deadline(),interrupt))
         {initial.restore_phase=8u;initial.restore_applied=true;initial.restore_pending=true;return initial;}
         auto stopped=inspect();
         {

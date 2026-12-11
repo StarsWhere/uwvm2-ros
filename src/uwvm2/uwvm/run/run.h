@@ -12,7 +12,7 @@
  *              all command-line options have been parsed and after the initial module paths have been
  *              recorded:
  *
- *              - load the executable, local, and weak-symbol WebAssembly modules;
+ *              - load the executable and explicitly preloaded WebAssembly modules;
  *              - build the process-wide module registry and reject duplicate module names;
  *              - serve non-executing modes such as section-detail printing and parser validation;
  *              - validate cross-module imports and initialize runtime storage;
@@ -64,6 +64,9 @@
 # include <type_traits>
 # include <utility>
 # include <vector>
+# if defined(__GLIBC__)
+#  include <malloc.h>
+# endif
 // macro
 # include <uwvm2/utils/macro/push_macros.h>
 # include <uwvm2/uwvm/utils/ansies/uwvm_color_push_macro.h>
@@ -101,6 +104,7 @@
 # include <uwvm2/uwvm/wasm/impl.h>
 # include <uwvm2/uwvm/runtime/impl.h>
 # include <uwvm2/uwvm/debugger/impl.h>
+# include <uwvm2/utils/security/deployer_attestation.h>
 # if defined(__unix__) || defined(__APPLE__)
 #  include <unistd.h>
 # endif
@@ -1240,6 +1244,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         return false;
     }
 
+    inline void reclaim_full_compiler_heap() noexcept
+    {
+#if defined(__GLIBC__) && defined(UWVM_RUNTIME_LLVM_JIT)
+        if(::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compiler ==
+           ::uwvm2::uwvm::runtime::runtime_mode::runtime_compiler_t::llvm_jit_only)
+        {
+            // The CLI has finished compiling its initial graph. Return unused
+            // compiler heap pages before running or launching the guests.
+            static_cast<void>(::malloc_trim(0u));
+        }
+#endif
+    }
+
     /**
      * @brief Execute preloaded start sections and the selected main entry using the full backend.
      * @details Runtime storage and imports are already initialized. Eager compilation is cached across these entries.
@@ -1281,6 +1298,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                     ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL));
                 ::fast_io::fast_terminate();
             }
+            reclaim_full_compiler_heap();
         }
         using start_section_t = ::uwvm2::parser::wasm::standard::wasm1::features::start_section_storage_t;
         // Preloaded Wasm modules are instances too: run each actual start section once, in preload order.
@@ -1389,6 +1407,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         // construction, actual parent active once, private table-view refresh,
         // then native launch. No ordinary module-start/command runs here.
         if(!runtime::full_compile_prepare_host_api()) { return completion; }
+        reclaim_full_compiler_heap();
         if(signal)
         {
             completion.prelaunch_signal_code = signal->pending_before_launch();
@@ -1917,7 +1936,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
      *          initialization and backend dispatch for executable mode.
      *
      *          High-level control flow:
-     *          1. load the executable module, local modules, and weak-symbol modules;
+     *          1. load the executable module and explicitly preloaded modules;
      *          2. construct the global `all_module` registry and reject duplicate module names;
      *          3. serve `section_details` and parser `validation` modes without initializing executable runtime state;
      *          4. reject executable mode in builds compiled without runtime backends;
@@ -1935,13 +1954,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
     {
         if(::uwvm2::uwvm::wasm::storage::execute_wasm_mode != ::uwvm2::uwvm::wasm::base::mode::debug_jit) { return true; }
         namespace mode = ::uwvm2::uwvm::runtime::runtime_mode;
-#if UWVM2_HAS_THREADED_PROFILE_HOST_API && defined(UWVM_RUNTIME_LLVM_JIT)
-        ::uwvm2::runtime::wasm_threads::threaded_profile_limits thread_limits{};
-        if(::uwvm2::uwvm::cmdline::params::details::debug_jit_control_fd>=0 &&
-           mode::global_runtime_mode==mode::runtime_mode_t::full_compile &&
-           ::uwvm2::runtime::lib::runtime_threaded_profile_policy_host_api(thread_limits)==::uwvm2::runtime::lib::threaded_policy_status::configured)
-            return true;
-#endif
 #if defined(UWVM_RUNTIME_LLVM_JIT) && defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD)
         if(mode::global_runtime_mode == mode::runtime_mode_t::full_compile &&
            mode::global_runtime_compiler == mode::runtime_compiler_t::llvm_jit_only) { return true; }
@@ -2043,14 +2055,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
     inline bool prepare_debug_control_fd_mode() noexcept
     {
         if(::uwvm2::uwvm::cmdline::params::details::debug_jit_control_fd < 0) { return true; }
-#if UWVM2_HAS_THREADED_PROFILE_HOST_API && defined(UWVM_RUNTIME_LLVM_JIT)
-        // The private interpreter exposes authenticated cohort replay, not
-        // ordinary native instruction debugging. It owns this same transport.
-        ::uwvm2::runtime::wasm_threads::threaded_profile_limits thread_limits{};
-        if(::uwvm2::runtime::lib::runtime_threaded_profile_policy_host_api(thread_limits)==::uwvm2::runtime::lib::threaded_policy_status::configured &&
-           ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_mode==::uwvm2::uwvm::runtime::runtime_mode::runtime_mode_t::full_compile)
-            return true;
-#endif
 #if ((defined(__linux__) && defined(SYS_pidfd_open) && defined(SCM_CREDENTIALS)) || \
      (defined(__APPLE__) && defined(__MACH__))) && defined(UWVM_RUNTIME_LLVM_JIT) && defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD)
         namespace mode = ::uwvm2::uwvm::runtime::runtime_mode;
@@ -2093,6 +2097,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
 #include "threaded_debug_cli.h"
     inline constexpr int run() noexcept
     {
+        // Check the requested debugger backend before permissions can change debug mode to run.
+        // An inherited debugger endpoint requests live control even in ordinary run mode.
+        if(!prepare_debug_jit_mode() || !prepare_debug_control_fd_mode() || !prepare_debug_control_handle_mode())
+        { return static_cast<int>(retval::parameter_error); }
+
 #if defined(__linux__) && defined(UWVM_RUNTIME_LLVM_JIT) && defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD) && defined(UWVM_CPP_EXCEPTIONS)
         ::uwvm2::utils::container::std_unique_ptr<production_update_cli::channel> update_channel{};
         {
@@ -2222,41 +2231,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         }
 #endif
 
-        // These are launch-policy/capability errors, not malformed Wasm.
-        // Check before either owned or mapped runtime initialization. Offline
-        // validation still works on hosts lacking the requested execution ISA.
-        if((::uwvm2::uwvm::wasm::storage::execute_wasm_mode == ::uwvm2::uwvm::wasm::base::mode::run ||
-            ::uwvm2::uwvm::wasm::storage::execute_wasm_mode == ::uwvm2::uwvm::wasm::base::mode::debug_jit)
-#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2)
-           && !::uwvm2::uwvm::imported::ros::diagnostic_only()
-#endif
-          )
-        {
-            namespace mt = ::uwvm2::extension::memtag;
-            auto const delivery{mt::selected_fault_delivery.load(::std::memory_order_relaxed)};
-            if((mt::is_asynchronous(delivery) || mt::is_hardware(delivery)) &&
-               ::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag)
-            {
-                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
-                    u8"uwvm: [error] asynchronous or hardware MTE cannot be combined with --runtime-disable-memtag");
-                return static_cast<int>(retval::parameter_error);
-            }
-            if(mt::is_hardware(delivery) && !mt::hardware_mte::supported())
-            {
-                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
-                    u8"uwvm: [error] hardware MTE requires OS-enabled checked mappings; no silent software fallback on unsupported platforms");
-                return static_cast<int>(retval::parameter_error);
-            }
-        }
-
 #if UWVM2_HAS_THREADED_PROFILE_HOST_API
         // Declared after ROS cleanup: an unexpected live exit contains the
         // process BEFORE any ROS-session destructor could retire live owners.
         threaded_signal_cli::controller signal_cli;
         threaded_history_cli thread_history_cli;
 #endif
-        if(!prepare_debug_jit_mode() || !prepare_debug_control_fd_mode() ||
-           !prepare_debug_control_handle_mode() || !prepare_debug_console_input())
+        if(!prepare_debug_console_input())
         { return static_cast<int>(::uwvm2::uwvm::run::retval::parameter_error); }
 #if ((defined(__linux__) && defined(SYS_pidfd_open) && defined(SCM_CREDENTIALS)) || \
      (defined(__APPLE__) && defined(__MACH__)) || (defined(_WIN32) && !defined(__CYGWIN__))) && \
@@ -2310,6 +2291,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         // consumes the resulting global command-line/storage state and performs the final ordered load/execute sequence.
 
         bool owned_full_prepared{};
+        [[maybe_unused]] bool reserve_restore_peer{};
 #if defined(UWVM2_HAS_THREADED_PROFILE_HOST_API) && UWVM2_HAS_THREADED_PROFILE_HOST_API
         {
             ::uwvm2::runtime::wasm_threads::threaded_profile_limits selected_thread_limits{};
@@ -2363,7 +2345,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                         u8"uwvm: [error] Cannot configure private thread history. Require full debug/full dump authority, valid control storage, and a new output path or a complete checked input archive. Prefix and retained-native checkpoints require the live private control API. No Guest was launched.");
                     return static_cast<int>(retval::parameter_error);
                 }
-                // The actual helper also rejects native DL/weak providers,
+                // The actual helper also rejects native DL providers,
                 // retains exact immutable main/preload input bytes BEFORE
                 // parsing and runs the original actual native initializer.
                 auto const prepared{prepare_owned_full_cli_source(true)};
@@ -2373,6 +2355,25 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         }
 #endif
 #if (defined(UWVM_RUNTIME_LLVM_JIT) || defined(UWVM_RUNTIME_UWVM_INTERPRETER)) && defined(UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD) && defined(UWVM_CPP_EXCEPTIONS)
+        {
+            bool const executing_mode{
+                (::uwvm2::uwvm::wasm::storage::execute_wasm_mode == ::uwvm2::uwvm::wasm::base::mode::run ||
+                 ::uwvm2::uwvm::wasm::storage::execute_wasm_mode == ::uwvm2::uwvm::wasm::base::mode::debug_jit)
+# if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2)
+                && !::uwvm2::uwvm::imported::ros::diagnostic_only()
+# endif
+            };
+            if(executing_mode)
+            {
+                if(char const* attest_err{::uwvm2::utils::security::deployer_attestation::check_required_before_load()})
+                {
+                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                        u8"uwvm: [DEPLOYER_ATTEST_001] DENIED: ",
+                        ::fast_io::mnp::code_cvt(::fast_io::mnp::os_c_str(attest_err)));
+                    return static_cast<int>(retval::parameter_error);
+                }
+            }
+        }
         if(!owned_full_prepared)
         {
         namespace runtime_mode = ::uwvm2::uwvm::runtime::runtime_mode;
@@ -2390,6 +2391,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         // cache, debugger memory capture and executable state replacement.
         if(own_single_source)
         {
+            namespace options = ::uwvm2::uwvm::cmdline::params::details;
+            bool const debugger_selected{options::debug_jit_control_fd >= 0 || options::debug_jit_control_handle != 0u ||
+                (options::update_control_fd < 0 && ::uwvm2::uwvm::wasm::storage::execute_wasm_mode == ::uwvm2::uwvm::wasm::base::mode::debug_jit)};
+# if defined(UWVM_RUNTIME_LLVM_JIT)
+            // The private WASI Threads driver has already prepared its source.
+            // A full debugger may import a checkpoint at any dump export ceiling.
+            reserve_restore_peer = debugger_selected && ::uwvm2::utils::control::debug_permissions::full_allowed();
+#  if defined(UWVM_SUPPORT_PRELOAD_DL)
+            reserve_restore_peer = reserve_restore_peer && ::uwvm2::uwvm::wasm::storage::preloaded_dl.empty();
+#  endif
+# endif
             // Debug/reserved execution and explicit portable audit retain an
             // immutable preparse image for authenticated caller source facts.
             // Auditing a denied call never selects a deployment or permission;
@@ -2399,9 +2411,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                 ::uwvm2::uwvm::cmdline::params::details::diagnostic_control_fd_exists ||
                 ::uwvm2::uwvm::cmdline::params::details::release_diagnostic_requested ||
                 ::uwvm2::uwvm::cmdline::params::details::update_control_fd >= 0 ||
-                ::uwvm2::uwvm::wasm::storage::execute_wasm_mode == ::uwvm2::uwvm::wasm::base::mode::debug_jit ||
-                ::uwvm2::uwvm::cmdline::params::details::debug_jit_control_fd >= 0 ||
-                ::uwvm2::uwvm::cmdline::params::details::debug_jit_control_handle != 0u
+                debugger_selected
 #if defined(UWVM_IMPORT_ROS2)
                 || static_cast<bool>(::uwvm2::imported::ros::portable::deployment_selection::current())
                 || ::uwvm2::imported::ros::portable::runtime_audit::runtime.enabled()
@@ -2409,8 +2419,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2)
                 || ::uwvm2::imported::ros::buffer_audit::journal.enabled()
 #endif
+                || ::uwvm2::utils::security::deployer_attestation::is_attested()
             };
-            auto const prepared{prepare_owned_full_cli_source(retain_debug_image)};
+            auto const prepared{prepare_owned_full_cli_generation(retain_debug_image, false, nullptr, reserve_restore_peer)};
             if(prepared != static_cast<int>(::uwvm2::uwvm::run::retval::ok)) { return prepared; }
             owned_full_prepared = true;
         }
@@ -2418,7 +2429,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
 #endif
         if(!owned_full_prepared)
         {
-        // Load the executable wasm module first.  Later local/weak modules may satisfy imports used by the executable.
+        // Load the executable wasm module first.  Later explicitly preloaded modules may satisfy imports used by the executable.
         if(auto const ret{::uwvm2::uwvm::run::load_exec_wasm_module()}; ret != static_cast<int>(::uwvm2::uwvm::run::retval::ok)) [[unlikely]] { return ret; }
 
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2)
@@ -2542,6 +2553,30 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
         if(!owned_full_prepared && !::uwvm2::uwvm::runtime::initializer::initialize_runtime(true))
         { return static_cast<int>(retval::check_module_error); }
 
+        if(char const* attest_err{::uwvm2::utils::security::deployer_attestation::verify_loaded_main_module(
+               reinterpret_cast<::std::byte const*>(::uwvm2::uwvm::wasm::storage::active_execute_wasm().source_cbegin()),
+               ::uwvm2::uwvm::wasm::storage::active_execute_wasm().source_size())})
+        {
+            ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                u8"uwvm: [DEPLOYER_ATTEST_002] DENIED: ",
+                ::fast_io::mnp::code_cvt(::fast_io::mnp::os_c_str(attest_err)));
+            return static_cast<int>(retval::load_main_module_error);
+        }
+        if(::uwvm2::utils::security::deployer_attestation::requires_signed_modules())
+        {
+            bool all_signed{::uwvm2::uwvm::wasm::storage::active_execute_wasm().has_verified_execution_authorization()};
+            for(auto const& lib : ::uwvm2::uwvm::wasm::storage::active_preloaded_wasm())
+            {
+                if(!lib.has_verified_execution_authorization()) { all_signed = false; break; }
+            }
+            if(!all_signed)
+            {
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                    u8"uwvm: [DEPLOYER_ATTEST_002] DENIED: signed deployer attestation requires WSEA authorization on all loaded modules");
+                return static_cast<int>(retval::load_main_module_error);
+            }
+        }
+
         // Resolve global execution knobs after runtime storage exists.  Entry resolution needs runtime function type
         // storage, and compile-thread resolution publishes the value consumed by full-translation runtime code.
         resolve_runtime_compile_threads();
@@ -2597,12 +2632,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             auto const& file{::uwvm2::uwvm::wasm::storage::active_execute_wasm()};
             using start_section = ::uwvm2::parser::wasm::standard::wasm1::features::start_section_storage_t;
             auto const& start{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<start_section>(file.wasm_module_storage.wasm_binfmt_ver1_storage.sections)};
-            // Active segments are initialized once before opening the manager.
-            // A start-section handoff has a different execution contract; reject.
-            if(start.sec_span.sec_begin != nullptr || !owned_full_prepared ||
-               !::uwvm2::uwvm::wasm::storage::preloaded_wasm.empty())
+            bool const has_start{start.sec_span.sec_begin != nullptr};
+            if(!owned_full_prepared || !::uwvm2::uwvm::wasm::storage::preloaded_wasm.empty())
             {
-                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] production update profile requires a single owned module without a start section");
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] production update profile requires a single owned module");
                 return static_cast<int>(retval::parameter_error);
             }
             update::configuration config{options::update_public_key, options::update_contract, options::update_scope};
@@ -2639,7 +2672,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                 ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] production update configuration refused: ", static_cast<unsigned>(configured));
                 return static_cast<int>(retval::parameter_error);
             }
-            if(!apply_active_segments_or_report(file.module_name)) [[unlikely]]
+            // A supported Start was consumed under the manager's cold fence,
+            // after applying its active segments. Other modules initialize here.
+            if(!has_start && !apply_active_segments_or_report(file.module_name)) [[unlikely]]
             {
                 ::uwvm2::runtime::diagnostic::crash::crash_unless_stable_exit();
                 return static_cast<int>(::uwvm2::runtime::diagnostic::crash::exit_status());
@@ -2650,6 +2685,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             if(update_debugger) { allowed_call.debug_control = update_debugger->domain(); }
             if(options::update_call_export_exists)
             {
+                auto const source{::uwvm2::uwvm::runtime::full::selected_full_source_owner_pin()};
+                if(!source || source->initialized_main_module() != ::std::addressof(found->second))
+                { return static_cast<int>(retval::parameter_error); }
+                allowed_call.source = source;
                 using external_types = ::uwvm2::parser::wasm::standard::wasm1::type::external_types;
                 auto const exports{::uwvm2::uwvm::wasm::storage::all_module_export.find(file.module_name)};
                 bool valid{};
@@ -2663,7 +2702,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                         {
                             auto const index{static_cast<::std::size_t>(ex->storage.func_idx)};
                             auto const imports{found->second.imported_function_vec_storage.size()};
-                            if(index <= UINT32_MAX && index >= imports && index - imports < found->second.local_defined_function_vec_storage.size())
+                            if(index <= UINT32_MAX && index >= imports && index - imports < found->second.local_defined_function_vec_storage.size() &&
+                               !(has_start && index == start.start_idx))
                             {
                                 auto const* type{found->second.local_defined_function_vec_storage.index_unchecked(index - imports).function_type_ptr};
                                 auto bytes{[](auto const& values, ::std::uint32_t& size) noexcept
@@ -2705,8 +2745,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             entry_config.entry_admitted = ::std::addressof(admitted);
             auto execute_entry{[&]() noexcept
             {
-                runtime::full_compile_and_run_main_module(file.module_name, entry_config);
-                if(runtime::guest_exit::last.requested) { entry_code = static_cast<int>(runtime::guest_exit::last.code & 255u); }
+                // A pure reactor can select its already-consumed initializer as
+                // the default entry. A distinct exported command runs once.
+                if(!(has_start && entry_config.entry_function_index == start.start_idx))
+                {
+                    runtime::full_compile_and_run_main_module(file.module_name, entry_config);
+                    if(runtime::guest_exit::last.requested) { entry_code = static_cast<int>(runtime::guest_exit::last.code & 255u); }
+                }
                 finished.store(true, ::std::memory_order_release);
             }};
             ::fast_io::native_thread worker{}, debugger_worker{};
@@ -2726,7 +2771,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             // actually acquired its root lease. An OS thread existing is not an ACK.
             while(!admitted.load(::std::memory_order_acquire) && !finished.load(::std::memory_order_acquire))
             { ::std::this_thread::yield(); }
-            auto const outcome{update_channel->serve(finished, ::std::addressof(found->second), allowed_call)};
+            auto const outcome{update_channel->serve(finished, allowed_call)};
             if(outcome == 75)
             {
                 // Process containment, not ABORT: retain the fence until exit.
@@ -2755,13 +2800,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
 #endif
 
 
-#if UWVM2_HAS_THREADED_PROFILE_HOST_API && defined(UWVM_RUNTIME_LLVM_JIT)
+#if UWVM2_HAS_THREADED_PROFILE_HOST_API && defined(UWVM_RUNTIME_LLVM_JIT) && defined(SYS_pidfd_open) && defined(SCM_CREDENTIALS)
         if(debug_channel)
         {
             ::uwvm2::runtime::wasm_threads::threaded_profile_limits limits{};
             if(::uwvm2::runtime::lib::runtime_threaded_profile_policy_host_api(limits)==::uwvm2::runtime::lib::threaded_policy_status::configured)
             {
-                threaded_debug_cli control{thread_history_cli};
+                threaded_debug_cli control{thread_history_cli, *debug_channel};
                 if(!control.launch()){control.detach();return static_cast<int>(retval::parameter_error);}
                 debug_channel->serve_private_threads(control);
                 auto const outcome=control.result();
@@ -2813,7 +2858,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                     // producer and guest OS retirement in the previous scope.
                     // The normal source factory reparses the original configured
                     // inputs and recreates memories/globals/tables/WASI state.
-                    auto const prepared{prepare_owned_full_cli_source(true, true)};
+                    auto const prepared{prepare_owned_full_cli_generation(true, true, nullptr, reserve_restore_peer)};
                     if(prepared != static_cast<int>(retval::ok)) { return prepared; }
                     runtime_entry = resolve_runtime_entry_invocation(::uwvm2::uwvm::wasm::storage::active_execute_wasm().module_name);
                     restart.pending = false;
@@ -3154,7 +3199,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                         // physically joined guest owner and GC execution wrapper.
                         // Only fixed input DATA and the original channel survive.
                         dev_rebuild_input input{::std::move(rebuild.path), ::std::move(rebuild.image), rebuild.module_index};
-                        auto const prepared{prepare_owned_full_cli_source(true, true, ::std::addressof(input))};
+                        auto const prepared{prepare_owned_full_cli_generation(true, true, ::std::addressof(input), reserve_restore_peer)};
                         if(prepared != static_cast<int>(retval::ok))
                         {
                             static_cast<void>(debug_channel->notify_rebuild_result(false));

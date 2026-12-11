@@ -12,6 +12,15 @@ extern "C++"
         struct preparation_result
         {::uwvm2::utils::container::std_unique_ptr<ThreadedLlvmChild> child;preparation_status status{preparation_status::invalid_world};};
     private:
+        friend class runtime_threaded_profile_bridge;
+        struct prepared_object;
+        // Only this group's compiler pthread can inspect or replace the object.
+        // Its prepaid storage is independent of every guest's execution quota.
+        struct object_cache
+        {
+            ::std::size_t limit{};
+            ::uwvm2::utils::container::std_unique_ptr<prepared_object> object;
+        };
         using world_type=::uwvm2::uwvm::runtime::initializer::ThreadedChildWorld;
         using module_type=::uwvm2::uwvm::runtime::storage::wasm_module_storage_t;
         using memory_type=::uwvm2::object::memory::linear::native_memory_t;
@@ -19,8 +28,16 @@ extern "C++"
         using local_type=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::local_func_storage_t;
         using target_type=::uwvm2::uwvm::runtime::storage::llvm_jit_raw_call_target_t;
         using native_bridge=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details::threaded_native_bridge;
+        struct native_lowering_attempt
+        {
+            bool allow_shared_scalars{true};
+            bool shared_scalars{},polls{},relocated{};
+        };
         struct entries { ::uwvm2::utils::container::std_string typed_name,raw_name;::std::uintptr_t typed{},raw{}; };
         struct external { ::uwvm2::utils::container::std_string name;::std::uintptr_t address{}; };
+        static constexpr ::std::size_t native_arena_granule{65536u};
+        static constexpr ::std::size_t maximum_object_sections{4096u};
+        static constexpr ::std::size_t maximum_object_symbols{262144u};
         // Strong world/source precedes every borrowed object and executable.
         world_type::owner world_;
         ::uwvm2::utils::container::std_unique_ptr<::uwvm2::runtime::wasm_threads::code_debug_image> debug_;
@@ -51,13 +68,47 @@ extern "C++"
         ::uwvm2::utils::container::std_unique_ptr<details::pending_llvm_jit_code_ranges> ranges_{};
         ::std::atomic_flag running_=ATOMIC_FLAG_INIT;
         bool bound_tables_{},ever_entered_{},reference_dispatch_{};
-        struct execution final
+        // The generated poll only reads this native layout. All fields except
+        // the stop byte itself belong exclusively to the active worker.
+        struct native_poll_state
         {
-            ThreadedLlvmChild* child{};lease_type* lease{};
-            ::std::size_t function{SIZE_MAX},depth{};
-            bool rejected{},fp_active{},cross_module{};
+            ThreadedLlvmChild* child{};
+            ::std::size_t function{SIZE_MAX};
+            unsigned char const* stop_byte{};
+            unsigned char rejected{};
+            bool const* access_checks{};
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+            ThreadedLlvmChild const* authenticated_ros_child{};
+            ::std::uintptr_t authenticated_ros_owner{};
+#endif
+            ::uwvm2::utils::mutex::rwlock_t* scalar_gate{};
+        };
+        static_assert(::std::is_standard_layout_v<native_poll_state>);
+        struct execution final : native_poll_state
+        {
+            lease_type* const lease;
+            ::uwvm2::utils::thread::stop_token const cancellation;
+            ::std::size_t depth{};
+            bool fp_active{},cross_module{};
+
+            execution(ThreadedLlvmChild& owner,lease_type& worker) noexcept :
+                lease{::std::addressof(worker)},cancellation{worker.cancellation()}
+            {
+                child=::std::addressof(owner);
+                stop_byte=cancellation.native_stop_byte();
+                access_checks=::std::addressof(::uwvm2::extension::memtag::access_checks_enabled);
+            }
         };
         inline static thread_local execution* active_{};
+        [[nodiscard]] static native_poll_state const* current_poll_state() noexcept
+        {
+            // run_entry pins this execution and lease on this native thread
+            // until every synchronous native frame (including imports) returns.
+            // A missing scope or stop byte always takes the checked host path.
+            alignas(::std::atomic_ref<unsigned char>::required_alignment) static unsigned char const always_slow{1u};
+            static constexpr native_poll_state unavailable{.stop_byte=&always_slow,.rejected=1u};
+            return active_ && active_->stop_byte ? static_cast<native_poll_state const*>(active_) : &unavailable;
+        }
         explicit ThreadedLlvmChild(world_type::owner world):world_{::std::move(world)}{}
         ThreadedLlvmChild(ThreadedLlvmChild const&)=delete;
         ThreadedLlvmChild& operator=(ThreadedLlvmChild const&)=delete;
@@ -127,8 +178,10 @@ extern "C++"
             e->rejected=true;
             e->lease->request_trap(kind,e->child->module_index_,e->function,UINT64_MAX,recorded_fault);
         }
+        [[nodiscard]] static bool stopped(execution const& e) noexcept
+        {return e.rejected||e.cancellation.stop_requested();}
         [[nodiscard]] static bool stopped() noexcept
-        {return active_==nullptr||active_->rejected||active_->lease->cancellation().stop_requested();}
+        {auto const* e=active_;return e==nullptr||stopped(*e);}
         [[nodiscard]] static ::std::uintptr_t poll(::std::size_t function) noexcept
         {
             if(active_!=nullptr)
@@ -199,18 +252,17 @@ extern "C++"
             // source-line claim is manufactured from optimized LLVM blocks.
             return poll(function);
         }
-        // These alternate control targets are selected by the cold compiler.
-        // The default profile retains its original poll/entry machine code and
-        // performs no per-block inspection of the instruction-control option.
-        [[nodiscard]] static ::std::uintptr_t instruction_control_poll(::std::size_t function) noexcept
+        // The cold compiler selects these targets for cancellation-only
+        // boundary polls. Entry also accounts for the native call depth.
+        [[nodiscard]] static ::std::uintptr_t cancellation_poll(::std::size_t function) noexcept
         {if(active_!=nullptr)active_->function=function;return stopped()?1u:0u;}
-        [[nodiscard]] static ::std::uintptr_t instruction_control_enter(::std::size_t function) noexcept
+        [[nodiscard]] static ::std::uintptr_t cancellation_enter(::std::size_t function) noexcept
         {
             if(active_==nullptr)return 1u;
             active_->function=function;++active_->depth;
             if(active_->depth>active_->child->call_limit_)
                 fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));
-            return instruction_control_poll(function);
+            return cancellation_poll(function);
         }
         static void leave() noexcept
         {if(active_==nullptr)return;if(active_->depth==0u)fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));else --active_->depth;}
@@ -219,25 +271,62 @@ extern "C++"
             ::std::uint64_t,::std::size_t,::std::uintptr_t,::std::uintptr_t) noexcept
         {fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::memory_out_of_bounds));}
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
-        // The private compiler has exactly one Wasm module, indexed zero. Its
-        // generated provenance token is therefore 2, independently of the
-        // source module's global registry index. Host authority is still derived
-        // by observed_caller from the real ChildLease/admission, never this token.
+        // run_entry installs this stack execution only in the authenticated
+        // worker's TLS. Its lease and the private module graph live through
+        // return. A different active child must authenticate its own identity.
+        [[nodiscard,gnu::noinline]] static bool check_ros_owner(execution& e,::std::uintptr_t owner) noexcept
+        {
+            if(e.child==nullptr||e.lease==nullptr)return false;
+            auto const& child{*e.child};
+            if(owner != (child.module_index_+1u)*2u ||
+               !e.lease->owns_current_native_thread() ||
+               ::std::addressof(e.lease->world()) != child.world_.get() ||
+               child.module_index_ >= child.world_->module_count() ||
+               ::std::addressof(e.lease->admission()) != ::std::addressof(child.world_->admission()))
+            {fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));return false;}
+            e.authenticated_ros_child = e.child;
+            e.authenticated_ros_owner = owner;
+            return true;
+        }
+        [[nodiscard]] static bool valid_ros_provenance(execution& e,::std::uintptr_t token) noexcept
+        {
+            auto const owner=token & ~::std::uintptr_t{1u};
+            // The worker lease is immutable. The module pointer can change at
+            // an import or reference call, so match BOTH parts of the last
+            // authenticated identity on every use. Zero is never a valid owner.
+            if(owner!=0u && owner==e.authenticated_ros_owner && e.child==e.authenticated_ros_child)return true;
+            return check_ros_owner(e,owner);
+        }
         [[nodiscard]] static bool accepts_ros_provenance(::std::uintptr_t token) noexcept
         {
             auto* const e=active_;
-            if(e==nullptr||e->child==nullptr||e->lease==nullptr)return false;
-            if((token&~::std::uintptr_t{1u})!=(e->child->module_index_+1u)*2u||!e->lease->owns_current_native_thread()||
-               ::std::addressof(e->lease->world())!=e->child->world_.get()||
-               e->child->module_index_>=e->child->world_->module_count()||
-               ::std::addressof(e->lease->admission())!=::std::addressof(e->child->world_->admission()))
-            {fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));return false;}
-            return !stopped();
+            return e!=nullptr&&valid_ros_provenance(*e,token)&&!stopped(*e);
         }
         [[nodiscard]] static ::std::uintptr_t seed_ros_provenance(::std::uintptr_t own_module) noexcept
         {return accepts_ros_provenance(own_module)?((active_->child->module_index_+1u)*2u | static_cast<::std::uintptr_t>(active_->cross_module)):0u;}
         static void publish_ros_provenance(::std::uintptr_t token) noexcept
         {(void)accepts_ros_provenance(token);}
+        [[nodiscard]] static ::std::uintptr_t ros_cancellation_poll(::std::size_t function,::std::uintptr_t token) noexcept
+        {
+            auto* const e=active_;
+            if(e==nullptr)return 1u;
+            bool const valid=valid_ros_provenance(*e,token);
+            // Preserve the prior fault location if authentication rejects the
+            // token, then publish this boundary and observe live cancellation.
+            e->function=function;
+            return !valid||stopped(*e);
+        }
+        template<auto Control>
+        [[nodiscard]] static ::std::uintptr_t ros_control_probe(::std::size_t function,::std::uintptr_t token) noexcept
+        {
+            publish_ros_provenance(token);
+            return Control(function);
+        }
+        static void ros_control_leave(::std::uintptr_t token) noexcept
+        {
+            publish_ros_provenance(token);
+            leave();
+        }
 #endif
         [[nodiscard]] static memory_type* actual_memory(::std::uintptr_t address) noexcept
         {
@@ -266,6 +355,7 @@ extern "C++"
                 if(!layout.valid || layout.parameter_bytes!=param_bytes || layout.result_bytes!=result_bytes)
                 {fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));return;}
                 auto* const caller=e->child;auto const previous_function=e->function;auto const previous_crossing=e->cross_module;
+                ::uwvm2::extension::memtag::scoped_access_checks tag_checks{callee->module_->effective_module_checks_tags()};
                 e->child=callee;e->cross_module=previous_crossing || caller!=callee;
                 using entry=void(UWVM2_RUNTIME_LLVM_JIT_RAW_ENTRY_PTR_ABI*)(::std::uintptr_t,::std::uintptr_t,::std::size_t,::std::uintptr_t,::std::size_t);
                 auto raw=reinterpret_cast<entry>(callee->entries_[target_function-callee->imports_].raw);
@@ -302,7 +392,7 @@ extern "C++"
             using result=::uwvm2::extension::memtag::access_result;
             if(!memory64(memory)&&pointer>UINT32_MAX)
                 return result{.error=::uwvm2::extension::memtag::access_error::out_of_bounds};
-            if(memory.memtag_shadow.enabled())return memory_geometry(memory,[&]<typename Address,bool Shared>() noexcept
+            if(memory.memtag_shadow.ignored_bits())return memory_geometry(memory,[&]<typename Address,bool Shared>() noexcept
             {return ::uwvm2::runtime::memtag::with_guest_access<Address,Shared>(memory,static_cast<Address>(pointer),offset,bytes,function);});
             return ::uwvm2::runtime::memtag::details::with_snapshot(memory,[&](::std::span<::std::byte> data) noexcept
             {
@@ -331,7 +421,7 @@ extern "C++"
             {e->rejected=true;e->lease->report_memory_failure(static_cast<::std::uint32_t>(why),tainted,e->child->module_index_,e->function,UINT64_MAX);};
             if(!e->lease->full_source_reset_required()){record_failure(phase::invalid,false);return UINT64_MAX;}
             auto const cap=e->child->world_->memory_growth_limit(*memory,original_maximum);
-            if(delta>SIZE_MAX||!e->child->world_->charge_memory_growth(*memory,delta))return UINT64_MAX;
+            if(delta>SIZE_MAX||!e->child->world_->charge_memory_growth(*memory,delta,cap))return UINT64_MAX;
             auto const result=memory->grow_threaded_profile(static_cast<::std::size_t>(delta),cap,e->lease->cancellation());
             e->child->last_grow_=result;
             switch(result.status)
@@ -362,23 +452,27 @@ extern "C++"
         [[nodiscard]] static ::std::int64_t memory_size64(::std::uintptr_t owner) noexcept
         {auto* memory=actual_memory(owner);return memory&&!stopped()?static_cast<::std::int64_t>(memory->get_page_size()):0;}
 #include "uwvm_runtime_threaded_llvm_exception.h"
+#include "uwvm_runtime_threaded_llvm_shared_scalar_ir.h"
 #include "uwvm_runtime_threaded_llvm_memtag.h"
 #include "uwvm_runtime_threaded_llvm_linear_memory.h"
 #include "uwvm_runtime_threaded_llvm_control.h"
+#include "uwvm_runtime_threaded_llvm_shared_scalar.h"
+#include "uwvm_runtime_threaded_llvm_scalar_region.h"
 #include "uwvm_runtime_threaded_llvm_memory.h"
 #include "uwvm_runtime_threaded_llvm_stack.h"
 #include "uwvm_runtime_threaded_llvm_factory.h"
-    public:
-        // Only the actual Group-owned dedicated compiler pthread may compile.
-        // No synchronous Guest-stack fallback and no externally set ready bit.
-        [[nodiscard]] static preparation_result prepare(world_type::owner world,
+        [[nodiscard]] static preparation_result prepare_graph(world_type::owner const& world,
             ::uwvm2::runtime::wasm_threads::ThreadedGroup::CompilerLease const& compiler,
-            ::std::size_t backend_storage_budget) noexcept
+            ::std::size_t backend_storage_budget, ::uwvm2::runtime::wasm_threads::threaded_llvm_limits const& llvm_limits,
+            native_lowering_attempt* lowering,object_cache* cache=nullptr) noexcept
         {
-            auto result=build(world,compiler,backend_storage_budget,0u);
+            if(!world)return {{},preparation_status::invalid_world};
+            auto const& limits=world->admission().limits();
+            if(!llvm_limits.valid(limits.max_child_code_bytes))return {{},preparation_status::invalid_world};
+            auto result=build(world,compiler,backend_storage_budget,limits.max_child_code_bytes,0u,llvm_limits,lowering,cache);
             if(!result.child)return result;
             auto& root=*result.child;
-            auto const& limits=world->admission().limits();
+            bool const diagnose=!lowering || !lowering->relocated || ::uwvm2::uwvm::io::show_verbose;
             try
             {
                 root.peers_.reserve(world->module_count()-1u);
@@ -386,11 +480,16 @@ extern "C++"
                 for(::std::size_t m{1u};m<world->module_count();++m)
                 {
                     if(storage>=backend_storage_budget)return {{},preparation_status::budget};
-                    auto next=build(world,compiler,backend_storage_budget-storage,m);
+                    auto next=build(world,compiler,backend_storage_budget-storage,limits.max_child_code_bytes-code,m,llvm_limits,lowering);
                     if(!next.child)return next;
                     auto& peer=*next.child;
                     if(peer.native_bytes_>limits.max_child_code_bytes-code || peer.storage_bytes_>backend_storage_budget-storage)
+                    {
+                        if(diagnose)::fast_io::perrln("uwvm: [error] WASI Threads LLVM module ",m," requires ",peer.native_bytes_,
+                            " code bytes and ",peer.storage_bytes_," storage bytes, remaining ",limits.max_child_code_bytes-code,
+                            " code bytes and ",backend_storage_budget-storage," storage bytes");
                         return {{},preparation_status::budget};
+                    }
                     storage+=peer.storage_bytes_;code+=peer.native_bytes_;peer.graph_=&root;
                     root.maximum_fixed_frame_=(::std::max)(root.maximum_fixed_frame_,peer.maximum_fixed_frame_);
                     root.peers_.push_back(::std::move(next.child));
@@ -402,7 +501,11 @@ extern "C++"
                     auto const frame=root.maximum_fixed_frame_+native_call_push;
                     if(frame>SIZE_MAX/(root.call_limit_+1u))return {{},preparation_status::budget};
                     root.guest_fixed_stack_charge_=frame*(root.call_limit_+1u);
-                    if(root.guest_fixed_stack_charge_>root.guest_native_stack_usable_bytes_)return {{},preparation_status::budget};
+                    if(root.guest_fixed_stack_charge_>root.guest_native_stack_usable_bytes_)
+                    {
+                        if(diagnose)root.report_native_stack_budget("module graph");
+                        return {{},preparation_status::budget};
+                    }
                     auto const registry=root.peers_.capacity()*sizeof(::uwvm2::utils::container::std_unique_ptr<ThreadedLlvmChild>);
                     if(registry>backend_storage_budget-storage)return {{},preparation_status::budget};
                     storage+=registry;
@@ -422,7 +525,8 @@ extern "C++"
                             root.debug_->cfi_.insert(root.debug_->cfi_.end(),peer->debug_->cfi_.begin(),peer->debug_->cfi_.end());
                         }
                         auto const after=root.debug_->allocated_bytes();
-                        if(after<before || after-before>backend_storage_budget-storage)return {{},preparation_status::budget};
+                        if(after<before)return {{},preparation_status::invalid_world};
+                        if(after-before>backend_storage_budget-storage)return {{},preparation_status::budget};
                         storage+=after-before;
                     }
                 }
@@ -430,6 +534,41 @@ extern "C++"
                 return result;
             }
             catch(::std::bad_alloc const&){return {{},preparation_status::budget};}
+        }
+    public:
+        // Only the group-owned compiler worker prepares this unpublished graph.
+        [[nodiscard]] static preparation_result prepare(world_type::owner world,
+            ::uwvm2::runtime::wasm_threads::ThreadedGroup::CompilerLease const& compiler,
+            ::std::size_t backend_storage_budget,::uwvm2::runtime::wasm_threads::threaded_llvm_limits const& llvm_limits,
+            object_cache* cache=nullptr) noexcept
+        {
+            native_lowering_attempt lowering{};
+            auto result=prepare_graph(world,compiler,backend_storage_budget,llvm_limits,&lowering,cache);
+            if(!result.child && lowering.relocated && !compiler.cancellation().stop_requested())
+            {
+                // Symbol counts, native frames and relocation charges can differ.
+                // Requalify the original absolute-address emission under the same limits.
+                if(::uwvm2::uwvm::io::show_verbose)
+                    ::fast_io::perrln("uwvm: [verbose] WASI Threads LLVM group object fallback status=",static_cast<unsigned>(result.status));
+                lowering={};
+                result=prepare_graph(world,compiler,backend_storage_budget,llvm_limits,&lowering);
+            }
+            auto retryable=[&]() noexcept
+            {
+                return (result.status==preparation_status::budget||result.status==preparation_status::native_failure||
+                        result.status==preparation_status::unsupported_bridge)&&!compiler.cancellation().stop_requested();
+            };
+            // An optional transformation can exceed the combined graph's code,
+            // frame or binding budget. Requalify the original scalar calls with
+            // native polls first. Each unpublished graph uses the same limits
+            // and repeats the complete owner, bridge, stack and cycle proofs.
+            if(lowering.shared_scalars&&retryable())
+            {
+                lowering={.allow_shared_scalars=false};
+                result=prepare_graph(world,compiler,backend_storage_budget,llvm_limits,&lowering);
+            }
+            if(lowering.polls&&retryable())return prepare_graph(world,compiler,backend_storage_budget,llvm_limits,nullptr);
+            return result;
         }
         // Cold actual-active-segment rebind. No compiler/type-walk/allocation,
         // no ordinary compact-view update and no second engine. Root owns the
@@ -493,10 +632,12 @@ extern "C++"
             ::uwvm2::runtime::memtag::deferred::entry_scope memtag_delivery{};
             if(!memtag_delivery.enter()) { return run_status::rejected; }
             ever_entered_=true;
-            if(lease.cancellation().stop_requested())return run_status::group_stopped;
-            execution e{this,::std::addressof(lease)};active_=::std::addressof(e);
-            struct reset_active{~reset_active(){active_=nullptr;}} reset_scope;
-            ::uwvm2::runtime::wasm_threads::execution_scope waits{lease.waits(),lease.cancellation(),lease.debug_wait_attachment()};
+            execution e{*this,lease};
+            if(e.cancellation.stop_requested())return run_status::group_stopped;
+            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{module_->effective_module_checks_tags()};
+            active_=::std::addressof(e);
+            struct reset_active{~reset_active(){leave_scalar_region();active_=nullptr;}} reset_scope;
+            ::uwvm2::runtime::wasm_threads::execution_scope waits{lease.waits(),e.cancellation,lease.debug_wait_attachment()};
             details::scoped_llvm_wasm_fp_environment guest_fp{e.fp_active};
             if(!guest_fp.ready()){fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));return run_status::rejected;}
             using entry=void(UWVM2_RUNTIME_LLVM_JIT_RAW_ENTRY_PTR_ABI*)(::std::uintptr_t,::std::uintptr_t,::std::size_t,::std::uintptr_t,::std::size_t);
@@ -505,10 +646,10 @@ extern "C++"
                 reinterpret_cast<::std::uintptr_t>(params.data()),params.size());
             memtag_delivery.finish();
             if(e.depth!=0u){fail(static_cast<::std::uint32_t>(llvm_jit_trap_kind::runtime_invariant_failure));return run_status::rejected;}
-            if(!e.rejected&&!lease.cancellation().stop_requested()&&eh_pending_!=0u)
+            if(!e.rejected&&!e.cancellation.stop_requested()&&eh_pending_!=0u)
             {exception_failure(eh_failure::uncaught);return run_status::rejected;}
             if(e.rejected)return run_status::rejected;
-            return lease.cancellation().stop_requested()?run_status::group_stopped:run_status::completed;
+            return e.cancellation.stop_requested()?run_status::group_stopped:run_status::completed;
         }
         [[nodiscard]] run_status run(lease_type& lease,::std::uint32_t tid,::std::uint32_t argument) noexcept
         {

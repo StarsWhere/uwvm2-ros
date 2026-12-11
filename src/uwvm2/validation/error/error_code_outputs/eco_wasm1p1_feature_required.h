@@ -80,99 +80,115 @@ constexpr auto get_wasm1p1_feature_name{[]<::std::integral char_type2>(::uwvm2::
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-relaxed-simd"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-relaxed-simd"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-relaxed-simd"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-relaxed-simd"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-relaxed-simd"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.relaxed-simd on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.relaxed-simd on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.relaxed-simd on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.relaxed-simd on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.relaxed-simd on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-multi-memory"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-multi-memory"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-multi-memory"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-multi-memory"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-multi-memory"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.multi-memory on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.multi-memory on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.multi-memory on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.multi-memory on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.multi-memory on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"memtag-extension (remove --wasm-feature-disable-memtag-extension)"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"memtag-extension (remove --wasm-feature-disable-memtag-extension)"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"memtag-extension (remove --wasm-feature-disable-memtag-extension)"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"memtag-extension (remove --wasm-feature-disable-memtag-extension)"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"memtag-extension (remove --wasm-feature-disable-memtag-extension)"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.memtag on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.memtag on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.memtag on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.memtag on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.memtag on"}; }
+                                                }
+                                                case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::adm_extension:
+                                                {
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.adm on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.adm on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.adm on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.adm on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.adm on"}; }
+                                                }
+                                                case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::custom_page_sizes:
+                                                {
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.custom-page-sizes on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.custom-page-sizes on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.custom-page-sizes on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.custom-page-sizes on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.custom-page-sizes on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-threads"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-threads"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-threads"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-threads"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-threads"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.threads on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.threads on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.threads on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.threads on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.threads on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-tail-call"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-tail-call"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-tail-call"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-tail-call"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-tail-call"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.tail-call on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.tail-call on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.tail-call on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.tail-call on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.tail-call on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-memory64"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-memory64"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-memory64"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-memory64"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-memory64"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.memory64 on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.memory64 on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.memory64 on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.memory64 on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.memory64 on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-table64"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-table64"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-table64"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-table64"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-table64"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.table64 on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.table64 on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.table64 on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.table64 on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.table64 on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-function-references"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-function-references"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-function-references"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-function-references"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-function-references"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.function-references on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.function-references on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.function-references on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.function-references on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.function-references on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-exceptions"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-exceptions"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-exceptions"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-exceptions"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-exceptions"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.exceptions on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.exceptions on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.exceptions on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.exceptions on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.exceptions on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-gc"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-gc"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-gc"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-gc"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-gc"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.gc on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.gc on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.gc on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.gc on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.gc on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-extended-const"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-extended-const"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-extended-const"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-extended-const"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-extended-const"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.extended-const on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.extended-const on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.extended-const on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.extended-const on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.extended-const on"}; }
                                                 }
                                                 case ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer:
                                                 {
-                                                    if constexpr(::std::same_as<char_type2, char>) { return {"--wasm-feature-enable-table-initializer"}; }
-                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"--wasm-feature-enable-table-initializer"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"--wasm-feature-enable-table-initializer"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"--wasm-feature-enable-table-initializer"}; }
-                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"--wasm-feature-enable-table-initializer"}; }
+                                                    if constexpr(::std::same_as<char_type2, char>) { return {"parser.table-initializer on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, wchar_t>) { return {L"parser.table-initializer on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char8_t>) { return {u8"parser.table-initializer on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char16_t>) { return {u"parser.table-initializer on"}; }
+                                                    else if constexpr(::std::same_as<char_type2, char32_t>) { return {U"parser.table-initializer on"}; }
                                                 }
                                                 [[unlikely]] default:
                                                 {
@@ -331,6 +347,11 @@ constexpr auto get_wasm1p1_subject_name{[]<::std::integral char_type2>(::uwvm2::
                                             }
                                         }};
 
+auto const feature_kind{wfr.feature};
+using wasm_feature_kind = ::uwvm2::parser::wasm::base::wasm1p1_feature_kind;
+bool const linear_memory_extension{feature_kind == wasm_feature_kind::memtag_extension ||
+    feature_kind == wasm_feature_kind::adm_extension || feature_kind == wasm_feature_kind::custom_page_sizes};
+
 if constexpr(::std::same_as<char_type, char>)
 {
 #if defined(_WIN32) && (_WIN32_WINNT < 0x0A00 || defined(_WIN32_WINDOWS))
@@ -349,7 +370,7 @@ if constexpr(::std::same_as<char_type, char>)
                                                              UWVM_WIN32_TEXTATTR_WHITE,
                                                              "(offset=",
                                                              ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                             ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, ") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, ") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? ") WebAssembly 3.0 " : ") WebAssembly 1.1 "))),
+                                                             ::fast_io::mnp::cond(linear_memory_extension, ") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, ") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? ") WebAssembly 3.0 " : ") WebAssembly 1.1 "))),
                                                              UWVM_WIN32_TEXTATTR_CYAN,
                                                              get_wasm1p1_subject_name.template operator()<char>(wfr.subject),
                                                              UWVM_WIN32_TEXTATTR_WHITE,
@@ -375,7 +396,7 @@ if constexpr(::std::same_as<char_type, char>)
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_WHITE),
                                                      "(offset=",
                                                      ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                     ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, ") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, ") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? ") WebAssembly 3.0 " : ") WebAssembly 1.1 "))),
+                                                     ::fast_io::mnp::cond(linear_memory_extension, ") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, ") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? ") WebAssembly 3.0 " : ") WebAssembly 1.1 "))),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_CYAN),
                                                      get_wasm1p1_subject_name.template operator()<char>(wfr.subject),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_WHITE),
@@ -409,7 +430,7 @@ else if constexpr(::std::same_as<char_type, wchar_t>)
                                                              UWVM_WIN32_TEXTATTR_WHITE,
                                                              L"(offset=",
                                                              ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                             ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, L") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, L") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? L") WebAssembly 3.0 " : L") WebAssembly 1.1 "))),
+                                                             ::fast_io::mnp::cond(linear_memory_extension, L") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, L") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? L") WebAssembly 3.0 " : L") WebAssembly 1.1 "))),
                                                              UWVM_WIN32_TEXTATTR_CYAN,
                                                              get_wasm1p1_subject_name.template operator()<wchar_t>(wfr.subject),
                                                              UWVM_WIN32_TEXTATTR_WHITE,
@@ -435,7 +456,7 @@ else if constexpr(::std::same_as<char_type, wchar_t>)
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_W_WHITE),
                                                      L"(offset=",
                                                      ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                     ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, L") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, L") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? L") WebAssembly 3.0 " : L") WebAssembly 1.1 "))),
+                                                     ::fast_io::mnp::cond(linear_memory_extension, L") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, L") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? L") WebAssembly 3.0 " : L") WebAssembly 1.1 "))),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_W_CYAN),
                                                      get_wasm1p1_subject_name.template operator()<wchar_t>(wfr.subject),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_W_WHITE),
@@ -469,7 +490,7 @@ else if constexpr(::std::same_as<char_type, char8_t>)
                                                              UWVM_WIN32_TEXTATTR_WHITE,
                                                              u8"(offset=",
                                                              ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                             ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, u8") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, u8") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? u8") WebAssembly 3.0 " : u8") WebAssembly 1.1 "))),
+                                                             ::fast_io::mnp::cond(linear_memory_extension, u8") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, u8") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? u8") WebAssembly 3.0 " : u8") WebAssembly 1.1 "))),
                                                              UWVM_WIN32_TEXTATTR_CYAN,
                                                              get_wasm1p1_subject_name.template operator()<char8_t>(wfr.subject),
                                                              UWVM_WIN32_TEXTATTR_WHITE,
@@ -495,7 +516,7 @@ else if constexpr(::std::same_as<char_type, char8_t>)
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U8_WHITE),
                                                      u8"(offset=",
                                                      ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                     ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, u8") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, u8") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? u8") WebAssembly 3.0 " : u8") WebAssembly 1.1 "))),
+                                                     ::fast_io::mnp::cond(linear_memory_extension, u8") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, u8") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? u8") WebAssembly 3.0 " : u8") WebAssembly 1.1 "))),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U8_CYAN),
                                                      get_wasm1p1_subject_name.template operator()<char8_t>(wfr.subject),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U8_WHITE),
@@ -529,7 +550,7 @@ else if constexpr(::std::same_as<char_type, char16_t>)
                                                              UWVM_WIN32_TEXTATTR_WHITE,
                                                              u"(offset=",
                                                              ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                             ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, u") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, u") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? u") WebAssembly 3.0 " : u") WebAssembly 1.1 "))),
+                                                             ::fast_io::mnp::cond(linear_memory_extension, u") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, u") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? u") WebAssembly 3.0 " : u") WebAssembly 1.1 "))),
                                                              UWVM_WIN32_TEXTATTR_CYAN,
                                                              get_wasm1p1_subject_name.template operator()<char16_t>(wfr.subject),
                                                              UWVM_WIN32_TEXTATTR_WHITE,
@@ -555,7 +576,7 @@ else if constexpr(::std::same_as<char_type, char16_t>)
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U16_WHITE),
                                                      u"(offset=",
                                                      ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                     ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, u") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, u") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? u") WebAssembly 3.0 " : u") WebAssembly 1.1 "))),
+                                                     ::fast_io::mnp::cond(linear_memory_extension, u") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, u") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? u") WebAssembly 3.0 " : u") WebAssembly 1.1 "))),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U16_CYAN),
                                                      get_wasm1p1_subject_name.template operator()<char16_t>(wfr.subject),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U16_WHITE),
@@ -589,7 +610,7 @@ else if constexpr(::std::same_as<char_type, char32_t>)
                                                              UWVM_WIN32_TEXTATTR_WHITE,
                                                              U"(offset=",
                                                              ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                             ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, U") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, U") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? U") WebAssembly 3.0 " : U") WebAssembly 1.1 "))),
+                                                             ::fast_io::mnp::cond(linear_memory_extension, U") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, U") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? U") WebAssembly 3.0 " : U") WebAssembly 1.1 "))),
                                                              UWVM_WIN32_TEXTATTR_CYAN,
                                                              get_wasm1p1_subject_name.template operator()<char32_t>(wfr.subject),
                                                              UWVM_WIN32_TEXTATTR_WHITE,
@@ -615,7 +636,7 @@ else if constexpr(::std::same_as<char_type, char32_t>)
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U32_WHITE),
                                                      U"(offset=",
                                                      ::fast_io::mnp::addrvw(errout.err.err_curr - errout.module_begin),
-                                                     ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memtag_extension, U") nonstandard WasmMTE extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, U") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? U") WebAssembly 3.0 " : U") WebAssembly 1.1 "))),
+                                                     ::fast_io::mnp::cond(linear_memory_extension, U") WebAssembly linear-memory extension ", ::fast_io::mnp::cond(wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::threads, U") WebAssembly threads ", ((wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::relaxed_simd || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::multi_memory || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::tail_call || (wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::memory64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table64 || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::function_references || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::exceptions || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::gc || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::extended_const || wfr.feature == ::uwvm2::parser::wasm::base::wasm1p1_feature_kind::table_initializer)) ? U") WebAssembly 3.0 " : U") WebAssembly 1.1 "))),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U32_CYAN),
                                                      get_wasm1p1_subject_name.template operator()<char32_t>(wfr.subject),
                                                      ::fast_io::mnp::cond(enable_ansi, UWVM_AES_U32_WHITE),

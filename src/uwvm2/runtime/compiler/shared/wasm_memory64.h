@@ -12,6 +12,7 @@
 # include <limits>
 # include <memory>
 # include <uwvm2/utils/macro/push_macros.h>
+# include <uwvm2/extension/adm/types.h>
 #endif
 #ifndef UWVM_MODULE_EXPORT
 # define UWVM_MODULE_EXPORT
@@ -86,6 +87,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::shared::wasm_memory64
         if(shift >= ::std::numeric_limits<Native>::digits || pages > static_cast<::std::uint_least64_t>(maximum >> shift))
         { return maximum; }
         return static_cast<Native>(static_cast<Native>(pages) << shift);
+    }
+
+    // Apply the Wasm address limit in the owner's declared page units.
+    template<::std::unsigned_integral Native = ::std::size_t>
+    [[nodiscard]] inline constexpr Native growth_limit_bytes(bool address64, auto const& limits, unsigned page_shift = 16u) noexcept
+    {
+        auto const domain_pages{::uwvm2::extension::adm::maximum_pages(address64, 0u, false, page_shift)};
+        auto const pages{limits.present_max && limits.max < domain_pages ? limits.max : domain_pages};
+        return maximum_bytes_from_pages<Native>(pages, page_shift);
+    }
+
+    template<typename Memory>
+    [[nodiscard]] inline constexpr ::std::size_t owner_growth_limit_bytes(
+        Memory const& memory, ::std::size_t maximum) noexcept
+    {
+        if constexpr(Memory::can_mmap)
+        {
+            if(memory.reservation_limit_bytes < maximum) { maximum = memory.reservation_limit_bytes; }
+        }
+        if(memory.memtag_shadow.ignored_bits() && memory.memtag_shadow.maximum_memory_bytes() < maximum)
+        { maximum = static_cast<::std::size_t>(memory.memtag_shadow.maximum_memory_bytes()); }
+        return maximum;
     }
 
     // Core 3 execution/memory.grow: interpret delta as an unsigned i64 bit

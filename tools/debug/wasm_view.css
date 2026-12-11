@@ -30,7 +30,14 @@ button:focus-visible, input:focus-visible, #code:focus-visible { outline: 1px so
 .toolbar { display: flex; align-items: center; gap: 2px; flex: none; }
 .toolbar > button { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; color: var(--vscode-icon-foreground, inherit); }
 .toolbar > button:hover { background: var(--vscode-toolbar-hoverBackground); }
-#jump { display: flex; gap: 4px; align-items: center; flex: none; }
+#search-box, #jump { display: flex; gap: 4px; align-items: center; flex: none; }
+#search-box input {
+  background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; height: 22px; padding: 0 6px; width: 15ch;
+  font-family: var(--vscode-editor-font-family, monospace); font-size: 12px;
+}
+#search-count { color: var(--vscode-descriptionForeground); font-size: 11px; min-width: 4ch; }
+.match:not(.current):not(.next) { background: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, .22)); }
 #jump label { color: var(--vscode-descriptionForeground); font-size: 12px; }
 #jump input {
   background: var(--vscode-input-background); color: var(--vscode-input-foreground);

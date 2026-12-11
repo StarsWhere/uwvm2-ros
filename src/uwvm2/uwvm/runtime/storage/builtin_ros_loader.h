@@ -44,7 +44,44 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
         ros2_subscription,
         ros2_service,
         portable_robot,
-        scene
+        scene,
+        agibot,
+        agilex,
+        booster,
+        boston_dynamics,
+        clearpath,
+        deep_robotics,
+        dobot,
+        doosan,
+        elephant,
+        fanuc,
+        flexiv,
+        fourier,
+        franka,
+        hello_robot,
+        kinova,
+        kuka,
+        ext_abb,
+        ext_leju,
+        ext_limx,
+        ext_nvidia,
+        ext_nvidia_groot,
+        ext_nvidia_isaac_ros,
+        ext_nvidia_isaac_sim,
+        ext_pal,
+        ext_realman,
+        ext_robotis,
+        ext_ros,
+        ext_ros1,
+        ext_ros2,
+        ext_trossen,
+        ext_ubtech,
+        ext_ufactory,
+        ext_unitree,
+        ext_universal_robots,
+        ext_wasi,
+        ext_yaskawa,
+        count
     };
 
     struct builtin_ros_function_data
@@ -70,7 +107,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
         ::uwvm2::utils::container::std_unique_ptr<builtin_ros_function_data[]> scene_tail_{};
         ::std::size_t scene_tail_count_{};
         ::std::weak_ptr<builtin_ros_loader_identity const> canonical_owner_{};
-        inline static ::std::array<::std::shared_ptr<builtin_ros_loader_identity const>, 9u> selected_{};
+        inline static ::std::array<::std::shared_ptr<builtin_ros_loader_identity const>, static_cast<::std::size_t>(builtin_ros_kind::count)> selected_{};
         builtin_ros_loader_identity() noexcept = default;
 
         /** @brief Address already bounded immutable provenance, never a guest index.

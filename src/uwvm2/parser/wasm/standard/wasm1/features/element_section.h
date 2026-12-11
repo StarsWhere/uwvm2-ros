@@ -61,6 +61,38 @@
 
 UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
 {
+    /// @brief Function indices declared by Core Wasm reference declarations.
+    struct declared_function_references
+    {
+        static constexpr unsigned entries_per_word{16u};
+        ::uwvm2::utils::container::parser_vector<::std::uint_least32_t> words{};
+
+        constexpr void record(::std::size_t count, ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 index,
+                              bool table_initializer = false)
+        {
+            if(index >= count) { return; }
+            if(words.empty())
+            {
+                // The count comes from parsed function declarations, so an
+                // immediate index can never request additional storage.
+                words.resize(count / entries_per_word + (count % entries_per_word != 0u), 0u);
+            }
+            auto const shift{2u * (index % entries_per_word)};
+            auto const source{table_initializer ? 2u : 1u};
+            words.index_unchecked(index / entries_per_word) |= static_cast<::std::uint_least32_t>(source) << shift;
+        }
+
+        [[nodiscard]] constexpr bool contains(::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 index,
+                                               bool table_initializers) const noexcept
+        {
+            auto const word{index / entries_per_word};
+            if(word >= words.size()) { return false; }
+            auto const shift{2u * (index % entries_per_word)};
+            auto const sources{table_initializers ? 3u : 1u};
+            return ((words.index_unchecked(word) >> shift) & sources) != 0u;
+        }
+    };
+
     template <::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
     struct element_section_storage_t
     {
@@ -77,7 +109,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         unsigned reference_types_diagnostic_value{};
         ::uwvm2::parser::wasm::standard::wasm1::section::section_span_view sec_span{};
 
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::features::final_element_type_t<Fs...>> elems{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::features::final_element_type_t<Fs...>> elems{};
+        declared_function_references declared_refs{};
     };
 
     /// @brief This function only performs type stack matching, not computation.
@@ -158,6 +191,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             }
             else
             {
+                count_const_expr_opcode(module_storage, fs_para, section_curr, err);
                 switch(section_curr_c8)
                 {
                     [[unlikely]] case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(
@@ -524,6 +558,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             }
         }
 
+        check_encoded_count(funcidx_count, 1uz, funcidx_count_next, section_end, ::uwvm2::parser::wasm::base::wasm_parse_error_code::invalid_elem_funcidx_count, err);
+        count_section_storage(module_storage, fs_para, funcidx_count, sizeof(typename decltype(wet.vec_funcidx)::value_type), section_curr, err);
         wet.vec_funcidx.reserve(static_cast<::std::size_t>(funcidx_count));
 
         section_curr = reinterpret_cast<::std::byte const*>(funcidx_count_next);
@@ -668,6 +704,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             }
         }
 
+        check_encoded_count(elem_count, 2uz, elem_count_next, section_end, ::uwvm2::parser::wasm::base::wasm_parse_error_code::invalid_elem_count, err);
+        count_section_storage(module_storage, fs_para, elem_count, sizeof(typename decltype(elemsec.elems)::value_type), section_curr, err);
         elemsec.elems.reserve(static_cast<::std::size_t>(elem_count));
 
         ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 elem_counter{};  // use for check

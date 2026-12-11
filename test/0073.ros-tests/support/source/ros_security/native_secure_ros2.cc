@@ -20,7 +20,17 @@ int main(int argc,char** argv)
         {
             c.policy.connection["domain-id"]="74";c.policy.connection["security-mode"]="enforce";c.policy.connection["keystore"]=keys;c.policy.connection["enclave"]="/gateway";
             for(auto it=c.policy.capabilities.begin();it!=c.policy.capabilities.end();)
-            {if(it->first!="pubString"&&it->first!="subString"){it=c.policy.capabilities.erase(it);}else{++it;}}
+            {
+                if(it->first!="pubString"&&it->first!="subString")
+                {
+                    it=c.policy.capabilities.erase(it);
+                }
+                else
+                {
+                    it->second.limits.at("overflow-policy")="reject";
+                    ++it;
+                }
+            }
         }};
         ipc::client client;f.connect(client);std::atomic<unsigned> received{};
         auto subscriber{node->create_subscription<std_msgs::msg::String>("/uwvm_test/pubString",rclcpp::QoS{8}.reliable(),[&](std_msgs::msg::String::ConstSharedPtr m)
@@ -31,7 +41,7 @@ int main(int argc,char** argv)
         for(unsigned n{};n!=250&&(incoming.error||!received.load());++n)
         {
             require(!client.call("topic.publish","pubString",data(0),1000).error,"secure Gateway publication");publisher->publish(m);
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));incoming=client.call("event.poll","subString",{},1000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));incoming=client.call("message.poll","subString",{},1000);
             require(!incoming.error||incoming.error==11,"secure incoming queue");
         }
         require(received.load()>0&&!incoming.error&&incoming.payload==data(0),"actual signed DDS-Security bidirectional exact content");

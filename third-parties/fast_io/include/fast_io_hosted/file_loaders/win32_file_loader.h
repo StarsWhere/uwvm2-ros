@@ -313,9 +313,8 @@ inline auto win32_load_file_impl(Args &&...args)
 }
 
 template <win32_family family>
-inline win32_file_loader_return_value_t win32_load_address_options_impl(win32_mmap_options const &options, void *handle)
+inline win32_file_loader_return_value_t win32_load_address_options_impl(win32_mmap_options const &options, void *handle, ::std::size_t file_size)
 {
-	::std::size_t file_size{win32_load_file_get_file_size(handle)};
 	::std::size_t const capacity{win32_file_loader_add_extra_bytes(file_size, options.extra_bytes)};
 	if (capacity == 0)
 	{
@@ -491,6 +490,12 @@ inline win32_file_loader_return_value_t win32_load_address_options_impl(win32_mm
 	}
 }
 
+template <win32_family family>
+inline win32_file_loader_return_value_t win32_load_address_options_impl(win32_mmap_options const &options, void *handle)
+{
+	return win32_load_address_options_impl<family>(options, handle, win32_load_file_get_file_size(handle));
+}
+
 template <win32_family family, typename... Args>
 inline auto win32_load_file_options_impl(win32_mmap_options const &options, Args &&...args)
 {
@@ -579,6 +584,17 @@ public:
 	inline explicit win32_family_file_loader(win32_mmap_options const &options, nt_at_entry ent)
 	{
 		auto ret{::fast_io::win32::details::win32_load_address_options_impl<family>(options, ent.handle)};
+		storage = native_handle_type{ret.address_begin, ret.address_end, ret.address_capacity, ret.file_mapping_size,
+									  ret.anonymous_mapping_size};
+	}
+	// Use the admitted extent on this open handle even if its file later grows.
+	inline explicit win32_family_file_loader(win32_mmap_options const &options, nt_at_entry ent, ::std::size_t extent)
+	{
+		if (!::fast_io::details::valid_file_loader_extent(::fast_io::win32::details::win32_load_file_get_file_size(ent.handle), extent, options.extra_bytes))
+		{
+			throw_win32_error(87u);
+		}
+		auto ret{::fast_io::win32::details::win32_load_address_options_impl<family>(options, ent.handle, extent)};
 		storage = native_handle_type{ret.address_begin, ret.address_end, ret.address_capacity, ret.file_mapping_size,
 									  ret.anonymous_mapping_size};
 	}

@@ -315,21 +315,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                                                                               ::std::size_t& old_pages_out) noexcept
         {
             old_pages_out = static_cast<::std::size_t>(memory.get_page_size());
-            if(max_limit_memory_length == ::std::numeric_limits<::std::size_t>::max()) { return false; }
-
             auto const limit_pages{max_limit_memory_length >> memory.custom_page_size_log2};
             return old_pages_out > limit_pages || delta_pages > (limit_pages - old_pages_out);
-        }
-
-        template <unsigned Shift, typename OffsetT>
-        UWVM_ALWAYS_INLINE inline constexpr bool offset_in_pow2_bound(OffsetT offset) noexcept
-        {
-            using U = ::std::make_unsigned_t<OffsetT>;
-            if constexpr(Shift >= ::std::numeric_limits<U>::digits) { return true; }
-            else
-            {
-                return (static_cast<U>(offset) >> Shift) == 0u;
-            }
         }
 
         using memory_offset_t = ::uwvm2::object::memory::error::basic_memory_65bit_offset_t;
@@ -455,6 +442,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
             return ::uwvm2::object::memory::linear::wasm32_full_protection_covers_access(effective_offset.offset, wasm_bytes) &&
                    (!effective_offset.offset_65_bit || effective_offset.offset > 0xffffffffull);
         }
+
+        template <typename Memory>
+        UWVM_ALWAYS_INLINE inline constexpr bool partial_mmap_access_is_oob(
+            Memory const& memory, memory_offset_t offset, ::std::size_t width) noexcept
+        {
+            if(offset.offset_65_bit) { return true; }
+            if(width <= ::uwvm2::object::memory::linear::mmap_guard_max_access_size)
+            {
+                // The trailing guard covers the last byte for every supported
+                // scalar/SIMD width starting below this owner's exclusive limit.
+                return offset.offset >= memory.partial_guard_limit_bytes();
+            }
+            auto const length{memory.memory_length_p->load(::std::memory_order_acquire)};
+            return width > length || offset.offset > length - width;
+        }
 # endif
 
         // ROS interpreter faults use normal runtime callbacks. A raw mmap
@@ -484,7 +486,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
 
                 // mmap backend:
                 // - Full protection: the unsigned u32+u32 domain and supported access width fit entirely in the reservation.
-                // - Partial fixed protection: only check the fixed max (power-of-two) to avoid UB pointer overflow; the rest relies on page protection.
+                // - Partial protection uses the actual reserved extent of this memory.
                 // - custom_page < platform_page: must do per-access dynamic bounds check using the atomic memory length.
                 if(explicit_mmap_bounds || memory.require_dynamic_determination_memory_size())
                 {
@@ -504,12 +506,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                     {
                         // 64-bit platform:
                         // - wasm32: full protection covers widened u32+u32, including logical overflow into its back guard
-                        // - wasm64: partial fixed protection (1<<::uwvm2::object::memory::linear::max_partial_protection_wasm64_index)
+                        // - wasm64: partial protection ends at the owner-specific guard limit
 # if defined(UWVM_SUPPORT_MMAP)
-                        if(memory.status == ::uwvm2::object::memory::linear::mmap_memory_status_t::wasm64) [[unlikely]]
+                        if(!memory.is_full_page_protection() || memory.memtag_shadow.ignored_bits() ||
+                       memory.status == ::uwvm2::object::memory::linear::mmap_memory_status_t::wasm64) [[unlikely]]
                         {
-                            if(effective_offset.offset_65_bit ||
-                               !offset_in_pow2_bound<::uwvm2::object::memory::linear::max_partial_protection_wasm64_index>(effective_offset.offset))
+                            if(partial_mmap_access_is_oob(memory, effective_offset, wasm_bytes))
                             {
 #  if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
                                 if(memory.memory_length_p == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
@@ -533,10 +535,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                     }
                     else
                     {
-                        // 32-bit platform: always partial fixed protection (1<<::uwvm2::object::memory::linear::max_partial_protection_wasm32_index).
+                        // Both address widths use partial protection on 32-bit hosts.
 # if defined(UWVM_SUPPORT_MMAP)
-                        if(effective_offset.offset_65_bit ||
-                           !offset_in_pow2_bound<::uwvm2::object::memory::linear::max_partial_protection_wasm32_index>(effective_offset.offset))
+                        if(partial_mmap_access_is_oob(memory, effective_offset, wasm_bytes))
                         {
 #  if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
                             if(memory.memory_length_p == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
@@ -585,10 +586,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                 if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
                 {
 # if defined(UWVM_SUPPORT_MMAP)
-                    if(memory.status == ::uwvm2::object::memory::linear::mmap_memory_status_t::wasm64)
+                    if(!memory.is_full_page_protection() || memory.memtag_shadow.ignored_bits() ||
+                       memory.status == ::uwvm2::object::memory::linear::mmap_memory_status_t::wasm64)
                     {
-                        return effective_offset.offset_65_bit ||
-                               !offset_in_pow2_bound<::uwvm2::object::memory::linear::max_partial_protection_wasm64_index>(effective_offset.offset);
+                        return partial_mmap_access_is_oob(memory, effective_offset, wasm_bytes);
                     }
                     if(!wasm32_full_mmap_can_use_hardware_bounds(effective_offset, wasm_bytes))
                     {
@@ -603,8 +604,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                 else
                 {
 # if defined(UWVM_SUPPORT_MMAP)
-                    return effective_offset.offset_65_bit ||
-                           !offset_in_pow2_bound<::uwvm2::object::memory::linear::max_partial_protection_wasm32_index>(effective_offset.offset);
+                    return partial_mmap_access_is_oob(memory, effective_offset, wasm_bytes);
 # else
                     return true;
 # endif
@@ -635,71 +635,18 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         }
 
         template <typename MemoryT>
-        UWVM_ALWAYS_INLINE inline constexpr auto lock_memory(MemoryT const& memory) noexcept
+        UWVM_ALWAYS_INLINE inline constexpr auto lock_memory(MemoryT const&) noexcept
         {
-            // Only allocator-backed memories may relocate `memory_begin` during grow(), so only they need the memory_operation_guard.
-            // mmap-backed memories keep a stable base address, so they are always lock-free on the hot path.
-            if constexpr(!MemoryT::can_mmap && MemoryT::support_multi_thread)
-            {
-                return ::uwvm2::object::memory::linear::memory_operation_guard_t{memory.growing_flag_p, memory.active_ops_p};
-            }
-            else
-            {
-                return ::uwvm2::object::memory::linear::dummy_memory_operation_guard_t{};
-            }
+            static_assert(MemoryT::can_mmap);
+            return ::uwvm2::object::memory::linear::dummy_memory_operation_guard_t{};
         }
 
-        // Tail-call interpreter ops use UWVM_MUSTTAIL and therefore cannot keep any object with a non-trivial destructor alive across the tail call.
-        // For multithread allocator-backed memories we still need to participate in the grow() relocation protocol, so provide explicit enter/exit helpers
-        // (no RAII).
+        // The mapping base stays fixed through memory.grow, including tail calls.
         template <typename MemoryT>
-        UWVM_ALWAYS_INLINE inline constexpr void enter_memory_operation_memory_lock([[maybe_unused]] MemoryT const& memory) noexcept
-        {
-            if constexpr(!MemoryT::can_mmap && MemoryT::support_multi_thread)
-            {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                if(memory.growing_flag_p == nullptr || memory.active_ops_p == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
-# endif
-
-                unsigned spin_count{};
-                for(;;)
-                {
-                    while(memory.growing_flag_p->test(::std::memory_order_acquire))
-                    {
-                        if(++spin_count > 1000u)
-                        {
-                            memory.growing_flag_p->wait(true, ::std::memory_order_acquire);
-                            spin_count = 0u;
-                        }
-                        else
-                        {
-                            ::uwvm2::utils::mutex::rwlock_pause();
-                        }
-                    }
-
-                    memory.active_ops_p->fetch_add(1uz, ::std::memory_order_acquire);
-
-                    if(!memory.growing_flag_p->test(::std::memory_order_acquire)) [[likely]] { return; }
-
-                    memory.active_ops_p->fetch_sub(1uz, ::std::memory_order_release);
-                    memory.active_ops_p->notify_one();
-                }
-            }
-        }
+        UWVM_ALWAYS_INLINE inline constexpr void enter_memory_operation_memory_lock(MemoryT const&) noexcept { static_assert(MemoryT::can_mmap); }
 
         template <typename MemoryT>
-        UWVM_ALWAYS_INLINE inline constexpr void exit_memory_operation_memory_lock([[maybe_unused]] MemoryT const& memory) noexcept
-        {
-            if constexpr(!MemoryT::can_mmap && MemoryT::support_multi_thread)
-            {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                if(memory.growing_flag_p == nullptr || memory.active_ops_p == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
-# endif
-
-                memory.active_ops_p->fetch_sub(1uz, ::std::memory_order_release);
-                memory.active_ops_p->notify_one();
-            }
-        }
+        UWVM_ALWAYS_INLINE inline constexpr void exit_memory_operation_memory_lock(MemoryT const&) noexcept { static_assert(MemoryT::can_mmap); }
 
         // =========================================================
         // Bounds-check helpers (selected by translator)
@@ -712,7 +659,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                                                                       ::std::size_t wasm_bytes) noexcept
         { check_memory_bounds_unlocked(memory, memory_idx, memory_static_offset, effective_offset, wasm_bytes); }
 
-# if defined(UWVM_SUPPORT_MMAP)
         UWVM_ALWAYS_INLINE inline constexpr void bounds_check_mmap_full(native_memory_t const& memory,
                                                                         [[maybe_unused]] ::std::size_t memory_idx,
                                                                         ::std::uint_least64_t memory_static_offset,
@@ -773,23 +719,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
             if(memory.memory_length_p == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
 #  endif
 
-            if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
+            if(partial_mmap_access_is_oob(memory, effective_offset, wasm_bytes)) [[unlikely]]
             {
-                if(effective_offset.offset_65_bit ||
-                   !offset_in_pow2_bound<::uwvm2::object::memory::linear::max_partial_protection_wasm64_index>(effective_offset.offset)) [[unlikely]]
-                {
-                    auto const memory_length{memory.memory_length_p->load(::std::memory_order_acquire)};
-                    memory_oob_terminate(memory, memory_static_offset, effective_offset, memory_length, wasm_bytes);
-                }
-            }
-            else
-            {
-                if(effective_offset.offset_65_bit ||
-                   !offset_in_pow2_bound<::uwvm2::object::memory::linear::max_partial_protection_wasm32_index>(effective_offset.offset)) [[unlikely]]
-                {
-                    auto const memory_length{memory.memory_length_p->load(::std::memory_order_acquire)};
-                    memory_oob_terminate(memory, memory_static_offset, effective_offset, memory_length, wasm_bytes);
-                }
+                auto const memory_length{memory.memory_length_p->load(::std::memory_order_acquire)};
+                memory_oob_terminate(memory, memory_static_offset, effective_offset, memory_length, wasm_bytes);
             }
         }
 
@@ -812,26 +745,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                 memory_oob_terminate(memory, memory_static_offset, effective_offset, memory_length, wasm_bytes);
             }
         }
-# else
-        UWVM_ALWAYS_INLINE inline constexpr void bounds_check_allocator(native_memory_t const& memory,
-                                                                        [[maybe_unused]] ::std::size_t memory_idx,
-                                                                        ::std::uint_least64_t memory_static_offset,
-                                                                        memory_offset_t effective_offset,
-                                                                        ::std::size_t wasm_bytes) noexcept
-        {
-#  if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-            auto const memory_begin{memory.memory_begin};
-            if(memory_begin == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
-#  endif
-
-            auto const memory_length{memory.memory_length};
-            if(effective_offset.offset_65_bit || wasm_bytes > memory_length ||
-               effective_offset.offset > static_cast<::std::uint_least64_t>(memory_length - wasm_bytes)) [[unlikely]]
-            {
-                memory_oob_terminate(memory, memory_static_offset, effective_offset, memory_length, wasm_bytes);
-            }
-        }
-# endif
 
         template <auto BoundsCheckFn, ::std::size_t WasmBytes, typename MemoryT>
         UWVM_ALWAYS_INLINE inline constexpr ::std::byte* prepare_memory_store_pointer_with_policy(MemoryT const& memory,
@@ -1516,7 +1429,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_load_ptr{
         details::memop::i32_load<details::bounds_check_generic, CompileOption, curr_i32_stack_top, Type...>};
 
-# if defined(UWVM_SUPPORT_MMAP)
     template <uwvm_interpreter_translate_option_t CompileOption, ::std::size_t curr_i32_stack_top, uwvm_int_stack_top_type... Type>
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_load_mmap_full_ptr{
@@ -1531,19 +1443,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_load_mmap_judge_ptr{
         details::memop::i32_load<details::bounds_check_mmap_judge, CompileOption, curr_i32_stack_top, Type...>};
-# else
-#  if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-    template <uwvm_interpreter_translate_option_t CompileOption, ::std::size_t curr_i32_stack_top, uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_load_multithread_allocator_ptr{
-        details::memop::i32_load<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, Type...>};
-#  else
-    template <uwvm_interpreter_translate_option_t CompileOption, ::std::size_t curr_i32_stack_top, uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_load_singlethread_allocator_ptr{
-        details::memop::i32_load<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, Type...>};
-#  endif
-# endif
 
     /// @brief `i64.load` opcode (tail-call): loads a 64-bit little-endian value from linear memory.
     /// @details
@@ -1558,7 +1457,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i64_load_ptr{
         details::memop::i64_load<details::bounds_check_generic, CompileOption, curr_i32_stack_top, curr_i64_stack_top, Type...>};
 
-# if defined(UWVM_SUPPORT_MMAP)
     template <uwvm_interpreter_translate_option_t CompileOption,
               ::std::size_t curr_i32_stack_top,
               ::std::size_t curr_i64_stack_top,
@@ -1582,25 +1480,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i64_load_mmap_judge_ptr{
         details::memop::i64_load<details::bounds_check_mmap_judge, CompileOption, curr_i32_stack_top, curr_i64_stack_top, Type...>};
-# else
-#  if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_i32_stack_top,
-              ::std::size_t curr_i64_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i64_load_multithread_allocator_ptr{
-        details::memop::i64_load<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, curr_i64_stack_top, Type...>};
-#  else
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_i32_stack_top,
-              ::std::size_t curr_i64_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i64_load_singlethread_allocator_ptr{
-        details::memop::i64_load<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, curr_i64_stack_top, Type...>};
-#  endif
-# endif
 
     /// @brief `f32.load` opcode (tail-call): loads a 32-bit little-endian float from linear memory.
     /// @details
@@ -1615,7 +1494,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f32_load_ptr{
         details::memop::f32_load<details::bounds_check_generic, CompileOption, curr_i32_stack_top, curr_f32_stack_top, Type...>};
 
-# if defined(UWVM_SUPPORT_MMAP)
     template <uwvm_interpreter_translate_option_t CompileOption,
               ::std::size_t curr_i32_stack_top,
               ::std::size_t curr_f32_stack_top,
@@ -1639,25 +1517,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f32_load_mmap_judge_ptr{
         details::memop::f32_load<details::bounds_check_mmap_judge, CompileOption, curr_i32_stack_top, curr_f32_stack_top, Type...>};
-# else
-#  if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_i32_stack_top,
-              ::std::size_t curr_f32_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f32_load_multithread_allocator_ptr{
-        details::memop::f32_load<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, curr_f32_stack_top, Type...>};
-#  else
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_i32_stack_top,
-              ::std::size_t curr_f32_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f32_load_singlethread_allocator_ptr{
-        details::memop::f32_load<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, curr_f32_stack_top, Type...>};
-#  endif
-# endif
 
     /// @brief `f64.load` opcode (tail-call): loads a 64-bit little-endian float from linear memory.
     /// @details
@@ -1673,7 +1532,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f64_load_ptr{
         details::memop::f64_load<details::bounds_check_generic, CompileOption, curr_i32_stack_top, curr_f64_stack_top, Type...>};
 
-# if defined(UWVM_SUPPORT_MMAP)
     template <uwvm_interpreter_translate_option_t CompileOption,
               ::std::size_t curr_i32_stack_top,
               ::std::size_t curr_f64_stack_top,
@@ -1697,25 +1555,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f64_load_mmap_judge_ptr{
         details::memop::f64_load<details::bounds_check_mmap_judge, CompileOption, curr_i32_stack_top, curr_f64_stack_top, Type...>};
-# else
-#  if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_i32_stack_top,
-              ::std::size_t curr_f64_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f64_load_multithread_allocator_ptr{
-        details::memop::f64_load<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, curr_f64_stack_top, Type...>};
-#  else
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_i32_stack_top,
-              ::std::size_t curr_f64_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f64_load_singlethread_allocator_ptr{
-        details::memop::f64_load<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, curr_f64_stack_top, Type...>};
-#  endif
-# endif
 
     namespace details::memop
     {
@@ -2846,7 +2685,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_store_ptr{
         details::memop::i32_store<details::bounds_check_generic, CompileOption, curr_i32_stack_top, Type...>};
 
-# if defined(UWVM_SUPPORT_MMAP)
     template <uwvm_interpreter_translate_option_t CompileOption, ::std::size_t curr_i32_stack_top, uwvm_int_stack_top_type... Type>
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_store_mmap_full_ptr{
@@ -2861,19 +2699,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_store_mmap_judge_ptr{
         details::memop::i32_store<details::bounds_check_mmap_judge, CompileOption, curr_i32_stack_top, Type...>};
-# else
-#  if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-    template <uwvm_interpreter_translate_option_t CompileOption, ::std::size_t curr_i32_stack_top, uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_store_multithread_allocator_ptr{
-        details::memop::i32_store<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, Type...>};
-#  else
-    template <uwvm_interpreter_translate_option_t CompileOption, ::std::size_t curr_i32_stack_top, uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i32_store_singlethread_allocator_ptr{
-        details::memop::i32_store<details::bounds_check_allocator, CompileOption, curr_i32_stack_top, Type...>};
-#  endif
-# endif
 
     /// @brief `i64.store` opcode (tail-call): stores a 64-bit value to linear memory.
     /// @details
@@ -2888,7 +2713,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i64_store_ptr{
         details::memop::i64_store<details::bounds_check_generic, CompileOption, curr_i64_stack_top, curr_i32_stack_top, Type...>};
 
-# if defined(UWVM_SUPPORT_MMAP)
     template <uwvm_interpreter_translate_option_t CompileOption,
               ::std::size_t curr_i64_stack_top,
               ::std::size_t curr_i32_stack_top,
@@ -2912,25 +2736,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i64_store_mmap_judge_ptr{
         details::memop::i64_store<details::bounds_check_mmap_judge, CompileOption, curr_i64_stack_top, curr_i32_stack_top, Type...>};
-# else
-#  if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_i64_stack_top,
-              ::std::size_t curr_i32_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i64_store_multithread_allocator_ptr{
-        details::memop::i64_store<details::bounds_check_allocator, CompileOption, curr_i64_stack_top, curr_i32_stack_top, Type...>};
-#  else
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_i64_stack_top,
-              ::std::size_t curr_i32_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_i64_store_singlethread_allocator_ptr{
-        details::memop::i64_store<details::bounds_check_allocator, CompileOption, curr_i64_stack_top, curr_i32_stack_top, Type...>};
-#  endif
-# endif
 
     /// @brief `f32.store` opcode (tail-call): stores a 32-bit float to linear memory.
     /// @details
@@ -2945,7 +2750,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f32_store_ptr{
         details::memop::f32_store<details::bounds_check_generic, CompileOption, curr_f32_stack_top, curr_i32_stack_top, Type...>};
 
-# if defined(UWVM_SUPPORT_MMAP)
     template <uwvm_interpreter_translate_option_t CompileOption,
               ::std::size_t curr_f32_stack_top,
               ::std::size_t curr_i32_stack_top,
@@ -2969,25 +2773,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f32_store_mmap_judge_ptr{
         details::memop::f32_store<details::bounds_check_mmap_judge, CompileOption, curr_f32_stack_top, curr_i32_stack_top, Type...>};
-# else
-#  if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_f32_stack_top,
-              ::std::size_t curr_i32_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f32_store_multithread_allocator_ptr{
-        details::memop::f32_store<details::bounds_check_allocator, CompileOption, curr_f32_stack_top, curr_i32_stack_top, Type...>};
-#  else
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_f32_stack_top,
-              ::std::size_t curr_i32_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f32_store_singlethread_allocator_ptr{
-        details::memop::f32_store<details::bounds_check_allocator, CompileOption, curr_f32_stack_top, curr_i32_stack_top, Type...>};
-#  endif
-# endif
 
     /// @brief `f64.store` opcode (tail-call): stores a 64-bit float to linear memory.
     /// @details
@@ -3002,7 +2787,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f64_store_ptr{
         details::memop::f64_store<details::bounds_check_generic, CompileOption, curr_f64_stack_top, curr_i32_stack_top, Type...>};
 
-# if defined(UWVM_SUPPORT_MMAP)
     template <uwvm_interpreter_translate_option_t CompileOption,
               ::std::size_t curr_f64_stack_top,
               ::std::size_t curr_i32_stack_top,
@@ -3026,25 +2810,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
         requires (CompileOption.is_tail_call)
     inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f64_store_mmap_judge_ptr{
         details::memop::f64_store<details::bounds_check_mmap_judge, CompileOption, curr_f64_stack_top, curr_i32_stack_top, Type...>};
-# else
-#  if defined(UWVM_USE_MULTITHREAD_ALLOCATOR)
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_f64_stack_top,
-              ::std::size_t curr_i32_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f64_store_multithread_allocator_ptr{
-        details::memop::f64_store<details::bounds_check_allocator, CompileOption, curr_f64_stack_top, curr_i32_stack_top, Type...>};
-#  else
-    template <uwvm_interpreter_translate_option_t CompileOption,
-              ::std::size_t curr_f64_stack_top,
-              ::std::size_t curr_i32_stack_top,
-              uwvm_int_stack_top_type... Type>
-        requires (CompileOption.is_tail_call)
-    inline constexpr uwvm_interpreter_opfunc_t<Type...> uwvmint_f64_store_singlethread_allocator_ptr{
-        details::memop::f64_store<details::bounds_check_allocator, CompileOption, curr_f64_stack_top, curr_i32_stack_top, Type...>};
-#  endif
-# endif
 
     /// @brief `i32.store{8,16}` core (tail-call): stores the low N bytes of an i32 value to linear memory.
     /// @details
@@ -4250,7 +4015,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                 if constexpr(sizeof(::std::size_t) >= sizeof(::std::uint_least64_t))
                 {
                     // 64-bit: wasm32 full protection; wasm64 partial protection.
-                    if(memory.status == ::uwvm2::object::memory::linear::mmap_memory_status_t::wasm32)
+                    if(memory.is_full_page_protection() && !memory.memtag_shadow.ignored_bits() &&
+                       memory.status == ::uwvm2::object::memory::linear::mmap_memory_status_t::wasm32)
                     {
                         return memory.custom_page_size_log2 == 16u ? mmap_variant::full_standard_page : mmap_variant::full;
                     }
@@ -4274,7 +4040,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
             inline constexpr uwvm_interpreter_opfunc_t<Type...> select_mem_fptr_or_default(::std::size_t pos,
                                                                                            op_details::native_memory_t const& memory) noexcept
             {
-# if defined(UWVM_SUPPORT_MMAP)
                 switch(select_mmap_variant(memory))
                 {
                     case mmap_variant::full:
@@ -4328,11 +4093,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                                                                     Type...>(pos);
                     }
                 }
-# else
-                (void)memory;
-                return select_stacktop_fptr_or_default_with<CompileOption, Begin, End, OpWithBoundsCheck, &op_details::bounds_check_allocator, Extra, Type...>(
-                    pos);
-# endif
             }
 
             template <uwvm_interpreter_translate_option_t CompileOption,
@@ -4347,7 +4107,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
             inline constexpr uwvm_interpreter_opfunc_t<Type...>
                 select_mem_fptr_or_default_2d(::std::size_t out_pos, ::std::size_t in_pos, op_details::native_memory_t const& memory) noexcept
             {
-# if defined(UWVM_SUPPORT_MMAP)
                 switch(select_mmap_variant(memory))
                 {
                     case mmap_variant::full:
@@ -4411,18 +4170,6 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::uwvm_int::optable
                                                                        Type...>(out_pos, in_pos);
                     }
                 }
-# else
-                (void)memory;
-                return select_stacktop_fptr_or_default_with_2d<CompileOption,
-                                                               OutBegin,
-                                                               OutEnd,
-                                                               InBegin,
-                                                               InEnd,
-                                                               OpWithBoundsCheck2D,
-                                                               &op_details::bounds_check_allocator,
-                                                               Extra,
-                                                               Type...>(out_pos, in_pos);
-# endif
             }
 
             // ===== Memory-aware op wrappers (bounds policy is chosen by translator) =====

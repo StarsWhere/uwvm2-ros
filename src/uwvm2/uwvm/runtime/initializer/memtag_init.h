@@ -5,8 +5,12 @@ namespace mt_init
 {
     namespace mt=::uwvm2::extension::memtag;
     using owner=::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t;
-    struct memory_plan { owner* memory{}; mt::address_width width{}; bool shared{}; };
     struct global_plan { owner* memory{}; ::std::uint64_t address{},bytes{}; ::std::uint8_t tag{}; };
+    struct linked_plan
+    {
+        ::uwvm2::utils::container::initializer_std_vector<global_plan> globals{};
+        ::uwvm2::utils::container::initializer_std_vector<mt::global_tag_range> global_ranges{};
+    };
     inline bool error(::uwvm2::utils::container::u8string_view module,char8_t const* message) noexcept
     {
         ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
@@ -30,24 +34,50 @@ namespace mt_init
         if(index>=module.local_defined_memory_vec_storage.size()) { return nullptr; }
         return ::std::addressof(module.local_defined_memory_vec_storage.index_unchecked(index));
     }
+
+    inline bool allow_unchecked_caller(owner& memory, ::uwvm2::utils::container::u8string_view caller) noexcept
+    {
+        using backend = mt::owner_backend;
+        if(memory.backend == backend::arm_mte || memory.backend == backend::x86_mtt)
+        { return error(caller,u8"an unchecked caller reaches an owner requiring hardware tag checks"); }
+        memory.backend = backend::software;
+        return true;
+    }
+
+    struct owner_mode_summary
+    {
+        bool saw_no{};
+        bool saw_checked{};
+        bool saw_unchecked{};
+    };
 }
 
-// Configure the actual resolved owners before any guest body is compiled.
-// Imported aliases therefore share one shadow; unused ordinary memories keep
-// their full address domain and never allocate shadow storage.
+// The type of each local definition selects its shadow. Imported globals
+// descriptors are bound to that same definition after type-checked linking.
 template<initialization_purpose Purpose>
-[[nodiscard]] inline bool prepare_memtag_after_linking_in_context(initialization_context<Purpose>& world) noexcept
+[[nodiscard]] inline bool plan_linked_memtag(initialization_context<Purpose>& world, mt_init::linked_plan& linked) noexcept(Purpose == initialization_purpose::ordinary)
+#ifdef UWVM_CPP_EXCEPTIONS
+try
+#endif
 {
     namespace mt=::uwvm2::extension::memtag;
-    namespace rt_mt=::uwvm2::runtime::memtag;
-    ::uwvm2::utils::container::std_vector<mt_init::memory_plan> memories{};
-    ::uwvm2::utils::container::std_vector<mt_init::global_plan> globals{};
-    bool const execute{!::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag};
-    auto const delivery{mt::selected_fault_delivery.load(::std::memory_order_relaxed)};
-    if(!execute && (mt::is_asynchronous(delivery) || mt::is_hardware(delivery)))
-    { return mt_init::error(u8"<launch>",u8"asynchronous or hardware MTE cannot be combined with --runtime-disable-memtag"); }
-    if(mt::is_hardware(delivery) && !mt::hardware_mte::supported())
-    { return mt_init::error(u8"<launch>",u8"hardware MTE requires OS-enabled checked mappings; no silent software fallback on unsupported platforms"); }
+    auto& globals{linked.globals};
+    using name_view = ::uwvm2::utils::container::u8string_view;
+    struct owner_name { name_view name; ::std::size_t index; };
+    ::uwvm2::utils::container::initializer_map<mt_init::owner const*, owner_name> owner_names{};
+    if(::uwvm2::uwvm::io::show_verbose)
+    {
+        for(auto& [name,module] : world.modules())
+        {
+            ::std::size_t i{};
+            for(auto& owner : module.local_defined_memory_vec_storage)
+            {
+                owner.memory.reservation_alias_count = 0u;
+                owner_names.try_emplace(::std::addressof(owner), owner_name{name,i++});
+            }
+        }
+    }
+    ::uwvm2::utils::container::unordered_flat_map<mt_init::owner*, mt_init::owner_mode_summary> summaries{};
     for(auto const& [name,declaration]:world.declarations())
     {
         using kind=::uwvm2::uwvm::wasm::type::module_type_t;
@@ -60,11 +90,57 @@ template<initialization_purpose Purpose>
         auto const& module{file->wasm_module_storage.wasm_binfmt_ver1_storage};
         auto const& features{file->wasm_parameter.binfmt1_para};
         auto const& policy{::uwvm2::parser::wasm::standard::wasm1p1::features::get_wasm1p1_parameter(features)};
-        auto const count{runtime.imported_memory_vec_storage.size()+runtime.local_defined_memory_vec_storage.size()};
-        ::uwvm2::utils::container::std_vector<mt::memory_usage> usage(count);
-        mt::usage_sink sink{.memories=usage};
+        auto const imports{runtime.imported_memory_vec_storage.size()}, locals{runtime.local_defined_memory_vec_storage.size()};
+        if(locals > SIZE_MAX - imports) { return mt_init::error(name,u8"memory owner count exceeds the native range"); }
+        auto const count{imports + locals};
+        for(::std::size_t i{}; i != count; ++i)
+        {
+            auto const& type{::uwvm2::uwvm::runtime::storage::runtime_memory_type(runtime,i)};
+            if(!mt::is_tagged_memory(type))
+            {
+                runtime.set_memory_checks_tags(i, false);
+                if(i >= imports) { runtime.local_defined_memory_vec_storage.index_unchecked(i - imports).maintain_tags = false; }
+            }
+            if(!::uwvm2::extension::adm::ignored_bits(type) && !(i < imports && ::uwvm2::uwvm::io::show_verbose)) { continue; }
+            auto* owner{mt_init::resolve(world,runtime,i)};
+            if(!owner)
+            {
+                if(::uwvm2::extension::adm::ignored_bits(type)) { return mt_init::error(name,u8"WasmADM import has no matching Wasm memory owner"); }
+                continue; // Host adapters can supply an ordinary memory.
+            }
+            if(mt::is_tagged_memory(type))
+            {
+                if(!owner->memory_type_ptr || !mt::is_tagged_memory(*owner->memory_type_ptr))
+                { return mt_init::error(name,u8"WasmMTE memory does not resolve to a declared WasmMTE owner"); }
+                auto const mode{runtime.memory_requested_mode(i)};
+                auto& summary{summaries[owner]};
+                summary.saw_no |= (mode == mt::runtime_tag_mode::disabled);
+                summary.saw_checked |= (mode == mt::runtime_tag_mode::checked);
+                summary.saw_unchecked |= (mode == mt::runtime_tag_mode::unchecked);
+                if(summary.saw_no && (summary.saw_checked || summary.saw_unchecked))
+                {
+                    return mt_init::error(name, summary.saw_checked ?
+                        u8"runtime.memtag checked conflicts with runtime.memtag no on a resolved memory" :
+                        u8"runtime.memtag unchecked conflicts with runtime.memtag no on a resolved memory");
+                }
+                owner->maintain_tags = !summary.saw_no;
+                runtime.set_memory_checks_tags(i, mode == mt::runtime_tag_mode::checked);
+                if(mode == mt::runtime_tag_mode::unchecked && !mt_init::allow_unchecked_caller(*owner, name)) { return false; }
+            }
+            if(i < imports && ::uwvm2::uwvm::io::show_verbose)
+            {
+                auto const found{owner_names.find(owner)};
+                if(found == owner_names.end()) { return mt_init::error(name,u8"linked memory owner is missing"); }
+                ++owner->memory.reservation_alias_count;
+                verbose_info(u8"initializer: mmap alias (module=",name,u8", memory_index=",i,
+                    u8", owner_module=",found->second.name,u8", owner_local_index=",found->second.index,u8"). ");
+            }
+        }
+        mt::usage_sink sink{.classify_only=true};
         if(!::uwvm2::uwvm::runtime::validator::validate_all_wasm_code_for_module(
             module,features,file->file_name,name,::std::addressof(sink)) || !sink.valid) { return false; }
+        if(sink.uses_undefined_placeholder)
+        { return mt_init::error(name,u8"memtag.add is an author-reserved placeholder without published execution semantics"); }
 
         using custom_t=::uwvm2::parser::wasm::standard::wasm1::features::custom_section_storage_t;
         auto const& custom{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<custom_t>(module.sections)};
@@ -74,8 +150,8 @@ template<initialization_purpose Purpose>
             if(section.custom_name==mt::obsolete_globals_section_name)
             { return mt_init::error(name,u8"obsolete memtag.globals section; regenerate with uwvm.memtag.linear.globals version 2"); }
             if(section.custom_name!=mt::linear_globals_section_name) { continue; }
-            if(policy.disable_memtag_extension)
-            { return mt_init::error(name,u8"memory-tag globals require the nonstandard extension; remove --wasm-feature-disable-memtag-extension"); }
+            if(policy.disable_memtag_extension || policy.disable_adm_extension)
+            { return mt_init::error(name,u8"memory-tag globals require WasmADM and WasmMTE"); }
             if(seen_globals) { return mt_init::error(name,u8"duplicate memory-tag globals sections"); }
             seen_globals=true;
             auto const begin{reinterpret_cast<::std::uintptr_t>(section.custom_begin)};
@@ -89,17 +165,18 @@ template<initialization_purpose Purpose>
             {
                 if(index>=count) { return false; }
                 auto* memory{mt_init::resolve(world,runtime,index)};
-                if(memory==nullptr || memory->memory_type_ptr==nullptr) { return false; }
-                return ::uwvm2::object::memory::linear::with_memory_access_snapshot(
-                    memory->memory,[&](::std::byte*,::std::size_t length) noexcept {bytes=length;return true;});
+                if(memory==nullptr || memory->memory_type_ptr==nullptr || !mt::is_tagged_memory(*memory->memory_type_ptr)) { return false; }
+                auto const shift{memory->memory.custom_page_size_log2};
+                auto const pages{memory->effective_limits.min};
+                if(shift >= 64u || pages > (UINT64_MAX >> shift)) { return false; }
+                bytes = static_cast<::std::uint64_t>(pages) << shift;
+                return true;
             }};
             auto plan_global{[&](::std::uint32_t index,::std::uint64_t address,::std::uint64_t bytes)
             {
                 // The complete immutable section was validated against these
                 // same resolved owners before any visitor can reach this point.
                 auto* memory{mt_init::resolve(world,runtime,index)};
-                auto const width{wasm_memory_is_address64(*memory->memory_type_ptr)?mt::address_width::i64:mt::address_width::i32};
-                usage[index].used=true;usage[index].width=width;
                 if(bytes)
                 {
                     globals.push_back({memory,address,bytes,0u});
@@ -107,72 +184,87 @@ template<initialization_purpose Purpose>
             }};
             auto const checked{mt::visit_linear_globals(payload,memory_bytes,[&](mt::linear_global_descriptor descriptor)
             { plan_global(descriptor.memory_index,descriptor.address,descriptor.byte_length); })};
-            if(!checked) { return mt_init::error(name,u8"invalid version, encoding, memory index or range in uwvm.memtag.linear.globals"); }
+            if(!checked) { return mt_init::error(name,u8"invalid version, encoding, WasmMTE memory index or range in uwvm.memtag.linear.globals"); }
 
         }
-        for(::std::size_t index{};index!=usage.size();++index)
-        {
-            auto const& item{usage[index]};
-            if(!item.used) { continue; }
-            if(item.has_undefined_placeholder)
-            { return mt_init::error(name,u8"memtag.add is an author-reserved placeholder without published execution semantics"); }
-            if(!execute) { continue; }
-            auto* memory{mt_init::resolve(world,runtime,index)};
-            if(memory==nullptr || memory->memory_type_ptr==nullptr)
-            { return mt_init::error(name,u8"tagged accesses require an owned Wasm memory, including imported aliases"); }
-            auto const width{wasm_memory_is_address64(*memory->memory_type_ptr)?mt::address_width::i64:mt::address_width::i32};
-            auto const shared{wasm_memory_is_shared(*memory->memory_type_ptr)};
-            if(width!=item.width) { return mt_init::error(name,u8"memory address width differs from its validated use"); }
-            bool existing{};
-            for(auto const& planned:memories)
-            {
-                if(planned.memory!=memory) { continue; }
-                if(planned.width!=width || planned.shared!=shared)
-                { return mt_init::error(name,u8"imported aliases disagree about memory geometry"); }
-                existing=true;break;
-            }
-            if(!existing) { memories.push_back({memory,width,shared}); }
-        }
     }
+    auto& global_ranges{linked.global_ranges};
     if(!globals.empty())
     {
-        ::uwvm2::utils::container::std_vector<mt::global_tag_range> global_ranges{};
         global_ranges.reserve(globals.size());
-        for(auto const& global:globals)
+        for(::std::size_t i{};i<globals.size();++i)
         {
+            auto const& global{globals[i]};
             // Byte bounds were proved above, and only nonempty descriptors
             // enter the plan. Compare granules after canonical alias routing.
             global_ranges.push_back({reinterpret_cast<::std::uintptr_t>(global.memory),
                 global.address >> mt::granule_size_log2,
-                (global.address+global.bytes-1u) >> mt::granule_size_log2});
+                (global.address+global.bytes-1u) >> mt::granule_size_log2, i});
         }
         if(!mt::validate_global_tag_ranges(global_ranges))
         { return mt_init::error({},u8"linear globals descriptors overlap an allocation-tag granule on the same memory owner"); }
+        // The no mode disables tag publication after validating the same declarations.
+        auto const end{::std::remove_if(global_ranges.begin(),global_ranges.end(),[&](auto const& range) noexcept
+        { return !globals[range.plan_index].memory->stores_memory_tags(); })};
+        global_ranges.erase(end,global_ranges.end());
     }
-    // Disabled execution still validates declarations and cross-owner plans,
-    // but never allocates shadow storage, consumes entropy or mutates tags.
-    if(!execute) { return true; }
-    // All source declarations and globals descriptors have been checked before
-    // the first owner changes. Failure still leaves the registry unpublished.
-    for(auto const& plan:memories)
+    return true;
+}
+
+#ifdef UWVM_CPP_EXCEPTIONS
+catch(::std::bad_alloc const&)
+{
+    if constexpr(Purpose == initialization_purpose::ordinary) { return mt_init::error({},u8"linked memory metadata exceeds the initializer byte budget"); }
+    else { throw; }
+}
+#endif
+
+[[nodiscard]] inline bool configure_owner_addressing(mt_init::owner& record, ::uwvm2::utils::container::u8string_view module_name,
+    bool caller_checks, ::std::optional<unsigned> saved_tag_start) noexcept
+{
+    namespace mt = ::uwvm2::extension::memtag;
+    auto& memory{record.memory};
+    auto const& type{*record.memory_type_ptr};
+    auto const width{wasm_memory_is_address64(type) ? mt::address_width::i64 : mt::address_width::i32};
+    auto const shared{wasm_memory_is_shared(type)};
+    auto const k{::uwvm2::extension::adm::ignored_bits(type)};
+    bool const store_tags{record.stores_memory_tags()};
+    if(mt::is_tagged_memory(type) && store_tags && !caller_checks && !mt_init::allow_unchecked_caller(record,module_name)) { return false; }
+    auto const result{store_tags ? memory.enable_memtag(width, shared, k, record.backend, saved_tag_start) :
+        memory.memtag_shadow.configure_adm(width, shared, k)};
+    auto const& shadow{memory.memtag_shadow};
+    if(result != mt::storage_error::none || shadow.enabled() != store_tags ||
+       shadow.width() != width || shadow.ignored_bits() != k || shadow.shared() != shared)
+    { return mt_init::error(module_name,u8"cannot initialize the declared memory address domain or selected WasmMTE backend"); }
+    return true;
+}
+
+[[nodiscard]] inline bool prepare_memtag_after_linking_in_context(initialization_context<initialization_purpose::ordinary>& world,
+    mmap_reservation_plan& reservations) noexcept
+{
+    namespace mt=::uwvm2::extension::memtag;
+    namespace rt_mt=::uwvm2::runtime::memtag;
+    mt_init::linked_plan linked{};
+    if(!plan_linked_memtag(world, linked) || !plan_world_mmap_reservations(world, reservations)) { return false; }
+    for(auto& [name, module] : world.modules())
     {
-        auto& memory{plan.memory->memory};
-        if(mt::is_hardware(delivery) && !mt::logging_requested() && !::std::remove_reference_t<decltype(memory)>::can_mmap)
-        { return mt_init::error({},u8"hardware MTE requires a reserved mmap owner; allocator-backed memories cannot silently use software delivery"); }
-        if(memory.memtag_shadow.enabled())
+        auto const* config{world.find_memory_limit(name)};
+        auto const imports{module.imported_memory_vec_storage.size()};
+        ::std::size_t index{};
+        for(auto& record : module.local_defined_memory_vec_storage)
         {
-            if(memory.memtag_shadow.width()!=plan.width || memory.memtag_shadow.shared()!=plan.shared)
-            { return mt_init::error({},u8"existing memory tag geometry differs"); }
-            if(mt::is_hardware(delivery) && !mt::logging_requested() && !memory.memtag_shadow.hardware_selected())
-            { return mt_init::error({},u8"hardware MTE requires every used owner to select checked hardware mappings"); }
-            continue;
+            auto const& declaration{*record.memory_type_ptr};
+            configure_mmap_owner(record, config, index, reservations);
+            if(!initialize_native_memory<true>(record.memory, record.effective_limits, imports + index,
+                                               wasm_memory_is_shared(declaration), wasm_memory_is_address64(declaration)) ||
+               !configure_owner_addressing(record, name, record.checks_memory_tags()))
+            { return false; }
+            report_mmap_owner(record.memory, declaration.limits, name, index);
+            ++index;
         }
-        auto const result{memory.enable_memtag(plan.width,plan.shared)};
-        if(result!=mt::storage_error::none)
-        { return mt_init::error({},u8"cannot allocate tag storage or represent the memory in the extension address domain"); }
-        if(mt::is_hardware(delivery) && !mt::logging_requested() && !memory.memtag_shadow.hardware_selected())
-        { return mt_init::error({},u8"hardware MTE owner selection failed"); }
     }
+    auto& globals{linked.globals};
+    auto const& global_ranges{linked.global_ranges};
     // The entire graph is still unpublished. Canonical owners hold reservations
     // across modules, including when two descriptors reach the same owner by import.
     ::std::size_t staged{}, published{};
@@ -180,24 +272,38 @@ template<initialization_purpose Purpose>
     {
         while(published)
         {
-            auto const& g{globals[--published]};
+            auto const& g{globals[global_ranges[--published].plan_index]};
             (void)rt_mt::write_static_allocation(g.memory->memory.memtag_shadow,g.address,g.bytes,0);
         }
         while(staged)
         {
-            auto const& g{globals[--staged]};
+            auto const& g{globals[global_ranges[--staged].plan_index]};
             (void)g.memory->memory.memtag_shadow.allocation_directory().remove_permanent(
                 g.address/mt::granule_size,(g.address+g.bytes-1u)/mt::granule_size,g.tag);
         }
     };
-    for(auto& g:globals)
+    rt_mt::static_color_usage<> static_colors{};
+    mt_init::owner const* counted_owner{};
+    for(auto const& range:global_ranges)
     {
-        if(!rt_mt::stage_static_allocation(g.memory->memory.memtag_shadow,g.address,g.bytes,g.tag))
+        auto& g{globals[range.plan_index]};
+        auto& shadow{g.memory->memory.memtag_shadow};
+        if(counted_owner!=g.memory)
+        {
+            counted_owner=g.memory;
+            static_colors={shadow.width(),shadow.hardware_selected()};
+            shadow.allocation_directory().visit(0u,UINT64_MAX,[&](auto const& item) noexcept
+            {
+                if(item.permanent) { static_colors.record(item.tag); }
+            });
+        }
+        if(!rt_mt::stage_static_allocation(shadow,g.address,g.bytes,static_colors,g.tag))
         { rollback(); return mt_init::error({},u8"cannot reserve a disjoint neighboring color for a linear global"); }
         ++staged;
     }
-    for(auto const& g:globals)
+    for(auto const& range:global_ranges)
     {
+        auto const& g{globals[range.plan_index]};
         if(!rt_mt::write_static_allocation(g.memory->memory.memtag_shadow,g.address,g.bytes,g.tag))
         { rollback(); return mt_init::error({},u8"global tag publication failed"); }
         ++published;
@@ -219,8 +325,7 @@ template<initialization_purpose Purpose>
             auto& memory{record.memory};
             if(!memory.memtag_shadow.enabled()) { continue; }
             auto const result{::uwvm2::runtime::memtag::activate_owner_hardware(memory)};
-            if(!result && (result.error!=hw::setup_error::unsupported || memory.memtag_shadow.hardware_selected() ||
-                ::uwvm2::extension::memtag::hardware_checked_access_requested()))
+            if(!result && (result.error!=hw::setup_error::unsupported || memory.memtag_shadow.hardware_selected()))
             { return mt_init::error(name,u8"cannot activate the selected hardware MTE mode for an owned memory"); }
         }
     }

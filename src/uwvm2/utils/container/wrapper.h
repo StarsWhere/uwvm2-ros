@@ -31,6 +31,8 @@
 # include <cstring>
 # include <climits>
 # include <concepts>
+# include <ranges>
+# include <limits>
 # include <memory>
 # include <utility>
 # include <type_traits>
@@ -146,6 +148,156 @@ UWVM_MODULE_EXPORT namespace uwvm2::utils::container
         template <::std::movable T, typename Alloc = ::fast_io::native_thread_local_allocator>
         using vector = ::uwvm2::utils::container::vector<T, Alloc>;
     }
+
+    using initializer_allocator = ::fast_io::generic_allocator_adapter<::uwvm2::utils::allocator::resource::initializer_metadata_allocator>;
+    template <::std::movable T>
+    using initializer_vector = vector<T, initializer_allocator>;
+
+    // Staged worlds can decline an allocation and discard their unpublished
+    // state. Preallocate the exact block consumed by the same vector allocator.
+    template <typename T, typename Charge>
+    [[nodiscard]] inline constexpr bool try_reserve_initializer_vector(initializer_vector<T>& current, ::std::size_t count, Charge charge) noexcept
+    {
+        if(count <= current.capacity()) { return true; }
+        if consteval { current.reserve(count); return true; }
+        else
+        {
+            namespace budget = ::uwvm2::utils::allocator::resource;
+            constexpr auto alignment{alignof(T) > initializer_allocator::default_alignment ? alignof(T) : initializer_allocator::default_alignment};
+            ::std::size_t bytes{}, total{};
+            if(!budget::checked_bytes(count, sizeof(T), bytes) ||
+               !budget::initializer_metadata_allocator::allocation_size(alignment, bytes, total) || !charge(total)) { return false; }
+            auto* fresh{static_cast<T*>(budget::initializer_metadata_allocator::try_allocate_aligned(alignment, bytes))};
+            if(fresh == nullptr) { return false; }
+            initializer_vector<T> next;
+            // [fresh, fresh+count) is an aligned block with no constructed T.
+            next.imp = {fresh, fresh, fresh + count};
+            for(auto& value : current) { next.emplace_back_unchecked(::std::move(value)); }
+            current.swap(next);
+            return true; // the old block remains charged until next is destroyed.
+        }
+    }
+    template <typename T>
+    [[nodiscard]] inline constexpr bool try_reserve_initializer_vector(initializer_vector<T>& current, ::std::size_t count) noexcept
+    {
+        return try_reserve_initializer_vector(current, count, [](::std::size_t) noexcept { return true; });
+    }
+
+    template<::uwvm2::utils::allocator::resource::pool Kind>
+    using metadata_backing_allocator = ::fast_io::generic_allocator_adapter<
+        ::uwvm2::utils::allocator::resource::bounded_allocator<Kind>>;
+
+    template <::std::movable T, ::uwvm2::utils::allocator::resource::pool Kind>
+    class metadata_vector : public vector<T, metadata_backing_allocator<Kind>>
+    {
+        using base = vector<T, metadata_backing_allocator<Kind>>;
+        // fast_io's native reserve is noexcept. A recoverable stage obtains the actual replacement
+        // storage first, then moves owned records. Both buffers remain charged throughout relocation.
+        void reserve_for_staging(::std::size_t count)
+        {
+            namespace r = ::uwvm2::utils::allocator::resource;
+            ::std::size_t bytes{};
+            if(!r::checked_bytes(count, sizeof(T), bytes)) { r::refuse_metadata_backing<Kind>(); }
+            // Use the same over-alignment layout as the base vector's generic allocator and destructor.
+            constexpr auto over_aligned{alignof(T) > metadata_backing_allocator<Kind>::default_alignment};
+            if constexpr(over_aligned)
+            {
+                constexpr auto extra{alignof(T) + sizeof(void*)};
+                if(bytes > static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()) - extra)
+                { r::refuse_metadata_backing<Kind>(); }
+                bytes += extra;
+            }
+            void* block{r::try_bytes<Kind>(bytes)};
+            if(block == nullptr) { r::refuse_metadata_backing<Kind>(); }
+            if constexpr(over_aligned) { block = ::fast_io::details::allocator_adjust_ptr_to_aligned_impl(block, alignof(T)); }
+            base next{};
+            next.imp.begin_ptr = next.imp.curr_ptr = static_cast<T*>(block);
+            next.imp.end_ptr = next.imp.begin_ptr + count;
+            if constexpr(::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<T>)
+            {
+                auto const size{this->size()};
+                if(size != 0uz) { ::std::memcpy(static_cast<void*>(next.data()), this->data(), size * sizeof(T)); }
+                next.imp.curr_ptr += size;
+                this->imp.curr_ptr = this->imp.begin_ptr;
+            }
+            else { for(auto& item : *this) { next.emplace_back_unchecked(::std::move_if_noexcept(item)); } }
+            this->swap(next);
+        }
+    public:
+        using base::base;
+        constexpr metadata_vector() noexcept = default;
+        constexpr metadata_vector(metadata_vector&&) noexcept = default;
+        constexpr metadata_vector& operator=(metadata_vector&&) noexcept = default;
+        template <::std::ranges::sized_range Range>
+        constexpr metadata_vector(::fast_io::freestanding::from_range_t, Range&& source)
+        {
+            reserve(::std::ranges::size(source));
+            for(auto&& item : source) { this->emplace_back_unchecked(::std::forward<decltype(item)>(item)); }
+        }
+        constexpr void resize(::std::size_t count) { reserve(count); base::resize(count); }
+        constexpr void resize(::std::size_t count, T const& value) { reserve(count); base::resize(count,value); }
+        constexpr metadata_vector(metadata_vector const& source)
+        {
+            if !consteval
+            {
+                if(!source.empty() && ::uwvm2::utils::allocator::resource::recoverable_parser_allocations::active())
+                {
+                    reserve_for_staging(source.size());
+                    if constexpr(::std::is_trivially_copyable_v<T>)
+                    {
+                        ::std::memcpy(static_cast<void*>(this->data()), source.data(), source.size() * sizeof(T));
+                        this->imp.curr_ptr += source.size();
+                    }
+                    else { for(auto const& item : source) { this->emplace_back_unchecked(item); } }
+                    return;
+                }
+            }
+            base::operator=(source);
+        }
+        constexpr metadata_vector& operator=(metadata_vector const& source)
+        {
+            if(this != &source) { metadata_vector next{source}; this->swap(next); }
+            return *this;
+        }
+        constexpr void reserve(::std::size_t count)
+        {
+            if(count <= this->capacity()) { return; }
+            if !consteval
+            {
+                if(::uwvm2::utils::allocator::resource::recoverable_parser_allocations::active())
+                { reserve_for_staging(count); return; }
+            }
+            base::reserve(count);
+        }
+        template <typename... Args> constexpr T& emplace_back(Args&&... args)
+        {
+            if(this->size() == this->capacity()) [[unlikely]]
+            {
+                if !consteval
+                {
+                    if(::uwvm2::utils::allocator::resource::recoverable_parser_allocations::active())
+                    {
+                        auto const capacity{this->capacity()};
+                        if(capacity > this->max_size() / 2uz) { ::uwvm2::utils::allocator::resource::refuse_metadata_backing<Kind>(); }
+                        T value(::std::forward<Args>(args)...);
+                        reserve_for_staging(capacity == 0uz ? 1uz : 2uz * capacity);
+                        return this->emplace_back_unchecked(::std::move(value));
+                    }
+                }
+                return base::emplace_back(::std::forward<Args>(args)...);
+            }
+            return this->emplace_back_unchecked(::std::forward<Args>(args)...);
+        }
+        constexpr void push_back(T const& value) { emplace_back(value); }
+        constexpr void push_back(T&& value) { emplace_back(::std::move(value)); }
+    };
+
+    template <::std::movable T>
+    using parser_vector = metadata_vector<T, ::uwvm2::utils::allocator::resource::pool::parser>;
+    template <::std::movable T>
+    using validation_scratch_vector = metadata_vector<T, ::uwvm2::utils::allocator::resource::pool::validation>;
+    template <::std::movable T>
+    using parser_scratch_vector = validation_scratch_vector<T>;
 
     // Compiler/validator scratch, charged only when backing storage grows.
     template <::std::movable T>
@@ -315,6 +467,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::utils::container
         using map = ::uwvm2::utils::container::map<Key, Val, Compare, Alloc>;
     }  // namespace tlc
 
+    template <typename T>
+    using initializer_std_allocator = ::uwvm2::utils::allocator::resource::std_allocator<T, ::uwvm2::utils::allocator::resource::pool::initializer>;
+    template <typename T>
+    using initializer_std_vector = std_vector<T, initializer_std_allocator<T>>;
+
     /// @brief unordered
     template <typename Key,
               typename Hash = ::std::hash<Key>,
@@ -328,6 +485,30 @@ UWVM_MODULE_EXPORT namespace uwvm2::utils::container
               typename Pred = ::std::equal_to<Key>,
               typename Alloc = ::uwvm2::utils::container::fast_io_global_std_allocator<::std::pair<Key const, Val>>>
     using unordered_flat_map = ::boost::unordered::unordered_flat_map<Key, Val, Hash, Pred, Alloc>;
+
+    template <typename Key, typename Val>
+    using parser_flat_map = unordered_flat_map<Key, Val, ::std::hash<Key>, ::std::equal_to<Key>,
+        ::uwvm2::utils::allocator::resource::std_allocator<::std::pair<Key const, Val>, ::uwvm2::utils::allocator::resource::pool::parser>>;
+    template <typename Key, typename Val>
+    using validation_flat_map = unordered_flat_map<Key, Val, ::std::hash<Key>, ::std::equal_to<Key>,
+        ::uwvm2::utils::allocator::resource::std_allocator<::std::pair<Key const, Val>, ::uwvm2::utils::allocator::resource::pool::validation, true>>;
+    template <typename Key>
+    using validation_flat_set = unordered_flat_set<Key, ::std::hash<Key>, ::std::equal_to<Key>,
+        ::uwvm2::utils::allocator::resource::std_allocator<Key, ::uwvm2::utils::allocator::resource::pool::validation, true>>;
+    template <typename Key>
+    using validation_set = set<Key, ::std::less<Key>, ::uwvm2::utils::allocator::resource::std_allocator<Key, ::uwvm2::utils::allocator::resource::pool::validation, true>>;
+    template <typename Key, typename Val, typename Compare>
+    using parser_map = map<Key, Val, Compare, ::uwvm2::utils::allocator::resource::std_allocator<
+        ::std::pair<Key const, Val>, ::uwvm2::utils::allocator::resource::pool::parser>>;
+    template <typename Key, typename Val, typename Compare>
+    using validation_map = map<Key, Val, Compare, ::uwvm2::utils::allocator::resource::std_allocator<
+        ::std::pair<Key const, Val>, ::uwvm2::utils::allocator::resource::pool::validation, true>>;
+
+    template <typename Key, typename T>
+    using initializer_map = unordered_flat_map<Key, T, ::std::hash<Key>, ::std::equal_to<Key>,
+        initializer_std_allocator<::std::pair<Key const, T>>>;
+    template <typename Key>
+    using initializer_set = unordered_flat_set<Key, ::std::hash<Key>, ::std::equal_to<Key>, initializer_std_allocator<Key>>;
 
     template <typename Key,
               typename Hash = ::std::hash<Key>,
@@ -555,4 +736,13 @@ UWVM_MODULE_EXPORT namespace std
 #endif
         }
     };
+}
+
+// The derived container adds no state to fast_io's three-pointer owning representation.
+UWVM_MODULE_EXPORT namespace fast_io::freestanding
+{
+    template <typename T, ::uwvm2::utils::allocator::resource::pool Kind> struct is_trivially_copyable_or_relocatable<::uwvm2::utils::container::metadata_vector<T, Kind>>
+        : is_trivially_copyable_or_relocatable<::uwvm2::utils::container::vector<T, ::uwvm2::utils::container::metadata_backing_allocator<Kind>>> {};
+    template <typename T, ::uwvm2::utils::allocator::resource::pool Kind> struct is_zero_default_constructible<::uwvm2::utils::container::metadata_vector<T, Kind>>
+        : is_zero_default_constructible<::uwvm2::utils::container::vector<T, ::uwvm2::utils::container::metadata_backing_allocator<Kind>>> {};
 }

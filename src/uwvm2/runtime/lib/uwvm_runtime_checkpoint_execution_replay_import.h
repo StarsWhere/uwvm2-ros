@@ -193,7 +193,7 @@ public:
             participant_=g_debug_pause_participant->identifier();logical_=session_->logical_thread(participant_);
             if(!logical_ || session_->running!=participant_)reject(error::replay_diverged);
             wasi_phased_=builtin.ros_family==0u && builtin.phased_memory;
-            phased_=wasi_phased_ || (builtin.ros_family>=1u && builtin.ros_family<=4u);
+            phased_=wasi_phased_ || (builtin.ros_family>=1u && (builtin.ros_family<=4u || builtin.ros_family==9u));
             auto const module=session_->logical_module(target->origin_module_id);
             if(module>UINT32_MAX || target->frame.function_index>UINT32_MAX || !session_->instructions ||
                !read_values(target->signature().params,parameters,bytes,event_.values) ||

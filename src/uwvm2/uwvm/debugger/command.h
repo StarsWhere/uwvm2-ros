@@ -37,7 +37,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
     inline constexpr ::std::size_t max_command_bytes{512};
     inline constexpr ::std::size_t max_input_command_bytes{wasip1_state::maximum_command_bytes}; // Long input is restricted to bounded WASIp1 edits and HOST pretty-printer configuration.
     using command_text_view = ::fast_io::string_view;
-    enum class console_command_kind { wasm_disassemble, assembly_breakpoint, module_list, protocol, source_step, source_breakpoint, source_locals, assembly_step, replacement_file, help, quit, unsupported, invalid, empty, assembly_disassemble, assembly_disassemble_range, wasm_event, wasm_script, assembly_registers, source_type, source_value, assembly_next, source_frame, wasm_state, wasip1_state, wasm_path, wasm_mutation, wasm_step, breakpoint_control, assembly_finish, execution_relocate, ros_state, source_print_options, source_printer_config, host_trace, watchpoint, breakpoint_commands, callback_echo, wasm_dump, scene_state, wasithread_state, snapshot_restore, snapshot_record, host_interfaces };
+    enum class console_command_kind { wasm_disassemble, assembly_breakpoint, module_list, protocol, source_step, source_breakpoint, source_locals, assembly_step, replacement_file, help, quit, unsupported, invalid, empty, assembly_disassemble, assembly_disassemble_range, wasm_event, wasm_script, assembly_registers, source_type, source_value, assembly_next, source_frame, wasm_state, wasip1_state, wasm_path, wasm_mutation, wasm_step, breakpoint_control, assembly_finish, execution_relocate, ros_state, source_print_options, source_printer_config, host_trace, watchpoint, breakpoint_commands, callback_echo, wasm_dump, scene_state, wasithread_state, snapshot_restore, snapshot_record, host_interfaces, boundary_snapshot, reverse_step };
     enum class unavailable_step_level { none, source, assembly };
     enum class source_step_policy { into, over, out };
     enum class source_run_to_policy { none, until, advance };
@@ -71,6 +71,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         ::std::uint64_t dump_stop_identifier{};
         unsigned dump_disclosure{}; // 0: launch default, 1: diagnostic, 2: full
         unsigned recording_action{};
+        unsigned reverse_mode{}; // 1: wasm step-back, 2: source step-back, 3: reverse-continue
         ::std::uint64_t history_serial{},history_kind{},history_id{},history_offset{},history_count{};
         bool restore_replay{};
         bool dump_policy_query{}; // Read-only immutable launch policy, no setter.
@@ -165,7 +166,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
         if(!p::inspection_allowed())return false;
         switch(c.kind)
         {
-            case console_command_kind::wasm_disassemble: case console_command_kind::module_list: case console_command_kind::host_interfaces:
+            case console_command_kind::wasm_disassemble: case console_command_kind::boundary_snapshot: case console_command_kind::module_list: case console_command_kind::host_interfaces:
             case console_command_kind::source_locals: case console_command_kind::source_type:
             case console_command_kind::source_value: case console_command_kind::source_frame:
             case console_command_kind::wasm_state: case console_command_kind::wasm_path:
@@ -343,7 +344,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                     if(!details::parse_decimal(line.subview(at,end-at),*field))return {};
                     at=details::skip_command_space(line,end);
                 }
-                if(at!=line.size() || !result.history_serial || result.history_kind<6u || result.history_kind>8u ||
+                if(at!=line.size() || !result.history_serial ||
+                   (result.history_kind<6u || (result.history_kind>8u && result.history_kind!=12u)) ||
                    !result.history_count || result.history_count>4096u)return {};
                 result.recording_action=5u;return result;
             }
@@ -1451,6 +1453,41 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger
                 ::fast_io::io::print(output, ::fast_io::mnp::le_put<64>(thread));
             }
             else { return {}; }
+        }
+        else if(name == "boundary-snapshot" && count == 3u)
+        {
+            if(!details::parse_decimal(words[1], result.requested_step_thread) || !result.requested_step_thread ||
+               !details::parse_decimal(words[2], result.disassembly_stop_identifier) || !result.disassembly_stop_identifier)
+            { return {}; }
+            result.kind = console_command_kind::boundary_snapshot;
+            result.operation = status;
+        }
+        else if(name == "step-back" && (count == 3u || count == 4u))
+        {
+            unsigned rev_mode{2u};
+            ::std::size_t tid_idx{1u};
+            if(count == 4u)
+            {
+                if(words[1] == "wasm") { rev_mode = 1u; }
+                else if(words[1] == "source") { rev_mode = 2u; }
+                else { return {}; }
+                tid_idx = 2u;
+            }
+            if(!details::parse_decimal(words[tid_idx], result.requested_step_thread) || !result.requested_step_thread ||
+               !details::parse_decimal(words[tid_idx + 1u], result.disassembly_stop_identifier) || !result.disassembly_stop_identifier)
+            { return {}; }
+            result.kind = console_command_kind::reverse_step;
+            result.reverse_mode = rev_mode;
+            result.operation = status;
+        }
+        else if(name == "reverse-continue" && count == 3u)
+        {
+            if(!details::parse_decimal(words[1], result.requested_step_thread) || !result.requested_step_thread ||
+               !details::parse_decimal(words[2], result.disassembly_stop_identifier) || !result.disassembly_stop_identifier)
+            { return {}; }
+            result.kind = console_command_kind::reverse_step;
+            result.reverse_mode = 3u;
+            result.operation = status;
         }
         else if((name == "memory" || name == "memtags") && count == 5u)
         {

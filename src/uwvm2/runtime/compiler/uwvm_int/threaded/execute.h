@@ -51,9 +51,9 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
         return push(result);
     }
 
-    inline bool engine::step(threads::ThreadedGroup::ChildLease& lease, instruction const& ins) noexcept
+    inline bool engine::step(threads::ThreadedGroup::ChildLease& lease, instruction const& ins, activation& frame, bound_module& bound) noexcept
     {
-        auto& frame{calls_[call_top_-1uz]};auto& bound{modules_[frame.module]};auto const* instance{bound.program.instance};
+        auto const* instance{bound.program.instance};
         auto const op{ins.opcode};::std::uint64_t a{},c{};
         if(op>=0x10000u) { return ins.simd_handler?ins.simd_handler(*this,ins):fail(status::invariant_failure); }
         if(op>=0x800u) { return gc_operation(ins); }
@@ -210,7 +210,7 @@ namespace uwvm2::runtime::compiler::uwvm_int::threaded
             case 0x3f:
             {
                 ::std::size_t length{};if(!threads::details::access(*bound.memories[ins.immediate].memory,0,0,length,[](::std::byte*) noexcept{})) { return fail(status::trap_memory); }
-                return push(length>>16u);
+                return push(length >> bound.memories[ins.immediate].memory->custom_page_size_log2);
             }
             case 0x40:return grow_memory(lease,*bound.memories[ins.immediate].memory,bound.memories[ins.immediate].maximum);
             case 0x41:return push(static_cast<::std::uint32_t>(ins.immediate));

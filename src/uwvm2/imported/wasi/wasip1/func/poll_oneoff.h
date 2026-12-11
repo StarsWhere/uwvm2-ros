@@ -456,6 +456,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
                 if(object == nullptr) { return error::ebadf; }
                 ::uwvm2::utils::mutex::mutex_guard_t object_lock{object->fd_mutex};
                 if(object->close_pos != SIZE_MAX) { return error::ebadf; }
+                if(object->wasi_fd.ptr != nullptr && object->wasi_fd.ptr->checkpoint_stdio_index >= 0 &&
+                   ((object->wasi_fd.ptr->checkpoint_stdio_index < 3 &&
+                     !env.grants_stdio(static_cast<unsigned>(object->wasi_fd.ptr->checkpoint_stdio_index))) ||
+                    !env.permits(::uwvm2::imported::wasi::wasip1::environment::permission_t::stdio_readiness)))
+                { return error::enotcapable; }
                 using rights = ::uwvm2::imported::wasi::wasip1::abi::rights_t;
                 auto const requested{rights::right_poll_fd_readwrite | (sub.u.tag == event::eventtype_fd_read ? rights::right_fd_read : rights::right_fd_write)};
                 if((object->rights_base & requested) != requested) { return error::enotcapable; }

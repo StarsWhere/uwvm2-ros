@@ -39,6 +39,7 @@
 # include <uwvm2/utils/macro/push_macros.h>
 // platform
 # if (!defined(__NEWLIB__) || defined(__CYGWIN__)) && !defined(_WIN32) && __has_include(<dirent.h>) && !defined(_PICOLIBC__)
+#  include <unistd.h>
 #  include <time.h>
 #  include <ctime>
 #  include <fcntl.h>
@@ -140,6 +141,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::func
             __asm__("_fstat")
 # endif
                 ;
+
+# if !(defined(__MSDOS__) || defined(__DJGPP__))
+        extern ::ssize_t readlinkat(int dirfd, char const* pathname, char* buf, ::std::size_t bufsiz) noexcept
+#  if !(defined(__APPLE__) || defined(__DARWIN_C_LEVEL))
+            __asm__("readlinkat")
+#  else
+            __asm__("_readlinkat")
+#  endif
+                ;
+# endif
 
 # if !(defined(__APPLE__) || defined(__DARWIN_C_LEVEL))
         extern int fdatasync(int fd) noexcept

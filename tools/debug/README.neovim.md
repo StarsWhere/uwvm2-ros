@@ -45,7 +45,7 @@ new session.
 
 At a cooperative stop:
 
-- `:UwvmHostTrace [all|wasip1|ros1|ros2]` displays retained call records.
+- `:UwvmHostTrace [all|wasip1|ros1|ros2|rosv2]` displays retained call records.
 - `:UwvmHostTraceBytes CALL SEGMENT` displays the recorded raw payload segment.
 - `:UwvmExportHostTrace /absolute/host/path/calls.json` saves human-readable JSON.
 - `:UwvmMemoryTags MODULE MEMORY OFFSET COUNT` displays actual bytes and their
@@ -67,3 +67,30 @@ Every asynchronous view checks that its original session and stopped frame
 still exist before displaying a reply. Stale replies are rejected. These
 commands expose only the VM-owned memory and code admitted by the controller;
 they do not inspect the VM host, native libraries or another process.
+
+## ROSv2 scene metadata
+
+At a cooperative stop, run `:UwvmScene authority` for effective grants,
+`:UwvmScene resources` for admitted resource metadata, `:UwvmScene policy` for
+configured and effective import exposure, or `:UwvmScene audit`
+for the process-wide audit counters. Each command opens an immutable buffer
+with up to eight rows. If `more` is true, run `:UwvmSceneNext` in that buffer.
+The continuation uses the same session and the exact decimal stop ID.
+The adapter requires full or read-only debug inspection. A denial or expired
+stop reports an error and leaves the earlier snapshot at its original stop.
+
+The end-to-end check attaches upstream nvim-dap to an already paused test VM,
+opens the real editor commands, and reads the JSON from their immutable
+buffers. Use a clean nvim-dap 0.9.0 Lua checkout (commit
+`04ce47fc5a6ef2b717f33c320fc003091cebac40`) and an unused output directory
+inside the project's `.tmp` tree. Select `--audit` and `--policy` for VM
+builds that implement those selectors. The policy check reads two pages at
+the same stop. [Upstream nvim-dap source](https://github.com/mfussenegger/nvim-dap/tree/04ce47fc5a6ef2b717f33c320fc003091cebac40)
+
+```sh
+/usr/bin/python3 tools/ros_scene/in_existing_cgroup.py /usr/bin/taskset -c 4-7 \
+  /usr/bin/flock ../uwvm2-ros-sdk-v2/.tmp/sdk-qualification.lock /usr/bin/python3 -B \
+  test/0084.ros-runtime/run_scene_neovim_live.py \
+  --runtime /path/to/uwvm2-ros --nvim-dap /path/to/nvim-dap \
+  --output .tmp/neovim-scene --audit --policy
+```

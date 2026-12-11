@@ -18,6 +18,7 @@
 # include <vector>
 # include <uwvm2/extension/memtag/tag_image.h>
 # include <uwvm2/runtime/checkpoint/feature_policy_schema.h>
+# include <uwvm2/runtime/checkpoint/memory_layout.h>
 #endif
 #ifndef UWVM_MODULE_EXPORT
 # define UWVM_MODULE_EXPORT
@@ -45,6 +46,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint
     inline constexpr ::std::uint64_t builtin_wasip1_binding_kind{0x3150495341575755u};
     inline constexpr ::std::size_t builtin_wasip1_binding_bytes{108u};
     inline constexpr ::std::uint64_t builtin_ros_v1_binding_kind{0x3156534f52575755u};
+    inline constexpr ::std::uint64_t builtin_ros_v2_binding_kind{0x3256534f52575755u};
 
     struct value_type
     {
@@ -123,12 +125,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint
         [[nodiscard]] inline bool valid_builtin_binding(object const& item) noexcept
         {
             auto const ros=item.words[0u]==builtin_ros_v1_binding_kind;
-            if(item.flags != 3u || (!ros && item.words[0u] != builtin_wasip1_binding_kind) ||
-                item.words[1u] == 0u || item.words[1u] > (ros?4u:1u) ||
-                item.words[2u] == 0u || item.words[2u] > (ros?64u:128u) || item.bytes.size() != builtin_wasip1_binding_bytes)
+            auto const rosv2=item.words[0u]==builtin_ros_v2_binding_kind;
+            auto const max_rev=ros?4u:1u;
+            auto const max_idx=rosv2?256u:(ros?64u:128u);
+            if(item.flags != 3u || (!ros && !rosv2 && item.words[0u] != builtin_wasip1_binding_kind) ||
+                item.words[1u] == 0u || item.words[1u] > max_rev ||
+                item.words[2u] == 0u || item.words[2u] > max_idx || item.bytes.size() != builtin_wasip1_binding_bytes)
             { return false; }
-            auto const magic=ros?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
-                ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'};
+            auto const magic=rosv2?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','2','B','0','1'}:
+                (ros?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
+                ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'});
             for(::std::size_t i{}; i != magic.size(); ++i)
             { if(item.bytes[i] != static_cast<::std::byte>(magic[i])) { return false; } }
             auto const get{[&](::std::size_t offset, ::std::uint64_t& value) noexcept
@@ -143,7 +149,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint
             }};
             ::std::uint64_t index{}, revision{}, parameters{}, results{};
             if(!get(12u,index) || !get(20u,revision) || !get(60u,parameters) || !get(68u,results) ||
-                index >= (ros?64u:128u) || index + 1u != item.words[2u] || revision != item.words[1u] || parameters > 16u || results > 16u)
+                index >= max_idx || index + 1u != item.words[2u] || revision != item.words[1u] || parameters > 16u || results > 16u)
             { return false; }
             bool digest{};
             for(::std::size_t i{28u}; i != 60u; ++i) { digest = digest || item.bytes[i] != ::std::byte{}; }
@@ -320,7 +326,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint
                 case object_kind::module:
                     if((item.flags == 0u ? !zeros_from(0u) :
                         item.flags != 1u || w[0u] != ::uwvm2::runtime::checkpoint::feature_policy_schema::revision ||
-                        !::uwvm2::runtime::checkpoint::feature_policy_schema::valid(w[1u], w[2u], w[3u]) || !zeros_from(4u)) ||
+                        !::uwvm2::runtime::checkpoint::feature_policy_schema::valid(w[1u], w[2u], w[3u]) || w[4u] > 7u || !zeros_from(5u)) ||
                        !item.links.empty() || !item.values.empty() || item.bytes.size() < 8u ||
                        item.bytes[0] != ::std::byte{} || item.bytes[1] != ::std::byte{'a'} || item.bytes[2] != ::std::byte{'s'} || item.bytes[3] != ::std::byte{'m'} ||
                        item.bytes[4] != ::std::byte{1u} || item.bytes[5] != ::std::byte{} || item.bytes[6] != ::std::byte{} || item.bytes[7] != ::std::byte{})
@@ -353,21 +359,26 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::debugger::checkpoint
                 case object_kind::table:
                 {
                     bool const is_memory{item.kind==object_kind::memory};
-                    if(item.flags > 1u || !zeros_from(is_memory?5u:4u) || !item.links.empty() ||
+                    if(item.flags > 1u || (!is_memory && !zeros_from(4u)) || !item.links.empty() ||
                        (!is_memory && !item.bytes.empty()) ||
                        (w[0] != 32u && w[0] != 64u) || w[1] < w[2] || w[1] > w[3] ||
                        (w[0] == 32u && w[3] > (is_memory ? 65536u : 0xffffffffu))) { return error::invalid_shape; }
                     if(is_memory)
                     {
-                        if(!item.values.empty() || w[3] > (::std::uint64_t{1u} << 48u) ||
-                           (item.flags != 0u && w[3] == (::std::numeric_limits<::std::uint64_t>::max)()) ||
-                           w[4]>8u) { return error::invalid_shape; }
+                        namespace ml = ::uwvm2::runtime::checkpoint::memory_layout;
+                        if(!item.values.empty() || !ml::valid(w[7], w[0], w[4]) ||
+                           w[3] > ::uwvm2::extension::adm::maximum_pages(w[0] == 64u, ml::ignored_bits(w[7]), w[4] != 0u, 16u))
+                        { return error::invalid_shape; }
                         // Untagged memories retain the entire standard 2^64-byte
                         // domain. Only tagged images need a representable byte count.
+                        namespace mt=::uwvm2::extension::memtag;
+                        mt::checkpoint_tag_image image{};
+                        if(!mt::split_checkpoint_tag_image(static_cast<unsigned>(w[4]),w[5],w[6],item.bytes,image))
+                        { return error::invalid_shape; }
                         if(w[4]==0u) { if(!item.bytes.empty()) { return error::invalid_shape; } }
                         else if(w[1]>(::std::numeric_limits<::std::uint64_t>::max)()/65536u ||
-                           !::uwvm2::extension::memtag::valid_tag_image(static_cast<unsigned>(w[0]),
-                               static_cast<unsigned>(w[4]),w[1]*65536u,item.bytes)) { return error::invalid_shape; }
+                           !image.valid(static_cast<unsigned>(w[0]),static_cast<unsigned>(w[4]),w[1]*65536u))
+                        { return error::invalid_shape; }
                     }
                     else if(item.values.size() != 1u || item.values[0].type.kind != value_kind::reference || item.flags != 0u ||
                         item.values[0].initialized != (w[1] != 0u)) { return error::invalid_shape; }

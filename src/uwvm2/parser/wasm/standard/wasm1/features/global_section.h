@@ -82,6 +82,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         bool requires_reference_types{}, requires_simd{};
         // Module-wide aggregate from successful constexpr decoding, including
         // table/element/data expressions even when no Global section is encoded.
+        ::std::size_t const_expr_opcode_count{};
         bool constant_expressions_require_extended_const{};
         unsigned extended_const_diagnostic_value{};
         ::uwvm2::parser::wasm::base::wasm1p1_error_subject extended_const_diagnostic_subject{};
@@ -90,7 +91,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
         unsigned reference_types_diagnostic_value{};
         ::uwvm2::parser::wasm::standard::wasm1::section::section_span_view sec_span{};
 
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::features::final_local_global_type<Fs...>> local_globals{};
+        ::uwvm2::utils::container::parser_vector<::uwvm2::parser::wasm::standard::wasm1::features::final_local_global_type<Fs...>> local_globals{};
     };
 
     /// @brief define handler for ::uwvm2::parser::wasm::standard::wasm1::type::global_type
@@ -194,6 +195,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             }
             else
             {
+                count_const_expr_opcode(module_storage, fs_para, section_curr, err);
                 switch(section_curr_c8)
                 {
                     [[unlikely]] case static_cast<::uwvm2::parser::wasm::standard::wasm1::type::op_basic_type>(
@@ -747,6 +749,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1::features
             ::uwvm2::parser::wasm::base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
         }
 
+        check_encoded_count(global_count, 3uz, global_count_next, section_end, ::uwvm2::parser::wasm::base::wasm_parse_error_code::invalid_global_count, err);
+        count_section_storage(module_storage, fs_para, global_count, sizeof(typename decltype(globalsec.local_globals)::value_type), section_curr, err);
         globalsec.local_globals.reserve(static_cast<::std::size_t>(global_count));
 
         ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 global_counter{};  // use for check

@@ -61,7 +61,7 @@ namespace uwvm2::uwvm::cmdline::params::details::wasithread_details
                 float ratio{};if(!model::parse_ratio(arguments[index+1],ratio))return fail();
                 auto system=model::inspect_system_ceiling();
                 if(!system.available||!model::scale_limit(system.effective,ratio,value))return fail();
-                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,u8"wasithread I1T ratio: system-ceiling=",system.effective,
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,u8"wasithread ratio: system-ceiling=",system.effective,
                     u8" kernel=",system.kernel,u8" process=",system.process,u8" cgroup=",system.cgroup,u8" admitted-limit=",value);
             }
             else if(!model::parse_limit(arguments[index+1],value))return fail();
@@ -76,7 +76,7 @@ namespace uwvm2::uwvm::cmdline::params::details::wasithread_details
 #endif
             {
                 auto quoted=diagnostic::quote_argument(diagnostic::view(target));
-                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,u8"wasithread I1T scope=",
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,u8"wasithread scope=",
                     ::fast_io::mnp::code_cvt(model::name(Scope)),u8" target=",::fast_io::mnp::code_cvt(::std::string_view{quoted.data(),quoted.size()}),u8" enabled=",value.enabled,
                     u8" interface=",::fast_io::mnp::code_cvt(model::name(value.interface)),u8" sealed=",value.sealed,
                     u8" mains=",value.occupied.mains,u8" extra=",value.occupied.children,u8" spawn-admissions=",value.occupied.spawn_admissions);

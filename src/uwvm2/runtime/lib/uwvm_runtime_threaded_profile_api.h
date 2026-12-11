@@ -175,6 +175,28 @@ namespace uwvm2::runtime::lib
         ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&) noexcept;
     extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_host_api(
         ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&) noexcept;
+    // Instruction-only configuration installs the default block limit.
+    extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_cli_with_ir_limits_host_api(
+        ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_ir_limits) noexcept;
+    extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_with_ir_limits_host_api(
+        ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_ir_limits) noexcept;
+    // Publish byte, instruction and basic-block quotas in one quiescent configuration.
+    extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_cli_with_llvm_module_limits_host_api(
+        ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits) noexcept;
+    extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_with_llvm_module_limits_host_api(
+        ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_module_limits) noexcept;
+    // Omitting relocations selects the default object ceiling. Explicit counts
+    // above maximum_unreserved_relocations must fit the per-child code grant.
+    extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_cli_with_llvm_limits_host_api(
+        ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_limits const&) noexcept;
+    extern "C++" [[nodiscard]] bool runtime_threaded_profile_configure_with_llvm_limits_host_api(
+        ::uwvm2::runtime::wasm_threads::threaded_profile_limits const&,
+        ::uwvm2::runtime::wasm_threads::threaded_llvm_limits const&) noexcept;
     // Cold loader namespace selection only, never execution permission.
     extern "C++" [[nodiscard]] bool runtime_threaded_profile_builtin_requested_host_api() noexcept;
     extern "C++" [[nodiscard]] threaded_policy_status runtime_threaded_profile_policy_host_api(

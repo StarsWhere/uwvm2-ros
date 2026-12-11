@@ -20,6 +20,7 @@
  ****************************************/
 
 module;
+#include <uwvm2/object/memory/linear/mmap_reservation.h>
 #include <uwvm2/utils/container/shared.h>
 #include <uwvm2/utils/control/wasithread.h>
 #include <uwvm2/utils/allocator/resource_limit.h>
@@ -29,6 +30,7 @@ module;
 #include <atomic>
 #include <array>
 #include <span>
+#include <string_view>
 #include <vector>
 #include <cstddef>
 #include <cstdlib>
@@ -36,6 +38,7 @@ module;
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 // macro
 #include <uwvm2/utils/macro/push_macros.h>
@@ -64,6 +67,7 @@ import uwvm2.parser.wasm.standard.wasm1p1.features;
 import uwvm2.parser.wasm.standard.wasm2.features;
 import uwvm2.parser.wasm.standard.wasm3.type;
 import uwvm2.validation.standard.wasm3.constant_expression;
+import uwvm2.validation.standard.wasm3.address_limits;
 import uwvm2.validation.standard.wasm3.reference_policy;
 import uwvm2.validation.standard.wasm3.value_immediate;
 import uwvm2.validation.standard.wasm3.declaration_policy;
@@ -71,13 +75,19 @@ import uwvm2.parser.wasm.binfmt.binfmt_ver1;
 import uwvm2.object;
 import uwvm2.uwvm.io;
 import uwvm2.uwvm.utils.ansies;
+import uwvm2.uwvm.utils.depend;
 import uwvm2.uwvm.imported.wasi.wasip1.storage;
 import uwvm2.uwvm.wasm;
 import uwvm2.uwvm.runtime.storage;
 import uwvm2.uwvm.runtime.runtime_mode;
 import uwvm2.uwvm.runtime.validator;
 import uwvm2.extension.memtag.globals;
+import uwvm2.extension.memtag.execution_policy;
+import uwvm2.extension.adm.types;
+import uwvm2.extension.memtag.instruction;
 import uwvm2.extension.memtag.checkpoint;
+import uwvm2.runtime.checkpoint.memory_layout;
+import uwvm2.extension.memtag.managed_allocations;
 import uwvm2.extension.memtag.debug_view;
 import uwvm2.extension.memtag.hardware_mte;
 import uwvm2.runtime.memtag.native_pointer;

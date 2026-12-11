@@ -169,7 +169,7 @@ def main():
     args = parser.parse_args()
     verify_gate()
     runtime, out = args.runtime.resolve(), args.output.resolve()
-    assert out.is_relative_to((ROOT.parent/'uwvm2-ros-sdk/.tmp').resolve())
+    assert any(out.is_relative_to(folder.resolve()) for folder in (ROOT/'.tmp', ROOT.parent/'uwvm2-ros-sdk/.tmp'))
     out.mkdir(parents=True, exist_ok=False)
     build_path = runtime.parent/'full-build-results.json'
     build = json.loads(build_path.read_text())
@@ -216,7 +216,7 @@ def main():
                         verify_gate()
                         command = [str(runtime), '--wasm-set-main-module-name', 'main', '--runtime-'+engine,
                                    '--runtime-compile-threads', '0', '--runtime-llvm-jit-cache-path', 'disable',
-                                   '--runtime-memtag-backend', 'software', *flags,
+                                   '--wasm-policy-global', 'runtime.memtag-backend', 'software', *flags,
                                    '--wasm-preload-library', str(images[1]), 'worker', '--run', str(images[0])]
                         start = time.monotonic()
                         result = subprocess.run(command, capture_output=True, timeout=60)

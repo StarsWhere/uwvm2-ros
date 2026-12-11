@@ -37,6 +37,8 @@
 # include <uwvm2/uwvm/runtime/macro/push_macros.h>
 // import
 # include <fast_io.h>
+# include <uwvm2/extension/adm/types.h>
+# include <uwvm2/extension/memtag/execution_policy.h>
 # include <uwvm2/utils/container/impl.h>
 # include <uwvm2/utils/allocator/fast_io_strict/impl.h>
 # include <uwvm2/parser/wasm/base/error_code.h>
@@ -49,6 +51,7 @@
 # include <uwvm2/object/impl.h>
 # include "tag_instance_identity.h"
 # include <uwvm2/uwvm/wasm/impl.h>
+# include <uwvm2/uwvm/runtime/runtime_mode/storage.h>
 #endif
 
 #ifndef UWVM_MODULE_EXPORT
@@ -160,7 +163,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
         initialized
     };
 
-    using local_defined_function_vec_storage_t = ::uwvm2::utils::container::vector<local_defined_function_storage_t>;
+    using local_defined_function_vec_storage_t = ::uwvm2::utils::container::initializer_vector<local_defined_function_storage_t>;
 
     template <::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
     inline consteval auto get_final_import_type_from_tuple(::uwvm2::utils::container::tuple<Fs...>) noexcept
@@ -218,7 +221,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
         bool is_opposite_side_imported{};
     };
 
-    using imported_function_vec_storage_t = ::uwvm2::utils::container::vector<imported_function_storage_t>;
+    using imported_function_vec_storage_t = ::uwvm2::utils::container::initializer_vector<imported_function_storage_t>;
 }
 
 UWVM_MODULE_EXPORT namespace fast_io::freestanding
@@ -488,9 +491,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
     // never intersect the resulting policy with the original declaration again.
     // The Wasm address-domain ceiling is independent of native allocation quota.
     [[nodiscard]] inline constexpr checkpoint_effective_memory_bounds_t checkpoint_effective_memory_bounds(
-        bool memory64, ::uwvm2::uwvm::wasm::type::module_memory_limit_t const& effective) noexcept
+        bool memory64, ::uwvm2::uwvm::wasm::type::module_memory_limit_t const& effective,
+        unsigned adm_bits = 0u, bool memtag = false) noexcept
     {
-        ::std::uint64_t const address_max{memory64 ? (::std::uint64_t{1u} << 48u) : 65536u};
+        auto const address_max{::uwvm2::extension::adm::maximum_pages(memory64, adm_bits, memtag, 16u)};
         auto const native_max{static_cast<::std::uint64_t>(effective.max)};
         return {static_cast<::std::uint64_t>(effective.min),
             effective.present_max && native_max < address_max ? native_max : address_max};
@@ -506,6 +510,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
 
         wasm_binfmt1_final_memory_type_t const* memory_type_ptr{};
         ::uwvm2::uwvm::wasm::type::module_memory_limit_t effective_limits{};
+        ::uwvm2::extension::memtag::owner_backend backend{::uwvm2::extension::memtag::default_owner_backend};
+        ::uwvm2::extension::memtag::runtime_tag_mode requested_mode{};
+        bool maintain_tags{true};
+        bool skip_tag_checks{};
+
+        [[nodiscard]] constexpr bool stores_memory_tags() const noexcept
+        { return memory_type_ptr != nullptr && memory_type_ptr->memtag && maintain_tags; }
+        [[nodiscard]] constexpr bool checks_memory_tags() const noexcept
+        { return !skip_tag_checks; }
     };
 
     struct imported_memory_storage_t
@@ -541,6 +554,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
 
         // Is the opposite side of this imported memory also imported or custom?
         bool is_opposite_side_imported{};
+        ::uwvm2::extension::memtag::runtime_tag_mode requested_mode{};
+        bool skip_tag_checks{};
     };
 }
 
@@ -913,6 +928,60 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
 {
     struct wasm_module_storage_t
     {
+        ::uwvm2::extension::memtag::module_memory_policy memory_policy{};
+
+        [[nodiscard]] constexpr ::uwvm2::extension::memtag::runtime_tag_mode memory_requested_mode(::std::size_t memory_index) const noexcept
+        {
+            auto const imports{imported_memory_vec_storage.size()};
+            if(memory_index < imports) { return imported_memory_vec_storage.index_unchecked(memory_index).requested_mode; }
+            auto const local{memory_index - imports};
+            if(local < local_defined_memory_vec_storage.size()) { return local_defined_memory_vec_storage.index_unchecked(local).requested_mode; }
+            return memory_policy.mode;
+        }
+        [[nodiscard]] constexpr bool memory_checks_tags(::std::size_t memory_index) const noexcept
+        {
+            auto const imports{imported_memory_vec_storage.size()};
+            if(memory_index < imports) { return !imported_memory_vec_storage.index_unchecked(memory_index).skip_tag_checks; }
+            auto const local{memory_index - imports};
+            if(local < local_defined_memory_vec_storage.size()) { return !local_defined_memory_vec_storage.index_unchecked(local).skip_tag_checks; }
+            return memory_policy.check_tags();
+        }
+        constexpr void set_memory_checks_tags(::std::size_t memory_index, bool checks) noexcept
+        {
+            auto const imports{imported_memory_vec_storage.size()};
+            if(memory_index < imports) { imported_memory_vec_storage.index_unchecked(memory_index).skip_tag_checks = !checks; return; }
+            auto const local{memory_index - imports};
+            if(local < local_defined_memory_vec_storage.size()) { local_defined_memory_vec_storage.index_unchecked(local).skip_tag_checks = !checks; }
+        }
+        [[nodiscard]] constexpr bool has_uniform_tagged_memory_checks(bool& checks_out) const noexcept
+        {
+            bool seen{};
+            bool value{memory_policy.check_tags()};
+            for(auto const& imp : imported_memory_vec_storage)
+            {
+                if(imp.import_type_ptr == nullptr || !imp.import_type_ptr->imports.storage.memory.memtag ||
+                   imp.requested_mode == ::uwvm2::extension::memtag::runtime_tag_mode::disabled) { continue; }
+                bool const c{!imp.skip_tag_checks};
+                if(seen && c != value) { return false; }
+                seen = true; value = c;
+            }
+            for(auto const& loc : local_defined_memory_vec_storage)
+            {
+                if(!loc.stores_memory_tags()) { continue; }
+                bool const c{!loc.skip_tag_checks};
+                if(seen && c != value) { return false; }
+                seen = true; value = c;
+            }
+            checks_out = value;
+            return true;
+        }
+        [[nodiscard]] constexpr bool effective_module_checks_tags() const noexcept
+        {
+            bool checks{memory_policy.check_tags()};
+            (void)has_uniform_tagged_memory_checks(checks);
+            return checks;
+        }
+        ::uwvm2::uwvm::runtime::runtime_mode::module_translation_policy translation{};
         // Native initializer and actual segment installation publish this cold
         // state. It is never read by ordinary memory/field guest instructions.
         ::uwvm2::runtime::gc::instance_collection_phase gc_collection_phase{};
@@ -948,49 +1017,49 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
         unsigned table_reference_types_diagnostic_value{}, global_reference_types_diagnostic_value{},
             element_reference_types_diagnostic_value{};
         bool memory_declarations_require_memory64{}, table_declarations_require_table64{},
-            memory_declarations_require_threads{}, memory_declarations_require_multi_memory{};
+            memory_declarations_require_threads{}, memory_declarations_require_multi_memory{}, memory_declarations_require_adm{}, memory_declarations_require_memtag{}, memory_declarations_require_custom_pages{};
         bool table_declarations_require_table_initializer{}, constant_expressions_require_extended_const{};
         unsigned extended_const_diagnostic_value{};
         ::uwvm2::parser::wasm::base::wasm1p1_error_subject extended_const_diagnostic_subject{};
         ::uwvm2::parser::wasm::base::constant_expression_opcode_requirements constant_expression_opcode_requirements{};
         bool code_declarations_require_exceptions{};
         bool tag_section_present{};
-        ::uwvm2::utils::container::vector<imported_tag_storage_t> imported_tag_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<imported_tag_storage_t> imported_tag_vec_storage{};
         // Each entry has a distinct instance identity, even when signatures match. Freeze before guest publication.
-        ::uwvm2::utils::container::vector<local_defined_tag_storage_t> local_defined_tag_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_tag_storage_t> local_defined_tag_vec_storage{};
 
         // func
-        ::uwvm2::utils::container::vector<imported_function_storage_t> imported_function_vec_storage{};
-        ::uwvm2::utils::container::vector<local_defined_function_storage_t> local_defined_function_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<imported_function_storage_t> imported_function_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_function_storage_t> local_defined_function_vec_storage{};
 
         // Runtime-owned import descriptors for command-line import binding rewrites.
         // Parser-owned descriptors are never mutated.
-        ::uwvm2::utils::container::vector<wasm_binfmt1_final_import_type_t> rewritten_import_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<wasm_binfmt1_final_import_type_t> rewritten_import_vec_storage{};
 
         // table
-        ::uwvm2::utils::container::vector<imported_table_storage_t> imported_table_vec_storage{};
-        ::uwvm2::utils::container::vector<local_defined_table_storage_t> local_defined_table_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<imported_table_storage_t> imported_table_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_table_storage_t> local_defined_table_vec_storage{};
 
         // memory
-        ::uwvm2::utils::container::vector<imported_memory_storage_t> imported_memory_vec_storage{};
-        ::uwvm2::utils::container::vector<local_defined_memory_storage_t> local_defined_memory_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<imported_memory_storage_t> imported_memory_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_memory_storage_t> local_defined_memory_vec_storage{};
 
         // global
-        ::uwvm2::utils::container::vector<imported_global_storage_t> imported_global_vec_storage{};
-        ::uwvm2::utils::container::vector<local_defined_global_storage_t> local_defined_global_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<imported_global_storage_t> imported_global_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_global_storage_t> local_defined_global_vec_storage{};
 
         // element
-        ::uwvm2::utils::container::vector<local_defined_element_storage_t> local_defined_element_vec_storage{};
-        ::uwvm2::utils::container::vector<local_defined_table_elem_storage_t> element_expr_funcref_vec_storage{};
-        ::uwvm2::utils::container::vector<void*> element_expr_externref_vec_storage{};
-        ::uwvm2::utils::container::vector<gc_reference> element_expr_gc_ref_vec_storage{};
-        ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32> declared_ref_funcidx_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_element_storage_t> local_defined_element_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_table_elem_storage_t> element_expr_funcref_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<void*> element_expr_externref_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<gc_reference> element_expr_gc_ref_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32> declared_ref_funcidx_vec_storage{};
 
         // code
-        ::uwvm2::utils::container::vector<local_defined_code_storage_t> local_defined_code_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_code_storage_t> local_defined_code_vec_storage{};
 
         // data
-        ::uwvm2::utils::container::vector<local_defined_data_storage_t> local_defined_data_vec_storage{};
+        ::uwvm2::utils::container::initializer_vector<local_defined_data_storage_t> local_defined_data_vec_storage{};
         // Preserve section presence separately from its count: absent and present-with-zero are semantically distinct
         // for bulk-memory instruction validation.
         ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32 data_count_section_count{};
@@ -998,7 +1067,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
 
         // LLVM JIT call_indirect uses a compact runtime table-view side structure.
 #if defined(UWVM_RUNTIME_LLVM_JIT)
-        ::uwvm2::utils::container::vector<llvm_jit_call_indirect_table_view_t> llvm_jit_call_indirect_table_views{};
+        ::uwvm2::utils::container::initializer_vector<llvm_jit_call_indirect_table_view_t> llvm_jit_call_indirect_table_views{};
 #endif
     };
     enum class runtime_table_reference_family : unsigned char { function, external, exception, gc };
@@ -1186,14 +1255,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
             ::uwvm2::object::global::wasm_ref_kind::wasm_exn;
         return retain_runtime_table_reference(table, reference);
     }
-    [[nodiscard]] inline constexpr bool runtime_memory_is_address64(
+    [[nodiscard]] inline constexpr wasm_binfmt1_final_memory_type_t const& runtime_memory_type(
         ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& module, ::std::size_t index) noexcept
     {
-        auto const declared_address64{[](auto const& memory) constexpr noexcept
-        {
-            if constexpr(requires { memory.address64; }) { return memory.address64; }
-            else { return false; }
-        }};
         auto const import_count{module.imported_memory_vec_storage.size()};
         if(index < import_count)
         {
@@ -1203,14 +1267,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
             if(declaration == nullptr || declaration->imports.type !=
                ::uwvm2::parser::wasm::standard::wasm1::type::external_types::memory) [[unlikely]]
             { ::fast_io::fast_terminate(); }
-            return declared_address64(declaration->imports.storage.memory);
+            return declaration->imports.storage.memory;
         }
         auto const local_index{index - import_count};
         if(local_index >= module.local_defined_memory_vec_storage.size()) [[unlikely]] { ::fast_io::fast_terminate(); }
         // Subtraction and the local bound prove that this declaration belongs to memory[index].
         auto const declaration{module.local_defined_memory_vec_storage.index_unchecked(local_index).memory_type_ptr};
         if(declaration == nullptr) [[unlikely]] { ::fast_io::fast_terminate(); }
-        return declared_address64(*declaration);
+        return *declaration;
+    }
+    [[nodiscard]] inline constexpr bool runtime_memory_is_address64(
+        ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& module, ::std::size_t index) noexcept
+    {
+        return []<typename Memory>(Memory const& memory) constexpr noexcept
+        {
+            if constexpr(requires { memory.address64; }) { return memory.address64; }
+            else { return false; }
+        }(runtime_memory_type(module, index));
     }
     [[nodiscard]] inline constexpr bool runtime_table_is_address64(
         ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& module, ::std::size_t index) noexcept
@@ -1247,43 +1320,45 @@ UWVM_MODULE_EXPORT namespace fast_io::freestanding
     template <>
     struct is_zero_default_constructible<::uwvm2::uwvm::runtime::storage::wasm_module_storage_t>
     {
-        inline static constexpr bool value = ::fast_io::freestanding::is_zero_default_constructible_v<
+        inline static constexpr bool value = ::fast_io::freestanding::is_zero_default_constructible_v<::uwvm2::extension::memtag::module_memory_policy> &&
+                                             ::fast_io::freestanding::is_zero_default_constructible_v<::uwvm2::uwvm::runtime::runtime_mode::module_translation_policy> &&
+                                             ::fast_io::freestanding::is_zero_default_constructible_v<
                                                  ::std::shared_ptr<::uwvm2::uwvm::runtime::storage::gc_object_store>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
                                                  ::std::shared_ptr<::uwvm2::uwvm::runtime::storage::gc_lease_owner>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::imported_function_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::imported_function_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_function_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_function_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_import_type_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_import_type_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::imported_table_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::imported_table_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_table_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_table_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::imported_memory_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::imported_memory_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::imported_global_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::imported_global_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_element_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_element_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<void*>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<void*>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_code_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_code_storage_t>> &&
                                              ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_data_storage_t>>
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_data_storage_t>>
 #if defined(UWVM_RUNTIME_LLVM_JIT)
                                              && ::fast_io::freestanding::is_zero_default_constructible_v<
-                                                    ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::llvm_jit_call_indirect_table_view_t>>
+                                                    ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::llvm_jit_call_indirect_table_view_t>>
 #endif
             ;
     };
@@ -1296,38 +1371,38 @@ UWVM_MODULE_EXPORT namespace fast_io::freestanding
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
                                                  ::std::shared_ptr<::uwvm2::uwvm::runtime::storage::gc_lease_owner>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::imported_function_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::imported_function_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_function_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_function_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_import_type_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::wasm_binfmt1_final_import_type_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::imported_table_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::imported_table_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_table_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_table_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::imported_memory_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::imported_memory_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::imported_global_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::imported_global_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_global_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_element_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_element_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<void*>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<void*>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_code_storage_t>> &&
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_code_storage_t>> &&
                                              ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                 ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::local_defined_data_storage_t>>
+                                                 ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::local_defined_data_storage_t>>
 #if defined(UWVM_RUNTIME_LLVM_JIT)
                                              && ::fast_io::freestanding::is_trivially_copyable_or_relocatable_v<
-                                                    ::uwvm2::utils::container::vector<::uwvm2::uwvm::runtime::storage::llvm_jit_call_indirect_table_view_t>>
+                                                    ::uwvm2::utils::container::initializer_vector<::uwvm2::uwvm::runtime::storage::llvm_jit_call_indirect_table_view_t>>
 #endif
             ;
     };

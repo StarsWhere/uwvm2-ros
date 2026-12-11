@@ -83,114 +83,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
         if(memory_begin == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
 # endif
 
-        bool const need_dynamic_determination_memory_size{memory.require_dynamic_determination_memory_size()};
-
-        if(need_dynamic_determination_memory_size)
+        // An access entirely inside the owner's VMA has hardware protection
+        // when every logical page is representable by host pages. Empty spans
+        // have no memory instruction to fault and still need a logical check.
+        auto const reserved{memory.get_acquire_reserved_space_ceil()};
+        if(!memory.require_dynamic_determination_memory_size() && wasm_bytes && offset < reserved && wasm_bytes <= reserved - offset) { return; }
+        auto const length{memory.memory_length_p->load(::std::memory_order_acquire)};
+        if(wasm_bytes > length || offset > length - wasm_bytes) [[unlikely]]
         {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-            if(memory.memory_length_p == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
-# endif
-
-            auto const memory_length{memory.memory_length_p->load(::std::memory_order_acquire)};
-
-            // There is no need to distinguish whether it is fully protected here, as the system will automatically check during expansion whether the expansion
-            // exceeds the limit. Therefore, using `memory_length` directly is sufficient for this determination.
-
-            // The remaining size does not support reading a single type.
-            // Here, since the custom page size is smaller than the platform page size, page protection cannot be used to determine whether a cross-page read is
-            // required. Therefore, an inter-page check must be performed.
-            if(wasm_bytes > memory_length || offset > memory_length - wasm_bytes) [[unlikely]]
-            {
-                ::uwvm2::object::memory::error::output_memory_error_and_terminate({
-                    .memory_idx = 0uz,
-                    .memory_offset = {.offset = static_cast<::std::uint_least64_t>(offset), .offset_65_bit = false},
-                    .memory_static_offset = 0u,
-                    .memory_length = static_cast<::std::uint_least64_t>(memory_length),
-                    .memory_type_size = wasm_bytes
-                });
-            }
-        }
-        else
-        {
-            bool const is_full_page_protection{memory.is_full_page_protection()};
-
-            // if (is_full_page_protection)
-            // Any operation within the bounds of the memory length data type is safe.
-            // | max_protection_space (SIZE_MAX) | custom_page_size | max_type_size | ... align to platform page size ... |
-            // no need to check
-
-            if(!is_full_page_protection)
-            {
-
-                // No dynamic checks are required, but static checks are necessary.
-
-                switch(memory.status)
-                {
-                    case ::uwvm2::object::memory::linear::mmap_memory_status_t::wasm32:
-                    {
-                        // Since there is a page at the boundary and a protection page of the maximum possible type, no type size reduction check is required
-                        // here.
-                        // | max_protection_space | custom_page_size | max_type_size | ... align to platform page size ... |
-                        if constexpr(::std::numeric_limits<::std::remove_cvref_t<decltype(offset)>>::max() >
-                                     ::std::numeric_limits<
-                                         ::std::remove_cvref_t<decltype(::uwvm2::object::memory::linear::max_partial_protection_wasm32_length)>>::max())
-                        {
-                            if(offset > ::uwvm2::object::memory::linear::max_partial_protection_wasm32_length) [[unlikely]]
-                            {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                                if(memory.memory_length_p == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
-# endif
-
-                                auto const memory_length{memory.memory_length_p->load(::std::memory_order_acquire)};
-                                ::uwvm2::object::memory::error::output_memory_error_and_terminate({
-                                    .memory_idx = 0uz,
-                                    .memory_offset = {.offset = static_cast<::std::uint_least64_t>(offset), .offset_65_bit = false},
-                                    .memory_static_offset = 0u,
-                                    .memory_length = static_cast<::std::uint_least64_t>(memory_length),
-                                    .memory_type_size = wasm_bytes
-                                });
-                            }
-                        }
-
-                        break;
-                    }
-                    case ::uwvm2::object::memory::linear::mmap_memory_status_t::wasm64:
-                    {
-                        // Since there is a page at the boundary and a protection page of the maximum possible type, no type size reduction check is required
-                        // here.
-                        // | max_protection_space | custom_page_size | max_type_size | ... align to platform page size ... |
-                        if constexpr(::std::numeric_limits<::std::remove_cvref_t<decltype(offset)>>::max() >
-                                     ::std::numeric_limits<
-                                         ::std::remove_cvref_t<decltype(::uwvm2::object::memory::linear::max_partial_protection_wasm64_length)>>::max())
-                        {
-                            if(offset > ::uwvm2::object::memory::linear::max_partial_protection_wasm64_length) [[unlikely]]
-                            {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                                if(memory.memory_length_p == nullptr) [[unlikely]] { ::uwvm2::utils::debug::trap_and_inform_bug_pos(); }
-# endif
-
-                                auto const memory_length{memory.memory_length_p->load(::std::memory_order_acquire)};
-                                ::uwvm2::object::memory::error::output_memory_error_and_terminate({
-                                    .memory_idx = 0uz,
-                                    .memory_offset = {.offset = static_cast<::std::uint_least64_t>(offset), .offset_65_bit = false},
-                                    .memory_static_offset = 0u,
-                                    .memory_length = static_cast<::std::uint_least64_t>(memory_length),
-                                    .memory_type_size = wasm_bytes
-                                });
-                            }
-                        }
-
-                        break;
-                    }
-                    [[unlikely]] default:
-                    {
-# if (defined(_DEBUG) || defined(DEBUG)) && defined(UWVM_ENABLE_DETAILED_DEBUG_CHECK)
-                        ::uwvm2::utils::debug::trap_and_inform_bug_pos();
-# endif
-                        ::std::unreachable();
-                    }
-                }
-            }
+            ::uwvm2::object::memory::error::output_memory_error_and_terminate({
+                .memory_idx = 0uz,
+                .memory_offset = {.offset = static_cast<::std::uint_least64_t>(offset), .offset_65_bit = false},
+                .memory_static_offset = 0u,
+                .memory_length = static_cast<::std::uint_least64_t>(length),
+                .memory_type_size = wasm_bytes
+            });
         }
     }
 
@@ -273,7 +180,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
     inline constexpr WasmType get_basic_wasm_type_from_memory_unlocked(::uwvm2::object::memory::linear::mmap_memory_t const& memory,
                                                                        ::std::size_t offset) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { return tagged_read_value_unlocked<WasmType>(memory,offset); }
 
         constexpr auto wasm_bytes{sizeof(WasmType)};
@@ -305,7 +212,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
     inline constexpr WasmType get_basic_wasm_type_from_memory_wasm32_unlocked(::uwvm2::object::memory::linear::mmap_memory_t const& memory,
                                                                               ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_t offset) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { return tagged_read_value_unlocked<WasmType>(memory,offset); }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -336,7 +243,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
     inline constexpr WasmType get_basic_wasm_type_from_memory_wasm64_unlocked(::uwvm2::object::memory::linear::mmap_memory_t const& memory,
                                                                               ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_wasm64_t offset) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { return tagged_read_value_unlocked<WasmType>(memory,offset); }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -382,7 +289,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                    ::std::size_t offset,
                                                                    WasmType value) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_store_value_unlocked(memory,offset,value); return; }
 
         constexpr auto wasm_bytes{sizeof(WasmType)};
@@ -410,7 +317,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                           ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_t offset,
                                                                           WasmType value) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_store_value_unlocked(memory,offset,value); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -442,7 +349,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                           ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_wasm64_t offset,
                                                                           WasmType value) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_store_value_unlocked(memory,offset,value); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -492,7 +399,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                         ::std::byte* begin,
                                                         ::std::byte* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<false>(memory,offset,begin,static_cast<::std::size_t>(end-begin))); return; }
 
         if(begin > end) [[unlikely]] { ::fast_io::fast_terminate(); }
@@ -509,7 +416,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                ::std::byte* begin,
                                                                ::std::byte* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<false>(memory,offset,begin,static_cast<::std::size_t>(end-begin))); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -541,7 +448,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                ::std::byte* begin,
                                                                ::std::byte* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<false>(memory,offset,begin,static_cast<::std::size_t>(end-begin))); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -591,7 +498,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                        ::std::byte const* begin,
                                                        ::std::byte const* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<true>(memory,offset,const_cast<::std::byte*>(begin),static_cast<::std::size_t>(end-begin))); return; }
 
         if(begin > end) [[unlikely]] { ::fast_io::fast_terminate(); }
@@ -608,7 +515,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                               ::std::byte const* begin,
                                                               ::std::byte const* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<true>(memory,offset,const_cast<::std::byte*>(begin),static_cast<::std::size_t>(end-begin))); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -640,7 +547,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                               ::std::byte const* begin,
                                                               ::std::byte const* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<true>(memory,offset,const_cast<::std::byte*>(begin),static_cast<::std::size_t>(end-begin))); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -687,7 +594,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
 
     inline constexpr void clear_memory_unlocked(::uwvm2::object::memory::linear::mmap_memory_t const& memory, ::std::size_t offset, ::std::size_t size) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_clear_unlocked(memory,offset,size); return; }
 
         check_memory_bounds_unlocked(memory, offset, size);
@@ -699,7 +606,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                        ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_t offset,
                                                        ::std::size_t size) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_clear_unlocked(memory,offset,size); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -730,7 +637,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                        ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_wasm64_t offset,
                                                        ::std::size_t size) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_clear_unlocked(memory,offset,size); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -774,7 +681,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
     inline constexpr WasmType get_basic_wasm_type_from_memory_unchecked_unlocked(::uwvm2::object::memory::linear::mmap_memory_t const& memory,
                                                                                  ::std::size_t offset) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { return tagged_read_value_unlocked<WasmType>(memory,offset); }
 
         if constexpr(::std::integral<WasmType>)
@@ -802,7 +709,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
     inline constexpr WasmType get_basic_wasm_type_from_memory_wasm32_unchecked_unlocked(::uwvm2::object::memory::linear::mmap_memory_t const& memory,
                                                                                         ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_t offset) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { return tagged_read_value_unlocked<WasmType>(memory,offset); }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -834,7 +741,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
         ::uwvm2::object::memory::linear::mmap_memory_t const& memory,
         ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_wasm64_t offset) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { return tagged_read_value_unlocked<WasmType>(memory,offset); }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -881,7 +788,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                              ::std::size_t offset,
                                                                              WasmType value) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_store_value_unlocked(memory,offset,value); return; }
 
         if constexpr(::std::integral<WasmType>)
@@ -905,7 +812,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                                     ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_t offset,
                                                                                     WasmType value) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_store_value_unlocked(memory,offset,value); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -937,7 +844,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                                     ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_wasm64_t offset,
                                                                                     WasmType value) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_store_value_unlocked(memory,offset,value); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -987,7 +894,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                   ::std::byte* begin,
                                                                   ::std::byte* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<false>(memory,offset,begin,static_cast<::std::size_t>(end-begin))); return; }
 
         if(begin > end) [[unlikely]] { ::fast_io::fast_terminate(); }
@@ -1002,7 +909,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                          ::std::byte* begin,
                                                                          ::std::byte* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<false>(memory,offset,begin,static_cast<::std::size_t>(end-begin))); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -1034,7 +941,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                          ::std::byte* begin,
                                                                          ::std::byte* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<false>(memory,offset,begin,static_cast<::std::size_t>(end-begin))); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -1084,7 +991,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                  ::std::byte const* begin,
                                                                  ::std::byte const* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<true>(memory,offset,const_cast<::std::byte*>(begin),static_cast<::std::size_t>(end-begin))); return; }
 
         if(begin > end) [[unlikely]] { ::fast_io::fast_terminate(); }
@@ -1099,7 +1006,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                         ::std::byte const* begin,
                                                                         ::std::byte const* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<true>(memory,offset,const_cast<::std::byte*>(begin),static_cast<::std::size_t>(end-begin))); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -1131,7 +1038,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                         ::std::byte const* begin,
                                                                         ::std::byte const* end) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { static_cast<void>(copy_guest_bytes_unlocked<true>(memory,offset,const_cast<::std::byte*>(begin),static_cast<::std::size_t>(end-begin))); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -1180,7 +1087,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                           ::std::size_t offset,
                                                           ::std::size_t size) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_clear_unlocked(memory,offset,size); return; }
  ::fast_io::freestanding::bytes_clear_n(memory.memory_begin + offset, size); }
 
@@ -1188,7 +1095,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                  ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_t offset,
                                                                  ::std::size_t size) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_clear_unlocked(memory,offset,size); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};
@@ -1219,7 +1126,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::imported::wasi::wasip1::memory
                                                                  ::uwvm2::imported::wasi::wasip1::abi::wasi_void_ptr_wasm64_t offset,
                                                                  ::std::size_t size) noexcept
     {
-        if(memory.memtag_shadow.enabled() || memory.sequentially_consistent_size)
+        if(memory.memtag_shadow.ignored_bits() || memory.sequentially_consistent_size)
         { tagged_clear_unlocked(memory,offset,size); return; }
 
         constexpr auto size_t_max{::std::numeric_limits<::std::size_t>::max()};

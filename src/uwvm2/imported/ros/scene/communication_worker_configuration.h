@@ -99,16 +99,36 @@ namespace uwvm2::imported::ros::scene::communication_worker_configuration
                     auto const& p=std::get<communication::topic_plan>(item.policy);auto type=find(input,configuration::family::type,p.type);
                     if(p.node!=node->selected||!type)return false;
                     auto const& schema=std::get<communication::type_plan>(type->policy);
-                    if(!compiled_type(schema,"std-string")&&!compiled_type(schema,"std-bool")&&
-                       !(schema.validate.bounded()&&schema.encoding=="cdr"&&schema.validate.bounded()->encoding()==bounded_message::layout::cdr))return false;
+                    bool any_compiled{};
+                    for(auto const& desc:communication::codecs::descriptors)if(compiled_type(schema,desc.codec)){any_compiled=true;break;}
+                    bool valid_bounded=schema.validate.bounded()&&(
+                        (schema.encoding=="cdr"&&schema.validate.bounded()->encoding()==bounded_message::layout::cdr)||
+                        (schema.encoding=="ros1"&&schema.validate.bounded()->encoding()==bounded_message::layout::ros1));
+                    if(!any_compiled&&!valid_bounded)return false;
                     break;
                 }
                 case configuration::family::service:
                 {
                     auto const& p=std::get<communication::service_plan>(item.policy);
                     auto request=find(input,configuration::family::type,p.request_type),response=find(input,configuration::family::type,p.response_type);
-                    if(p.node!=node->selected||!request||!response||!compiled_type(std::get<communication::type_plan>(request->policy),"set-bool-request")||
-                       !compiled_type(std::get<communication::type_plan>(response->policy),"set-bool-response"))return false;
+                    if(p.node!=node->selected||!request||!response)return false;
+                    auto const& req_schema=std::get<communication::type_plan>(request->policy);
+                    auto const& res_schema=std::get<communication::type_plan>(response->policy);
+                    if(auto const* srv=communication::codecs::find_service(p.service_type))
+                    {
+                        if(!compiled_type(req_schema,srv->request_codec)||!compiled_type(res_schema,srv->response_codec))return false;
+                    }
+                    else
+                    {
+                        auto valid_part=[&](communication::type_plan const& s,std::string_view s1,std::string_view s2)noexcept
+                        {
+                            auto b=s.validate.bounded();if(!b)return false;
+                            bool layout_ok=(s.encoding=="cdr"&&b->encoding()==bounded_message::layout::cdr)||(s.encoding=="ros1"&&b->encoding()==bounded_message::layout::ros1);
+                            auto id=std::string_view{s.type_identity};
+                            return layout_ok&&id.starts_with(p.service_type)&&(id.substr(p.service_type.size())==s1||id.substr(p.service_type.size())==s2);
+                        };
+                        if(!valid_part(req_schema,"_Request","Request")||!valid_part(res_schema,"_Response","Response")||req_schema.encoding!=res_schema.encoding)return false;
+                    }
                     break;
                 }
                 case configuration::family::action:

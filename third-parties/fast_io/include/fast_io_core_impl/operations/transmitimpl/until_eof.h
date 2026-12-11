@@ -22,38 +22,7 @@ template <typename optstmtype, typename instmtype, typename T>
 	requires(sizeof(typename optstmtype::output_char_type) == sizeof(typename instmtype::input_char_type))
 inline constexpr void transmit_until_eof_generic_main_impl(optstmtype &optstm, instmtype &instm, T &resultint)
 {
-	// Generic EOF transfer uses a fixed-size local element buffer while provider
-	// status CPOs remain free to supply a zero-copy implementation.
-	using input_char_type = typename instmtype::input_char_type;
-	using output_char_type = typename optstmtype::output_char_type;
-	::fast_io::details::local_operator_new_array_ptr<input_char_type> newptr(
-		::fast_io::details::transmit_buffer_size_cache<sizeof(input_char_type)>);
-	input_char_type *buffer_start{newptr.ptr};
-	input_char_type *buffer_end{newptr.ptr + newptr.size};
-	for (input_char_type *iter;
-		 (iter = ::fast_io::operations::decay::read_some_decay_dispatch(instm, buffer_start, buffer_end)) != buffer_start;)
-	{
-		// Forward each nonempty input block and accumulate its element count.
-		::std::size_t off{static_cast<::std::size_t>(iter - buffer_start)};
-		if constexpr (::std::same_as<output_char_type, input_char_type>)
-		{
-			// Matching character types write directly from the input buffer.
-			::fast_io::operations::decay::write_all_decay_dispatch(optstm, buffer_start, iter);
-		}
-		else
-		{
-			// Equal-width distinct types use an alias-safe output view.
-			using output_char_type_may_alias_const_ptrtp
-#if __has_cpp_attribute(__gnu__::__may_alias__)
-				[[__gnu__::__may_alias__]]
-#endif
-				= output_char_type const *;
-			::fast_io::operations::decay::write_all_decay_dispatch(
-				optstm, reinterpret_cast<output_char_type_may_alias_const_ptrtp>(buffer_start),
-				reinterpret_cast<output_char_type_may_alias_const_ptrtp>(iter));
-		}
-		transmit_integer_add_define(resultint, off);
-	}
+	::fast_io::details::transmit_copy_available<false>(optstm, instm, resultint);
 }
 
 /** @brief Transfers elements to EOF and returns the standard result type. */
@@ -62,7 +31,21 @@ inline constexpr ::fast_io::transmit_result transmit_until_eof_main_impl(optstmt
 {
 	::fast_io::uintfpos_t transmitted{};
 	uintfpos_transmit_reference_wrapper wrapper{__builtin_addressof(transmitted)};
-	::fast_io::details::transmit_until_eof_generic_main_impl(optstm, instm, wrapper);
+	if constexpr (::fast_io::details::transmit_direct_terminal_window<false, optstmtype, instmtype>)
+	{
+		if (::fast_io::details::transmit_try_direct_terminal_window<false>(optstm, instm, transmitted) ==
+			transmit_terminal_window_result::complete) [[likely]]
+		{
+			return {transmitted};
+		}
+		::fast_io::details::transmit_terminal_window_miss<
+			::fast_io::details::transmit_until_eof_generic_main_impl<optstmtype, instmtype,
+				uintfpos_transmit_reference_wrapper>>(optstm, instm, wrapper);
+	}
+	else
+	{
+		::fast_io::details::transmit_until_eof_generic_main_impl(optstm, instm, wrapper);
+	}
 	return {transmitted};
 }
 
@@ -157,17 +140,6 @@ inline constexpr decltype(auto) transmit_until_eof_decay_borrowed(optstmtype &op
 {
 	using output_observer_type = ::std::remove_cvref_t<optstmtype>;
 	using input_observer_type = ::std::remove_cvref_t<instmtype>;
-#if 0
-	if constexpr(::fast_io::status_output_stream<optstmtype>)
-	{
-		return status_transmit_until_eof_define(optstm,instm);
-	}
-	else if constexpr(::fast_io::status_input_stream<instmtype>)
-	{
-		return status_transmit_until_eof_define(optstm,instm);
-	}
-	else
-#endif
 	if constexpr (::fast_io::operations::decay::defines::has_complete_output_stream_mutex_protocol<
 					  output_observer_type>)
 	{
@@ -187,6 +159,12 @@ inline constexpr decltype(auto) transmit_until_eof_decay_borrowed(optstmtype &op
 		decltype(auto) unlocked_input{::fast_io::operations::decay::input_stream_unlocked_ref_decay(instm)};
 		return ::fast_io::operations::decay::transmit_until_eof_decay_borrowed(optstm, unlocked_input);
 	}
+	else if constexpr (::fast_io::details::has_transmit_eof_status<false, optstmtype, instmtype>)
+	{
+		// Both normalized and unlocked observers jointly prove the specialized EOF protocol.
+		return status_transmit_until_eof_define(optstm, instm);
+	}
+
 	else
 	{
 		// Execute standard-result EOF transfer on the unlocked observers.
@@ -217,6 +195,9 @@ transmit_until_eof_decay_dispatch(optstmtype &optstm, instmtype &instm)
 
 /** @brief Transfers elements to EOF with a caller-selected progress accumulator. */
 template <typename optstmtype, typename instmtype, typename T>
+#if defined(__HERBCEPTIONS__)
+	requires (!details::uses_checked_transmit_eof<false,false,optstmtype,instmtype>)
+#endif
 inline constexpr decltype(auto) transmit_until_eof_generic(optstmtype &&optstm, instmtype &&instm, T resultint)
 {
 	decltype(auto) input_observer{::fast_io::operations::input_stream_ref(instm)};
@@ -227,9 +208,26 @@ inline constexpr decltype(auto) transmit_until_eof_generic(optstmtype &&optstm, 
 	});
 }
 
-/** @brief Transfers elements to EOF and checked-finishes an eligible output. */
+#if defined(__HERBCEPTIONS__)
+template <typename O,typename I,typename T>
+	requires details::uses_checked_transmit_eof<false,false,O,I>
+inline constexpr void transmit_until_eof_generic(O &&out,I &&in,T count) throws
+{
+	decltype(auto) input{operations::input_stream_ref(in)};
+	basic_output_operation_guard<O &&> guard{out};
+	if constexpr (details::uses_checked_transmit_eof_loop<false,false,O,I>)
+		details::transmit_checked_eof<false>(guard.ref(),input,count);
+	else decay::transmit_until_eof_generic_decay_dispatch(guard.ref(),input,count);
+	details::finish_checked_transmit<O>(guard);
+}
+#endif
+
+/** @brief Runs the selected endpoints through their normal observation and checked-finish boundaries. */
 template <typename optstmtype, typename instmtype>
-inline constexpr decltype(auto) transmit_until_eof(optstmtype &&optstm, instmtype &&instm)
+#if defined(__HERBCEPTIONS__)
+	requires (!details::uses_checked_transmit_eof<false,true,optstmtype,instmtype>)
+#endif
+inline constexpr decltype(auto) transmit_until_eof_endpoints(optstmtype &&optstm, instmtype &&instm)
 {
 	decltype(auto) input_observer{::fast_io::operations::input_stream_ref(instm)};
 	::fast_io::operations::basic_output_operation_guard<optstmtype &&> guard{optstm};
@@ -237,6 +235,125 @@ inline constexpr decltype(auto) transmit_until_eof(optstmtype &&optstm, instmtyp
 		return ::fast_io::operations::decay::transmit_until_eof_decay_dispatch(output_observer, input_observer);
 	});
 }
+
+#if defined(__HERBCEPTIONS__)
+template <typename O,typename I>
+	requires details::uses_checked_transmit_eof<false,true,O,I>
+inline constexpr transmit_result transmit_until_eof_endpoints(O &&out,I &&in) throws
+{
+	decltype(auto) input{operations::input_stream_ref(in)};
+	basic_output_operation_guard<O &&> guard{out};
+	transmit_result result;
+	if constexpr (details::uses_checked_transmit_eof_loop<false,true,O,I>)
+	{
+		uintfpos_transmit_reference_wrapper progress{__builtin_addressof(result.transmitted)};
+		details::transmit_checked_eof<false>(guard.ref(),input,progress);
+	}
+	else result = decay::transmit_until_eof_decay_dispatch(guard.ref(),input);
+	details::finish_checked_transmit<O>(guard);
+	return result;
+}
+#endif
+
+} // namespace operations
+
+namespace details
+{
+template <bool Input,typename H>
+consteval bool equivalent_transcode_projection() noexcept
+{
+	if constexpr (!projectable_transcode_stage<Input,H>) return true;
+	else
+	{
+		using O = typename projected_transcode_stage<Input,H>::owner_type;
+		if constexpr (Input)
+			return requires(H &h,O &o) {
+				{ operations::input_stream_ref(o) } -> ::std::same_as<decltype(operations::input_stream_ref(h))>;
+			};
+		else return temporary_output_finish_enabled<::std::remove_cvref_t<H>> == temporary_output_finish_enabled<O> &&
+			requires(H &h,O &o) {
+				{ operations::output_stream_ref(o) } -> ::std::same_as<decltype(operations::output_stream_ref(h))>;
+			};
+	}
+}
+
+/** @brief A whole-operation provider or directional lock owns its observation boundary. */
+template <typename I,typename O>
+consteval bool plan_transcode_eof() noexcept
+{
+	if constexpr (!(projectable_transcode_stage<true,I> || projectable_transcode_stage<false,O>)) return false;
+	else
+	{
+		using In = ::std::remove_cvref_t<decltype(operations::input_stream_ref(::std::declval<I &>()))>;
+		using Out = ::std::remove_cvref_t<decltype(operations::output_stream_ref(::std::declval<O &>()))>;
+		return equivalent_transcode_projection<true,I>() && equivalent_transcode_projection<false,O>() &&
+			!operations::decay::defines::has_input_or_io_stream_mutex_ref_define<In> &&
+			!operations::decay::defines::has_output_or_io_stream_mutex_ref_define<Out> &&
+			!has_transmit_eof_status<false,Out,In> && !requires(Out &out,In &in,uintfpos_transmit_reference_wrapper counter) {
+				status_transmit_until_eof_generic_define(out,in,counter);
+			};
+	}
+}
+
+template <bool Observable,bool Eligible = true,typename I,typename O>
+constexpr auto prepare_transcode_transfer(I &&in,O &&out) noexcept
+{
+	return transcode_transfer_plan<I,O,Observable,Eligible && plan_transcode_eof<I,O>()>{
+		::std::forward<I>(in),::std::forward<O>(out)};
+}
+
+/** @brief Leave an existing finite pair customization on its original dispatch path. */
+template <bool Bytes,bool Exact,typename O,typename I>
+inline constexpr bool has_transmit_count_candidate = [] {
+	if constexpr (Bytes && Exact) return requires(O &o,I &i,uintfpos_t n) { status_transmit_bytes_all_define(o,i,n); };
+	else if constexpr (Bytes) return requires(O &o,I &i,uintfpos_t n) { status_transmit_bytes_some_define(o,i,n); };
+	else if constexpr (Exact) return requires(O &o,I &i,uintfpos_t n) { status_transmit_all_define(o,i,n); };
+	else return requires(O &o,I &i,uintfpos_t n) { status_transmit_some_define(o,i,n); };
+}();
+
+template <bool Bytes,bool Exact,typename I,typename O>
+constexpr auto prepare_counted_transcode(I &&in,O &&out) noexcept
+{
+	constexpr bool eligible = [] {
+		if constexpr (!projectable_transcode_stage<true,I> && !projectable_transcode_stage<false,O>)
+			return false;
+		else
+		{
+			using In = ::std::remove_cvref_t<decltype(operations::input_stream_ref(::std::declval<I &>()))>;
+			using Out = ::std::remove_cvref_t<decltype(operations::output_stream_ref(::std::declval<O &>()))>;
+			if constexpr (Bytes && !(::std::same_as<typename In::input_char_type,typename Out::output_char_type> &&
+				transcode_window_compatible<::std::byte,typename In::input_char_type,In> &&
+				transcode_window_compatible<::std::byte,typename Out::output_char_type,Out>))
+				return false;
+			else return !has_transmit_count_candidate<Bytes,Exact,Out,In>;
+		}
+	}();
+	return prepare_transcode_transfer<true,eligible>(::std::forward<I>(in),::std::forward<O>(out));
+}
+}
+
+namespace operations
+{
+/** @brief Runs adjacent stage recipes within the original transfer and terminal lifetime boundaries. */
+template <typename O,typename I>
+#if defined(__HERBCEPTIONS__)
+	requires (!details::uses_checked_transmit_eof<false,true,O,I>)
+#endif
+inline constexpr decltype(auto) transmit_until_eof(O &&out,I &&in)
+{
+	auto plan{details::prepare_transcode_transfer<false>(::std::forward<I>(in),::std::forward<O>(out))};
+	return operations::transmit_until_eof_endpoints(plan.output.endpoint(),plan.input.endpoint());
+}
+
+#if defined(__HERBCEPTIONS__)
+template <typename O,typename I>
+	requires details::uses_checked_transmit_eof<false,true,O,I>
+inline constexpr transmit_result transmit_until_eof(O &&out,I &&in) throws
+{
+	auto plan{details::prepare_transcode_transfer<false>(::std::forward<I>(in),::std::forward<O>(out))};
+	return operations::transmit_until_eof_endpoints(plan.output.endpoint(),plan.input.endpoint());
+}
+#endif
 
 } // namespace operations
 

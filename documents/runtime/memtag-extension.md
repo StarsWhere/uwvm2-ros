@@ -36,31 +36,41 @@ The extension is not part of WebAssembly Core 3.0. The pinned references are:
 
 ## Acceptance and execution policy
 
-The parser policy accepts the experimental instruction family by default.
-`--wasm-feature-disable-memtag-extension` rejects it during validation.
-`--runtime-disable-memtag` is the separate startup execution-policy switch:
-its lowering removes tag operations and checks while retaining
-ordinary address computation and required zeroing. Parser rejection also
-implies no tag execution. A guest cannot change either startup policy.
+A WasmMTE memory declares WasmADM and at least four ignored address bits.
+The parser accepts both extensions by default. The host can disable each one
+through a Wasm module policy.
 
-The existence of these switches does not establish the outstanding coverage
-listed above. Official Core-version presets must not silently change the
-independent extension policy.
-Cache keys, hot-update admission, imported-memory ownership and backend selection
-must preserve the effective policy.
+In a memory import or definition, the ADM flag `0x10` adds one raw byte
+immediately after the flags. It gives the number of ignored high bits, before
+the encoded page limits. The MTE flag `0x20` requests tag storage. Custom page
+sizes use flag `0x08` and append a u32 LEB page-size exponent after the limits.
+[Address masking and linear memory reservations](adm-memory-reservation.md)
+
+`runtime.memtag checked` and `runtime.memtag unchecked` select the accessing
+module's comparison policy. Both modes can share a software tag owner and
+retain explicit tag operations and global tagging. An owner configured with
+`runtime.memtag no` has no shadow or allocation tags.
+Status, tag width and extraction return zero. The start bit query returns the
+address width. Tag-only pointer operations return the input pointer.
+Subtraction uses ADM offsets, and zeroing operations
+perform a bounded data fill. All modes retain the declared ADM domain.
+Each module inherits the global mode and can override it through its group or
+single-module settings. A per-memory override takes precedence. The initializer
+resolves aliases and requires every reference to a disabled owner to select
+`no`. The default mode is `checked`.
+[Module policy keys and precedence](../command-line/wasm-module-policy.md)
 
 ## Fault timing and reporting
 
 With the default `--runtime-memtag-action crash`, `--runtime-memtag-mode sync` rejects a mismatched access before
-performing the load or store. Only when `--runtime-memtag-backend hardware` is explicitly selected,
-activation requests exactly SYNC and verifies the accepted thread policy.
+performing the load or store. A selected physical Arm owner requests synchronous
+faults and verifies the effective thread policy.
 This is the mode required when the deployment contract forbids a rejected
 store from changing its destination.
 
-With crash reporting, `--runtime-memtag-mode async` with either backend have a different
-contract: the offending access may execute, including a write, before the
-runtime enters terminal fault handling. They do not classify a mismatch as
-harmless, undo a write, or authorize resuming the faulted activation. Ordinary
+With crash reporting, `--runtime-memtag-mode async` can deliver a fault after
+the offending access, including a write, has executed. Execution then enters
+terminal fault handling. Ordinary
 linear-memory bounds checks and checked host-buffer transfers remain immediate
 in all modes. Pending tag faults are drained at the instrumented execution and
 host-effect boundaries; entering terminal handling still follows the immutable
@@ -98,6 +108,26 @@ both the range/tag proof and the actual byte operation; tag changes acquire that
 owner's exclusive gate. Relocation pins precede tag leases, and operations
 involving two owners acquire them in canonical owner order. Imported aliases
 refer to the same gate.
+
+On Linux x86-64, ordinary LLVM AOT can retain a reader through multiple
+scalar or SIMD accesses and explicit tag reads on one stable shared memory.
+Generated code checks for a waiting writer when admitting a reader and on
+loop back edges. It releases the reader before calls, potentially faulting
+operations outside the proved access, and function exits. A held reader uses
+the committed length it acquired as a lower bound. An access beyond that
+prefix releases the reader and checks the live length in the original bridge.
+The bridge receives the caller's ROS provenance just before the call. An
+explicit tag read still returns the allocation tag when ordinary access
+comparisons are off.
+
+The x86-64 threaded compiler can retain one reader count between ordinary
+scalar operations on a pinned, single ADM16 software owner. An acquire on
+entry observes the preceding writer's release. The reader's release publishes
+the complete data operation before the next exclusive retag or zeroing.
+Every scalar and every possible cycle in the original control-flow graph
+tests for a pending writer. Calls, diagnostics and exits release the reader.
+The live cancellation byte and acquired memory length still guard each
+operation. Checking modules compare every touched tag before the data effect.
 
 A tag lease must not span a native I/O operation, a quota wait, debugger
 notification, trap reporting or stack unwinding. Host input uses owned staging
@@ -318,25 +348,27 @@ well. Beyond that radius, tags may coincide. A later allocation can reuse a
 released tag. This policy detects some stale-pointer accesses and gives no
 cryptographic authority within shared Wasm memory.
 
-A reserved pointer cannot access bytes until activation. Existing access through
-the original base continues while the extent is reserved. Activation and release
-preserve data. Only successful `claimz` initializes the bytes to zero. Legacy
-tag-writing operations reject writes overlapping a registered extent, and reject
-a proposed tag conflicting with a registered neighbor. Ordinary byte stores
-still use the configured MTE access policy.
+A checked access through a reserved pointer fails its tag comparison until
+activation. The original base remains usable in that interval. Activation and
+release preserve the bytes. A successful `claimz` initializes them to zero.
+Tag-writing operations reject overlaps with a registered extent and conflicting
+colors on a registered neighbor.
 
-Disabling MTE makes all five operations return the input pointer. `claimz`
-still performs a bounds-checked zero fill. The existing checkpoint tag image
-carries shadow bytes only. During collection and fresh restore, enabled MTE
-requires each validated main and preloaded module to be compatible with that
-format. A managed instruction in any function, including unreachable code,
-or a nonempty linear global descriptor disqualifies the source. A replacement
-body is also refused if its bytes can encode a complete managed instruction.
-For replacement bodies this conservative check can match an immediate.
-Existing live registrations independently prevent capturing or overwriting the
-owner. Thread-history recording and replay apply the same source restriction
-before dispatching a guest instruction. Ordinary cold start independently
-constructs new owners and installs their manifest registrations.
+`runtime.memtag unchecked` preserves the five managed operations,
+their overlap and ownership rules, and their initialization effects. A full
+checkpoint records each tagged owner's shadow, active allocations, reservations
+and permanent global ranges. Restore binds this state to the same memory layout
+and aliases before publishing the owner. The receiving host selects a backend
+that can reproduce the saved tag field. Restoring to a fresh VM requires the
+matching modules, an admitted debugger stop and the usual host resource bindings.
+
+Older full checkpoints and the separate thread-history origin format carry
+only shadow bytes. Enabled MTE admits those formats for sources whose typed
+instructions and global descriptors require no managed allocations.
+The thread-history origin binds the original layout, physical backend and caller
+checks. Restoring a tag-only full checkpoint also checks replacement bodies for a
+possible managed instruction. Ordinary cold start installs the manifest
+registrations on the canonical memory owners.
 
 
 Normalization happens during validation and translation. Interpreter handlers,
@@ -359,13 +391,36 @@ The low-level shadow checker deliberately checks **every intersecting granule**;
 this access-safety primitive does not resolve historical opcode-store semantics
 by itself.
 
-The reference software geometry uses 16-byte granules, four tag bits at bit 28
-for memory32, and eight tag bits at bit 56 for memory64. The memory32 encoding
-therefore has a 256 MiB untagged address domain. This is a representation limit
-of that experimental ABI, not an added quota on ordinary untagged Wasm memory.
-Finite tags can collide, and same-granule overflows can retain a matching tag;
-memory tagging must not be described as deterministic detection of every memory
-bug or as equivalent to full AddressSanitizer coverage.
+The guest address has width W (32 or 64 bits). The memory's declaration supplies
+the number k of ignored high bits. An access clears those bits before computing
+the effective range. An MTE owner uses exactly four of the ignored bits as its
+tag, with one allocation tag per 16-byte granule.
+
+| New owner | Declared ADM bits | memory32 guest field | memory64 guest field | Native tag field |
+| --- | --- | --- | --- | --- |
+| Software | k ≥ 4 | [31:28] | [63:60] | Software shadow |
+| Arm MTE | 4 ≤ k ≤ 7 | [31:28] | [63:60] | [59:56] |
+| Arm MTE | k ≥ 8 | [27:24] | [59:56] | [59:56] |
+| Reserved Intel MTT | 4 ≤ k ≤ 6 | [31:28] | [63:60] | [60:57] |
+| Reserved Intel MTT | k ≥ 7 | [28:25] | [60:57] | [60:57] |
+
+Bit 0 is the least significant bit. The interpreter and LLVM extract the
+owner’s four guest tag bits into the native tag field after address checking.
+The direct memory64 field already occupies the native bit positions.
+Memory32 always places its tag in a 64-bit native pointer. An Intel MTT request
+requires a future CPU/OS backend with checked mappings, allocation tags and
+fault delivery. These guest declarations are independent of the SDK instrumented
+release ABI, `wasm64_adm16`.
+
+The declared ADM count k sets the address domain to 2^(W−k) bytes. Memory32
+ADM4 has a 256 MiB domain and ADM8 has a 16 MiB domain. Tagged memory64 keeps
+its existing native mapping limits. `memtag.tagbits` and `memtag.startbit` report
+the owner’s guest field. Imports, child memory copies, growth and same-owner
+updates preserve it. A full snapshot stores the original start s, with
+W−k ≤ s ≤ W−4. Either software or Arm MTE can restore any such field while
+preserving the guest pointer values. For example, memory64 ADM16 can restore
+bit 49 as its guest start and move those four bits to native [59:56] on Arm.
+Finite tags can collide, and two objects can share an addressable granule.
 
 ## Whole-range software checks
 
@@ -381,11 +436,10 @@ accesses and owner leases on migrated complete-operation paths. Atomic tag
 reads alone do not make a concurrent free/access race safe, and the current
 finite tag representation does not establish allocation-generation identity.
 
-Tag state must belong to the backing memory owner. Imported aliases share that
-state; separate memories and VM processes do not. All WASI and ROS descriptors,
-nested pointers and buffers need a tag-aware range proof before normalization
-or a host effect. Removing tags at host API ingress without checking them is
-not acceptable.
+Tag state belongs to the backing memory owner. All aliases use it. Host buffer
+transfers apply bounds checks and the calling module's tag-check policy before
+normalizing pointer values or performing a host effect. This applies to nested
+pointers as well as the outer descriptor.
 
 ## Qualified component boundaries
 
@@ -399,9 +453,7 @@ permissions; failure does not publish a partially tagged allocation.
 The scalar LLVM proof has executed 47,776 cases on each target: widths 1–16,
 every alignment, first/last granule failures and unchanged data after rejection.
 Non-x86 target execution uses QEMU. This is qualification of generated checking
-code, not a claim that all VM entry paths have been connected. Separate disabled
-IR tests cover all 20 encodings at both address widths; the undefined placeholder
-is rejected, and required zeroing remains.
+code, not a claim that all VM entry paths have been connected. Those historical suites predate the per-owner ADM geometry and module check controls.
 
 ## Global initialization
 
@@ -409,7 +461,7 @@ The sole accepted custom-section name is `uwvm.memtag.linear.globals`. Its
 payload is ULEB64 version `2`, ULEB64 entry count, then that many triples:
 ULEB32 module-local memory index, ULEB64 address, ULEB64 byte length. Memory64
 does not widen the memory index. The old `memtag.globals` name is explicitly
-rejected with a regeneration diagnostic, even with tag execution disabled.
+rejected with a regeneration diagnostic, even with ordinary access comparisons disabled.
 There is no v1 parser/visitor or fallback to memory zero. Duplicate new sections
 also fail admission.
 
@@ -425,11 +477,17 @@ The initializer reserves colors for every permanent global before publishing
 the first shadow change. A reservation excludes other objects on either side
 with at most 64 intervening bytes, including descriptors from another module
 importing the same memory. The selection sees both occupied shadow granules and
-unpublished reservations. A private thread instance uses its own directory.
-Threads borrowing a shared memory reuse the existing owner's directory.
+unpublished reservations. Among the remaining colors, it samples uniformly
+from the colors used by the fewest permanent objects on that owner. Hardware
+MTE counts colors by their low four bits. Each allocation minimizes the number
+of new same-color permanent pairs for the current set of legal colors. Distant
+objects can still share a color. Managed heap and stack allocations continue
+to sample over all legal colors. A private thread instance uses its own
+directory. Threads borrowing a shared memory reuse the existing owner's
+directory.
 
 A signed memory reset stages the replacement tag image and its permanent
-directory while execution is drained. A tagged migration may copy a complete
+directory with the same selection policy while execution is drained. A tagged migration may copy a complete
 permanent extent to a matching permanent extent. It must preserve one color
 across the whole destination and the required distance from its neighbors,
 including raw colored padding. Partial transfers and copies of dynamic lifetimes
@@ -464,12 +522,10 @@ segments. These operations can be valid in modules without any linear memory.
 Table64 indices can be i64 while GC array indices and lengths remain i32.
 Exception tags describe exception identities, not allocation tags.
 
-Integer fields and arrays may store a tagged linear pointer. Their field access
-preserves the full i32/i64 value; an eventual linear memory operation then checks
-the selected owner's address range and allocation tags. Masking an opaque
-reference or dropping the high bits of a stored numeric pointer would break
-this separation. In particular, memory64 software's eight tag bits cannot be
-silently reduced to the four bits of Arm MTE.
+Integer fields and arrays preserve the complete tagged pointer as an i32 or i64.
+A later linear access applies the selected owner's geometry, the caller's tag-check
+policy and the current memory bounds. The four-bit tag can occupy different
+positions on different memory64 owners.
 
 No guest `gc.tagstore` instruction is introduced. Giving guest code authority to
 recolor VM-managed objects cannot repair missing roots, unregistered native
@@ -477,7 +533,7 @@ escapes or a collector lifetime bug. Host allocator MTE/HWASan hardening is a
 separate implementation defense. No GC instruction family is defined; unknown domains, including domain 2,
 are rejected. This does not claim complete Core 3 combination coverage.
 
-## Stack lifetime and disabled execution
+## Stack lifetime and access comparisons
 
 The downstream compiler patch emits explicit stack-tag restoration using the
 original alloca pointer after every relevant replacement of its uses. This
@@ -491,11 +547,9 @@ integration. Instrumenting stack allocations and globals alone therefore does
 not establish heap use-after-free coverage. Each SDK allocator and language
 runtime needs a real allocation, reallocation and deallocation tagging path.
 
-All four zeroing forms must preserve their data-memory zeroing when tag
-execution is disabled. The pinned WAVM implementation is inconsistent for
-`randomstorez` and `untagstorez`; copying that inconsistency would change program
-behavior. Disabled JIT qualification must compare generated IR and machine
-code, not merely elapsed time.
+Zeroing instructions retain both their tag effects and byte initialization when
+ordinary comparisons are disabled. Explicit operations continue to use the
+owner's layout across stack allocation and release.
 
 ## Hardware qualification
 
@@ -539,7 +593,7 @@ Acceptance remains contingent on complete scalar, SIMD, atomic, bulk and
 host-interface coverage; memory growth and shared/imported memory lifecycle;
 interpreter/JIT trap parity; debugger tag displays and diagnostics; hot-update
 policy preservation; five-platform execution; actual Arm hardware performance;
-disabled-mode code equivalence; and measured SDK-level overhead.
+generated code with comparisons disabled; and measured SDK-level overhead.
 
 All language runtimes and allocators need an auditable instrumentation path.
 Mandatory SDK MTE builds must follow those results, rather than replace them.
@@ -593,9 +647,9 @@ All unimplemented encoding domains, including domain 2, fail validation.
 
 ## Violation reporting and delivery
 
-`--runtime-memtag-backend software|hardware` and
+`--wasm-policy-global runtime.memtag-backend software|auto|arm-mte|x86-mtt` and
 `--runtime-memtag-mode sync|async` select backend and timing independently.
-Software and sync are the defaults. The action defaults to `crash`:
+The defaults are `auto` and `sync`. The action defaults to `crash`.
 
 ```text
 --runtime-memtag-action crash
@@ -622,12 +676,10 @@ that closed slot. A deliberately shared output endpoint or a separate guest
 filesystem grant remains an explicit operator choice. Opening failure exits126;
 output failure exits123.
 
-Hardware crash mode uses OS-checked physical MTE. Hardware + silent-log still
-requires supported CPU/OS capability but uses precise software checks and
-software-owned memory to enumerate every violation and continue. Physical async
-faults can coalesce, and replaying a synchronous fault is not a safe continuation
-mechanism. This diagnostic combination is not physical hardware acceleration.
-Ordinary bounds remain immediate in every mode.
+Arm MTE crash mode uses OS-checked physical mappings. Continuing silent-log
+diagnostics need precise software comparisons for every affected granule.
+With that action, automatic selection uses software and a required physical
+backend is rejected.
 
 Orderly execution and host-call boundaries drain async records. Forced process
 termination or an immediate whole-process exit can interrupt outstanding async
@@ -637,37 +689,27 @@ sequence numbers identify order within the current process.
 
 ## Independent backend, timing and action axes
 
-All eight combinations are accepted as independent host launch choices:
+The selected timing and action apply across enabled callers.
 
-| Backend | Timing | Action | Access / delivery contract |
+| Owner | Timing | Action | Access and delivery contract |
 | --- | --- | --- | --- |
-| software (default) | sync (default) | crash (default) | Complete tag proof before the data access; mismatch terminates. |
-| software | sync | silent-log | Report each mismatching granule before continuing the access. |
-| software | async | crash | Software detects at the access; copied evidence terminates at a subsequent boundary. |
-| software | async | silent-log | Software detects precisely; value-only reports are drained at execution / host boundaries. |
-| hardware | sync | crash | OS-verified synchronous physical MTE low nibble; memory64 high nibble checked in software. |
-| hardware | sync | silent-log | Requires hardware support; precise software diagnostic execution preserves every violation and continues. |
-| hardware | async | crash | OS-verified asynchronous physical MTE low nibble; memory64 high nibble checked in software with deferred delivery. |
-| hardware | async | silent-log | Requires hardware support; precise software diagnostic execution and asynchronous report delivery. |
+| Software | Sync | Crash | Compare each touched granule before access and terminate on mismatch. |
+| Software | Sync | Silent-log | Report each mismatching granule before continuing. |
+| Software | Async | Crash | Detect at the access and terminate at a later delivery boundary. |
+| Software | Async | Silent-log | Copy precise evidence and drain at an execution or host boundary. |
+| Arm MTE | Sync | Crash | The OS verifies synchronous physical four-bit tag checking. |
+| Arm MTE | Async | Crash | The OS verifies asynchronous physical tag checking. A fault can arrive after the data access. |
 
-Example: `--runtime-memtag-backend hardware --runtime-memtag-mode sync
---runtime-memtag-action crash`. Omission selects **software + sync + crash**,
-including on an MTE-capable Arm system. Option order does not change the result.
-The historical mixed values `software-async` and `hardware-async` of
-`--runtime-memtag-mode` are rejected; there is no compatibility parser.
-Both hardware timing choices reject unsupported hosts instead of silently
-choosing software. Runtime-disabled MTE conflicts with explicit hardware or
-asynchronous execution. Offline validation does not execute or activate MTE.
+The default is **auto, sync, crash**. `auto` selects a usable physical
+backend for compatible owners and software otherwise. Explicit `arm-mte`
+and `x86-mtt` require their corresponding checked mapping implementation.
+A module configured to skip comparisons can share a software owner
+with modules that check its tags. An explicit physical owner reachable by an
+unchecked caller is a launch error.
 
-For direct LLVM guest accesses in hardware crash mode, a memory32 owner needs
-no software tag-array load: the complete four-bit tag is checked by the physical
-access. A memory64 owner retains one byte per 16-byte granule and compares only
-`tag & 0xf0` in software; the physical pointer carries `tag & 0x0f`. This preserves
-all eight bits instead of weakening the memory64 contract to four. The full
-bounds proof, both granules of a crossing access, owner identity, shared tag
-lease and checked host-transfer rules remain necessary. Marker queries still
-need the complete software shadow. No claims of eliminating all VM overhead or
-accelerating diagnostic continuation are implied by eliminating four tag bits.
+Direct LLVM accesses still prove the full linear-memory range. Physical Arm
+memory accesses use all four tag bits. Marker queries, directory operations,
+shared leases and host transfers also consult owner state.
 
 Linux capability admission uses OS HWCAPs and the actual per-thread `prctl`
 result. Instruction-only FEAT_MTE is insufficient; checked mappings require the
@@ -691,15 +733,17 @@ OS delivery latency or Apple EMTE. A published 40%/10% overhead comparison
 cannot substitute for native measurements of this implementation.
 
 
-## Command-line surface: five controls
+## Command-line controls
 
 | Control | Accepted values / effect | Default |
 | --- | --- | --- |
-| `--wasm-feature-disable-memtag-extension` | Reject the nonstandard extension and disable its execution. | Extension accepted |
-| `--runtime-disable-memtag` | Omit runtime tag checks/operations while preserving required zeroing. | Execution enabled |
+| `--wasm-policy-global parser.adm off` | Reject ADM memory declarations. | Extension accepted |
+| `--wasm-policy-global parser.memtag off` | Reject WasmMTE declarations, instructions and global metadata. | Extension accepted |
+| `--wasm-policy-global runtime.memtag checked\|unchecked\|no` | Default WasmMTE mode for modules. Group or single-module settings can override it. | `checked` |
+| `--wasm-policy-memory MODULE INDEX runtime.memtag checked\|unchecked\|no` | Override the mode of one imported or locally defined WasmMTE memory. | Inherited |
 | `--runtime-memtag-mode` | `sync`, `async` | `sync` |
 | `--runtime-memtag-action` | `crash`, or `silent-log` with mandatory `out`, `err`, or `path <PATH>` | `crash` |
-| `--runtime-memtag-backend` | `software`, `hardware` | `software` |
+| `--wasm-policy-global runtime.memtag-backend` | `auto`, `software`, `arm-mte`, `x86-mtt` | `auto` |
 
 Violation records carry `"action":"silent-log"`. The report stream is configured
 inside the action, independently of the ordinary `--log-output` stream. No
@@ -725,8 +769,8 @@ LLVM mismatch-edge weights are scheduling hints. They do not permit a compiler
 to assume a tag match or remove the ordinary bounds proof. The Arm physical
 pointer emitter uses the native allocator's complete canonical reservation as
 its witness; a guest address or alignment hint cannot supply that witness.
-Memory64 still checks the upper tag nibble in software. Memory32 physical crash
-mode still relies on an admitted OS-checked MTE mapping for all four tag bits.
+Physical Arm checks use the complete four-bit tag. The owner records its selected
+position for marker instructions and host access.
 
 Performance qualification records process CPU time and elapsed time separately,
 pins each before/current workload to the same CPU, and coordinates physical-core

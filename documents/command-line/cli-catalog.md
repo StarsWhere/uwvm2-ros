@@ -1,8 +1,7 @@
 # Complete advertised CLI catalog
 
-Generated from an actual Linux integration binary's `--help all`.
-This catalog contains every advertised primary command, its aliases in
-the usage line, and the binary's own description. Availability and
+The base catalog was generated from a Linux integration binary's `--help all`. The Wasm module policy, ADM, custom page size and reservation entries below follow the current option definitions.
+Each entry lists the primary command, aliases where applicable, and its description. Availability and
 supported transports still follow the ROS product policy. A registered
 platform-specific option is not proof that its backend is available.
 
@@ -15,7 +14,7 @@ Regenerate with `tools/documentation/generate_cli_reference.py --vm
 An existing exact help capture can instead be supplied with `--help-file`.
 The generator does not run a Guest or confer any permissions.
 
-Advertised primary commands: **290**.
+This catalog lists **247 primary commands**.
 
 ## `--debug-dump-force`
 
@@ -217,6 +216,14 @@ Reserve aggregate buffer bytes, object slots, read workspace and sealed leases; 
 
 Register an exact caller, callee and bounded message contract; no arbitrary export invocation.
 
+## `--ros-scene-call-audit`
+
+```text
+[--ros-scene-call-audit] <scope:str> <label:str> <mode:str> <records:u64> <bytes:u64> <rate-hz:u64> <burst:u64>
+```
+
+Audit completed ROSv2 imports to stderr with intersecting host-only limits. No guest payload is recorded.
+
 ## `--ros-scene-call-budget`
 
 ```text
@@ -224,6 +231,22 @@ Register an exact caller, callee and bounded message contract; no arbitrary expo
 ```
 
 Reserve cross-Wasm message storage; creates no authority.
+
+## `--ros-scene-call-buffer-capture`
+
+```text
+[--ros-scene-call-buffer-capture] <environment:str> <route:str> <submit|take|respond|result>
+```
+
+Persist the complete body of one successful registered message stage to the private host journal.
+
+## `--ros-scene-call-buffer-journal`
+
+```text
+[--ros-scene-call-buffer-journal] <fd:u32> <records:u64> <file-bytes:u64> <payload-bytes:u64>
+```
+
+Consume a private writable file descriptor for bounded host-only message capture.
 
 ## `--ros-scene-call-clear-input`
 
@@ -417,6 +440,14 @@ Require pinned mutual TLS 1.3 and provisioned peer clock evidence. Read the secr
 
 Require a compiled canonical operation shape for both driver request and reply.
 
+## `--ros-scene-dump-effective-policy`
+
+```text
+[--ros-scene-dump-effective-policy]
+```
+
+Validate and print bounded core scene authorization as JSON. Place last in a scene-only offline command.
+
 ## `--ros-scene-event-stream`
 
 ```text
@@ -471,7 +502,7 @@ Bind a finite local lifecycle graph; no native node or device authority.
 [--ros-scene-limit] <environment:str> <alias:str> <field:str> <value:str>
 ```
 
-Set a capacity or explicit attenuation field; finite window budgets require delivery=may-reject.
+Set a capacity or rate limit. Finite window budgets require delivery=may-reject.
 
 ## `--ros-scene-log-diagnostic-budget`
 
@@ -567,7 +598,7 @@ Reserve aggregate model sessions, requests, pinned inputs, outputs and workspace
 [--ros-scene-model-capacity] <environment:str> <alias:str> <sessions:u64> <requests:u64> <input-bytes:u64> <input-count:u64> <parameter-bytes:u64> <output-bytes:u64> <output-items:u64> <workspace:u64> <deadline-ns:u64>
 ```
 
-Set one model binding's finite reservations and deadline; independent of optional rate attenuation.
+Set one model binding's finite reservations and deadline independently of optional rate limits.
 
 ## `--ros-scene-model-channel`
 
@@ -783,7 +814,7 @@ Select a trusted inherited descriptor; activation requires a nonblocking read-on
 [--ros-scene-sensor-limit] <environment:str> <alias:str> <name:str> <value:u64>
 ```
 
-Set one mandatory finite sensor capacity after its definition; does not add rate attenuation.
+Set one mandatory finite sensor capacity after its definition. Configure rate limits separately.
 
 ## `--ros-scene-sensor-profile`
 
@@ -873,14 +904,6 @@ Write runtime compiler logs to stdout, stderr, or a dedicated file.
 
 Start the LLVM JIT debugger; default to full debug permissions unless --debug-permissions is explicit.
 
-## `--runtime-disable-memtag`
-
-```text
-[--runtime-disable-memtag]
-```
-
-Disable WasmMTE tag execution and checks while retaining memory-zeroing semantics; extension validation remains enabled.
-
 ## `--runtime-int`
 
 ```text
@@ -913,21 +936,13 @@ Explicit Linux-only process seal (PR_SET_DUMPABLE=0) before execution for authen
 
 Use native LLVM exception dispatch; auto resolves to native-unwind. No instruction-based EH fallback.
 
-## `--runtime-llvm-jit-full-policy`
+## `--runtime-memory-reservation`
 
 ```text
-[--runtime-llvm-jit-full-policy|-Rllvm-full-policy] [auto|debug|legacy-light|pb-o1|pb-o2|pb-o3]
+[--runtime-memory-reservation] pool <bytes> | participants <count> | memory <module> <local-index> <data-bytes>
 ```
 
-Select the full-module LLVM AOT strategy policy.
-
-## `--runtime-llvm-jit-policy`
-
-```text
-[--runtime-llvm-jit-policy|-Rllvm-policy] [debug|default|fast-compile|balanced|max]
-```
-
-Select the high-level full-module LLVM AOT strategy policy.
+Set the process-wide reservation pool, its participant count or the data quota of one owning memory definition.
 
 ## `--runtime-memtag-action`
 
@@ -936,14 +951,6 @@ Select the high-level full-module LLVM AOT strategy policy.
 ```
 
 MTE action: crash (default), or silent-log with an explicit independent out, err, or path destination. Record every violation and continue; path appends JSON records. --log-output never redirects MTE reports. Bounds and host permissions remain enforced; report I/O failure terminates.
-
-## `--runtime-memtag-backend`
-
-```text
-[--runtime-memtag-backend] <software|hardware>
-```
-
-MTE backend: software (default), or hardware. Unsupported hardware/OS combinations are launch errors. Silent-log diagnostics use precise software detection to preserve every violation.
 
 ## `--runtime-memtag-mode`
 
@@ -960,46 +967,6 @@ MTE timing: sync (default), or async. Independent of backend and fault action; o
 ```
 
 Set the scheduling policy for extra runtime compile threads.
-
-## `--runtime-uwvm-int-disable-delay-local`
-
-```text
-[--runtime-uwvm-int-disable-delay-local|-Rint-no-delay-local]
-```
-
-Disable uwvm-int delay-local peepholes.
-
-## `--runtime-uwvm-int-disable-loop-unwind`
-
-```text
-[--runtime-uwvm-int-disable-loop-unwind|-Rint-no-loop-unwind]
-```
-
-Disable uwvm-int loop-unwind translation.
-
-## `--runtime-uwvm-int-enable-instruction-reorder`
-
-```text
-[--runtime-uwvm-int-enable-instruction-reorder|-Rint-reorder]
-```
-
-Enable experimental uwvm-int register-ring-aware instruction reorder.
-
-## `--runtime-uwvm-int-loop-unwind-max-size`
-
-```text
-[--runtime-uwvm-int-loop-unwind-max-size|-Rint-loop-unwind-size] <bytes:size_t>
-```
-
-Set the uwvm-int loop-unwind Wasm body byte-size budget.
-
-## `--runtime-uwvm-int-set-opcode-conbination-level`
-
-```text
-[--runtime-uwvm-int-set-opcode-conbination-level|-Rint-op-conbine-level] [disable|soft]
-```
-
-Set the uwvm-int opcode conbination peephole level.
 
 ## `--secure`
 
@@ -1084,10 +1051,10 @@ Explicit Linux CLI SIGINT/SIGTERM delivery to the Source-owned WASI pipe; separa
 ## `--wasi-threads`
 
 ```text
-[--wasi-threads] <max-active> <max-spawns> <native-stack-bytes> <per-child-storage> <per-child-code> <shared-memory-bytes>
+[--wasi-threads] <max-active> <max-spawns> <native-stack-bytes> <per-child-storage> <per-child-code[:llvm-ir-instructions[:llvm-basic-blocks]][,relocations=N]> <shared-memory-bytes>
 ```
 
-Select WASI Threads; max-active/max-spawns accept unlimited. Four finite storage capacities bound each Guest/compiler mapping, including guards.
+Select WASI Threads. Both counts accept unlimited. Stack bytes include guards. Per-module LLVM defaults are 1048576 instructions and 262144 blocks. CODE:INSTRUCTIONS:BLOCKS allows up to 16777216 instructions and 4194304 blocks. Above 4194304 instructions or 1048576 blocks, grant 64 bytes per requested instruction or 128 bytes per requested block respectively. The default ELF relocation limit is 131072. An explicit count above 65536 requires 512 code bytes per requested relocation.
 
 ## `--wasip1-allow-overlapping-mount-paths`
 
@@ -1913,350 +1880,6 @@ Floor a finite f32 ratio in [0,1] of the observable system thread ceiling. No au
 
 Set the dependency-check recursion limit (0 = unlimited).
 
-## `--wasm-feature-disable-bulk-memory`
-
-```text
-[--wasm-feature-disable-bulk-memory|-WFD-bulk-memory]
-```
-
-Disable the WebAssembly bulk-memory feature.
-
-## `--wasm-feature-disable-exceptions`
-
-```text
-[--wasm-feature-disable-exceptions|-WFD-exceptions]
-```
-
-Disable the WebAssembly exceptions feature.
-
-## `--wasm-feature-disable-extended-const`
-
-```text
-[--wasm-feature-disable-extended-const|-WFD-extended-const]
-```
-
-Disable the WebAssembly extended-const feature.
-
-## `--wasm-feature-disable-function-references`
-
-```text
-[--wasm-feature-disable-function-references|-WFD-function-references]
-```
-
-Disable the WebAssembly function-references feature.
-
-## `--wasm-feature-disable-gc`
-
-```text
-[--wasm-feature-disable-gc|-WFD-gc]
-```
-
-Disable the WebAssembly gc feature.
-
-## `--wasm-feature-disable-memory64`
-
-```text
-[--wasm-feature-disable-memory64|-WFD-memory64]
-```
-
-Disable the WebAssembly memory64 feature.
-
-## `--wasm-feature-disable-memtag-extension`
-
-```text
-[--wasm-feature-disable-memtag-extension]
-```
-
-Reject the nonstandard WasmMTE extension (enabled by default); also disable its execution.
-
-## `--wasm-feature-disable-multi-memory`
-
-```text
-[--wasm-feature-disable-multi-memory|-WFD-multi-memory]
-```
-
-Disable the WebAssembly multi-memory feature.
-
-## `--wasm-feature-disable-multi-value`
-
-```text
-[--wasm-feature-disable-multi-value|-WFD-multi-value]
-```
-
-Disable the WebAssembly multi-value feature.
-
-## `--wasm-feature-disable-multiple-tables`
-
-```text
-[--wasm-feature-disable-multiple-tables|-WFD-multiple-tables]
-```
-
-Disable the WebAssembly multiple-tables feature.
-
-## `--wasm-feature-disable-nontrapping-float-to-int`
-
-```text
-[--wasm-feature-disable-nontrapping-float-to-int|-WFD-nontrapping-float-to-int]
-```
-
-Disable the WebAssembly nontrapping-float-to-int feature.
-
-## `--wasm-feature-disable-reference-types`
-
-```text
-[--wasm-feature-disable-reference-types|-WFD-reference-types]
-```
-
-Disable the WebAssembly reference-types feature.
-
-## `--wasm-feature-disable-relaxed-simd`
-
-```text
-[--wasm-feature-disable-relaxed-simd|-WFD-relaxed-simd]
-```
-
-Disable the WebAssembly relaxed-simd feature.
-
-## `--wasm-feature-disable-sign-extension`
-
-```text
-[--wasm-feature-disable-sign-extension|-WFD-sign-extension]
-```
-
-Disable the WebAssembly sign-extension feature.
-
-## `--wasm-feature-disable-simd`
-
-```text
-[--wasm-feature-disable-simd|-WFD-simd]
-```
-
-Disable the WebAssembly simd feature.
-
-## `--wasm-feature-disable-table-initializer`
-
-```text
-[--wasm-feature-disable-table-initializer|-WFD-table-initializer]
-```
-
-Disable the WebAssembly table-initializer feature.
-
-## `--wasm-feature-disable-table-instructions`
-
-```text
-[--wasm-feature-disable-table-instructions|-WFD-table-instructions]
-```
-
-Disable the WebAssembly table-instructions feature.
-
-## `--wasm-feature-disable-table64`
-
-```text
-[--wasm-feature-disable-table64|-WFD-table64]
-```
-
-Disable the WebAssembly table64 feature.
-
-## `--wasm-feature-disable-tail-call`
-
-```text
-[--wasm-feature-disable-tail-call|-WFD-tail-call]
-```
-
-Disable the WebAssembly tail-call feature.
-
-## `--wasm-feature-disable-threads`
-
-```text
-[--wasm-feature-disable-threads|-WFD-threads]
-```
-
-Disable the WebAssembly threads feature.
-
-## `--wasm-feature-enable-bulk-memory`
-
-```text
-[--wasm-feature-enable-bulk-memory|-WFE-bulk-memory]
-```
-
-Enable the WebAssembly bulk-memory feature.
-
-## `--wasm-feature-enable-exceptions`
-
-```text
-[--wasm-feature-enable-exceptions|-WFE-exceptions]
-```
-
-Enable the WebAssembly exceptions feature.
-
-## `--wasm-feature-enable-extended-const`
-
-```text
-[--wasm-feature-enable-extended-const|-WFE-extended-const]
-```
-
-Enable the WebAssembly extended-const feature.
-
-## `--wasm-feature-enable-function-references`
-
-```text
-[--wasm-feature-enable-function-references|-WFE-function-references]
-```
-
-Enable the WebAssembly function-references feature.
-
-## `--wasm-feature-enable-gc`
-
-```text
-[--wasm-feature-enable-gc|-WFE-gc]
-```
-
-Enable the WebAssembly gc feature.
-
-## `--wasm-feature-enable-memory64`
-
-```text
-[--wasm-feature-enable-memory64|-WFE-memory64]
-```
-
-Enable the WebAssembly memory64 feature.
-
-## `--wasm-feature-enable-multi-memory`
-
-```text
-[--wasm-feature-enable-multi-memory|-WFE-multi-memory]
-```
-
-Enable the WebAssembly multi-memory feature.
-
-## `--wasm-feature-enable-multi-value`
-
-```text
-[--wasm-feature-enable-multi-value|-WFE-multi-value]
-```
-
-Enable the WebAssembly multi-value feature.
-
-## `--wasm-feature-enable-multiple-tables`
-
-```text
-[--wasm-feature-enable-multiple-tables|-WFE-multiple-tables]
-```
-
-Enable the WebAssembly multiple-tables feature.
-
-## `--wasm-feature-enable-nontrapping-float-to-int`
-
-```text
-[--wasm-feature-enable-nontrapping-float-to-int|-WFE-nontrapping-float-to-int]
-```
-
-Enable the WebAssembly nontrapping-float-to-int feature.
-
-## `--wasm-feature-enable-reference-types`
-
-```text
-[--wasm-feature-enable-reference-types|-WFE-reference-types]
-```
-
-Enable the WebAssembly reference-types feature.
-
-## `--wasm-feature-enable-relaxed-simd`
-
-```text
-[--wasm-feature-enable-relaxed-simd|-WFE-relaxed-simd]
-```
-
-Enable the WebAssembly relaxed-simd feature.
-
-## `--wasm-feature-enable-sign-extension`
-
-```text
-[--wasm-feature-enable-sign-extension|-WFE-sign-extension]
-```
-
-Enable the WebAssembly sign-extension feature.
-
-## `--wasm-feature-enable-simd`
-
-```text
-[--wasm-feature-enable-simd|-WFE-simd]
-```
-
-Enable the WebAssembly simd feature.
-
-## `--wasm-feature-enable-table-initializer`
-
-```text
-[--wasm-feature-enable-table-initializer|-WFE-table-initializer]
-```
-
-Enable the WebAssembly table-initializer feature.
-
-## `--wasm-feature-enable-table-instructions`
-
-```text
-[--wasm-feature-enable-table-instructions|-WFE-table-instructions]
-```
-
-Enable the WebAssembly table-instructions feature.
-
-## `--wasm-feature-enable-table64`
-
-```text
-[--wasm-feature-enable-table64|-WFE-table64]
-```
-
-Enable the WebAssembly table64 feature.
-
-## `--wasm-feature-enable-tail-call`
-
-```text
-[--wasm-feature-enable-tail-call|-WFE-tail-call]
-```
-
-Enable the WebAssembly tail-call feature.
-
-## `--wasm-feature-enable-threads`
-
-```text
-[--wasm-feature-enable-threads|-WFE-threads]
-```
-
-Enable the WebAssembly threads feature.
-
-## `--wasm-feature-wasm1p1`
-
-```text
-[--wasm-feature-wasm1p1|--wasm-feature-wasm1.1|-WF1.1|-WF1p1|-WFwasm1.1|-WFwasm1p1]
-```
-
-Select the WebAssembly 1.1 baseline; explicit feature enable/disable switches override it.
-
-## `--wasm-feature-wasm2`
-
-```text
-[--wasm-feature-wasm2|-WF2|-WFwasm2]
-```
-
-Select the WebAssembly 2.0 baseline; explicit feature enable/disable switches override it.
-
-## `--wasm-feature-wasm3`
-
-```text
-[--wasm-feature-wasm3|-WF3|-WFwasm3]
-```
-
-Select the default WebAssembly 3.0 baseline plus threads; WasmMTE remains enabled unless explicitly disabled. Explicit feature enable/disable switches override the baseline.
-
-## `--wasm-feature-wasmmvp`
-
-```text
-[--wasm-feature-wasmmvp|--wasm-feature-mvp|-WFmvp|-WFwasmmvp|-WFwasm1|-WF1]
-```
-
-Select the MVP baseline; explicit feature enable/disable switches override it.
-
 ## `--wasm-memory-grow-strict`
 
 ```text
@@ -2264,6 +1887,64 @@ Select the MVP baseline; explicit feature enable/disable switches override it.
 ```
 
 Report recoverable host allocation/commit failures from `memory.grow` as -1; Wasm limit failures return -1 in either mode.
+
+## `--wasm-policy-global`
+
+```text
+[--wasm-policy-global] <key> <value>
+```
+
+Set a default Wasm parser, initializer or runtime policy before loading any module.
+
+## `--wasm-policy-global-add-module`
+
+```text
+[--wasm-policy-global-add-module] <module>
+```
+
+Bind a Wasm module explicitly to global policy. A named module can belong to
+one policy scope.
+
+## `--wasm-policy-group`
+
+```text
+[--wasm-policy-group] <group> <key> <value>
+```
+
+Override a Wasm policy setting for members of a named group.
+
+## `--wasm-policy-group-add-module`
+
+```text
+[--wasm-policy-group-add-module] <group> <module>
+```
+
+Bind a Wasm module name to one policy group. Membership is independent of WASI.
+
+## `--wasm-policy-memory-backend`
+
+```text
+[--wasm-policy-memory-backend] <module> <local-definition-index> <software|auto|arm-mte|x86-mtt>
+```
+
+Select the tag backend for one local memory definition of its owner module.
+
+## `--wasm-policy-memory`
+
+```text
+[--wasm-policy-memory] <module> <memory-index> runtime.memtag <checked|unchecked|no>
+```
+
+Set the WasmMTE mode for one imported or locally defined memory at its module
+memory index.
+
+## `--wasm-policy-single`
+
+```text
+[--wasm-policy-single] <module> <key> <value>
+```
+
+Override a global Wasm policy setting for a named module in the single-module scope.
 
 ## `--wasm-preload-library`
 
@@ -2281,13 +1962,13 @@ Preload a Wasm module as a dynamic library; an optional rename sets its module n
 
 Rewrite a Wasm file module's import binding during runtime initialization; original exports are not renamed.
 
-## `--wasm-set-initializer-limit`
+## `--wasm-process-initializer-limit`
 
 ```text
-[--wasm-set-initializer-limit|-Wilim] <type:str> <limit:size_t>
+[--wasm-process-initializer-limit] <type:str> <limit:size_t>
 ```
 
-Override a runtime initializer reserve limit.
+Set an initializer hard ceiling for this process. runtime_modules limits the whole linked graph.
 
 ## `--wasm-set-main-module-name`
 
@@ -2305,14 +1986,6 @@ Override the main Wasm module name used by uwvm.
 
 Override runtime page limits for selected local-defined Wasm memories.
 
-## `--wasm-set-parser-limit`
-
-```text
-[--wasm-set-parser-limit|-Wplim] <type:str> <limit:size_t>
-```
-
-Override a parser limit for Wasm modules.
-
 ## `--wasm-set-preload-module-attribute`
 
 ```text
@@ -2327,7 +2000,7 @@ Set a preload module's memory access mode; omit <memory_index:list> to apply it 
 [--wasm-set-resource-limit] <stage:str> <resource:str> <bytes:size_t>
 ```
 
-Set host allocation budgets before loading: parser (input-bytes, type-metadata-bytes, function-body-bytes, module-code-bytes), validation (single-bytes, live-bytes), initializer (allocation-bytes), runtime (gc/table/memory/memtag/auxiliary/threads-single-bytes or -live-bytes). Bytes; 0 refuses new allocation. Shared by actual process backings, independent of import permissions.
+Set host allocation budgets before loading: parser (input-bytes, input-live-bytes, type-metadata-bytes, function-body-bytes, module-code-bytes), validation (single-bytes, live-bytes), initializer (allocation-bytes), runtime (gc/table/memory/memtag/auxiliary/threads-single-bytes or -live-bytes). Bytes; 0 refuses new allocation. Shared by actual process backings, independent of import permissions.
 
 ## `--wasm-set-start-func`
 

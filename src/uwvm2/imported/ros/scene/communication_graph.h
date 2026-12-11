@@ -6,6 +6,7 @@
  * choose an observer node, peer address, ROS domain or unapproved discovery filter.
  */
 #pragma once
+#include <array>
 #include "communication.h"
 #include "wire.h"
 
@@ -72,7 +73,9 @@ namespace uwvm2::imported::ros::scene::communication::graph
         std::mutex mutex;
         plan configuration;
         std::shared_ptr<source> native;
-        ::uwvm2::utils::container::std_vector<entity> rows, current_rows;
+        using row_buffer = ::uwvm2::utils::container::std_vector<entity>;
+        std::array<row_buffer, 3> buffers;
+        std::size_t current_slot{}, page_slot{};
         handle revision{}, page_revision{}, acknowledged_revision{}, next_cursor{}, pending_cursor{};
         std::size_t next_offset{}, pending_offset{}, pending_count{}, pending_limit{};
         std::optional<handle> pending_request;
@@ -103,11 +106,29 @@ namespace uwvm2::imported::ros::scene::communication::graph
 
         error refresh(std::unique_lock<std::mutex>& lock,operation_token const* operation=nullptr)
         {
+            // An outstanding cursor or failed sink pins its exact page while
+            // observations may replace the current revision any number of times.
+            bool const pinned = pending || next_cursor;
+            std::size_t slot{};
+            while(slot == current_slot || (pinned && slot == page_slot)) { ++slot; }
+            auto& captured = buffers[slot];
+            captured.clear();
+            struct discard_unpublished
+            {
+                row_buffer& rows;
+                std::size_t limit;
+                bool published{};
+                ~discard_unpublished()
+                {
+                    if(published) { return; }
+                    rows.clear();
+                    if(rows.capacity() > limit) { row_buffer{}.swap(rows); }
+                }
+            } cleanup{captured, configuration.max_rows};
             busy = true;
             auto provider = native;
             auto started = now();
             lock.unlock();
-            ::uwvm2::utils::container::std_vector<entity> captured;
             error status{};
             try
             {
@@ -152,11 +173,13 @@ namespace uwvm2::imported::ros::scene::communication::graph
                 if(bytes > configuration.max_bytes - extent) { return error::too_large; }
                 extent += bytes;
             }
-            if(!revision || current_rows != captured)
+            if(!revision || buffers[current_slot] != captured)
             {
                 if(revision == UINT64_MAX) { return error::too_large; }
+                if(!pinned || current_slot != page_slot) { buffers[current_slot].clear(); }
                 ++revision;
-                current_rows = std::move(captured);
+                current_slot = slot;
+                cleanup.published = true;
             }
             return error::ok;
         }
@@ -183,8 +206,8 @@ namespace uwvm2::imported::ros::scene::communication::graph
                     if(selected.nodes[j] == selected.nodes[i]) { return error::invalid; }
                 }
             }
-            rows.reserve(selected.max_rows);
-            current_rows.reserve(selected.max_rows);
+            buffers[0].reserve(selected.max_rows);
+            buffers[1].reserve(selected.max_rows);
             configuration = std::move(selected);
             native = std::move(provider);
             configured = true;
@@ -237,15 +260,7 @@ namespace uwvm2::imported::ros::scene::communication::graph
                 {
                     auto status = refresh(lock,operation);
                     if(status != error::ok) { return status; }
-                    try
-                    {
-                        auto complete = current_rows;
-                        rows.swap(complete);
-                    }
-                    catch(std::bad_alloc const&)
-                    {
-                        return error::no_memory;
-                    }
+                    page_slot = current_slot;
                     page_revision = revision;
                     time = now();
                     pending_offset = 0;
@@ -254,6 +269,7 @@ namespace uwvm2::imported::ros::scene::communication::graph
                     if(time > UINT64_MAX - configuration.cursor_lifetime_ns) { return error::too_large; }
                     expires = time + configuration.cursor_lifetime_ns;
                 }
+                auto const& rows = buffers[page_slot];
                 pending_count = std::min(limit, rows.size() - pending_offset);
                 pending_cursor = 0;
                 if(pending_offset + pending_count < rows.size())
@@ -267,7 +283,7 @@ namespace uwvm2::imported::ros::scene::communication::graph
             }
             page value{page_revision,
                        pending_cursor ? std::optional<handle>{pending_cursor} : std::nullopt,
-                       std::span<entity const>{rows}.subspan(pending_offset, pending_count)};
+                       std::span<entity const>{buffers[page_slot]}.subspan(pending_offset, pending_count)};
             busy = true;
             lock.unlock();
             bool copied{};

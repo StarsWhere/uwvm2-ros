@@ -20,6 +20,7 @@
  ****************************************/
 
 module;
+#include <uwvm2/object/memory/linear/mmap_reservation.h>
 #include <uwvm2/utils/allocator/resource_limit.h>
 #include <uwvm2/utils/allocator/sanitizer_mapping.h>
 
@@ -30,6 +31,7 @@ module;
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <atomic>
 #include <bit>
 #include <utility>
@@ -55,6 +57,7 @@ import uwvm2.utils.mutex;
 import uwvm2.object.memory.wasm_page;
 import uwvm2.extension.memtag.instruction;
 import uwvm2.extension.memtag.storage;
+import uwvm2.extension.memtag.execution_policy;
 import uwvm2.extension.memtag.hardware_mte;
 import uwvm2.object.memory.platform_page;
 import uwvm2.object.memory.signal;

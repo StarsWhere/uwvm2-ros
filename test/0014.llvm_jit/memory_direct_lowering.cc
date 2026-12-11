@@ -150,6 +150,42 @@ int main(int argc, char** argv)
             }
         }
     }
+    if constexpr(guard_width >= 4u)
+    {
+        llvm::Module m{"partial-guard-base-compare", context};
+        m.setDataLayout("e-p:64:64");
+        llvm::IRBuilder<> b{context};
+        auto fn_type{llvm::FunctionType::get(b.getPtrTy(), {b.getPtrTy(), b.getInt64Ty(), b.getInt64Ty()}, false)};
+        constexpr std::uint64_t limit{1u << 20u};
+        constexpr std::uint64_t displacement{768u};
+        for(bool bounded : {false, true})
+        {
+            auto fn{llvm::Function::Create(fn_type, llvm::Function::ExternalLinkage,
+                bounded ? "bounded" : "dynamic", m)};
+            auto entry{llvm::BasicBlock::Create(context, "entry", fn)};
+            b.SetInsertPoint(entry);
+            llvm::Value* address{fn->getArg(1)};
+            if(bounded) { address = b.CreateAnd(address, b.getInt64(0xffffu)); }
+            auto pointer{d::emit_llvm_jit_memory_address(b, fn->getArg(0), address, displacement, 4u,
+                protection::partial_guard, limit, [&] { return fn->getArg(2); })};
+            if(!pointer) { return 13; }
+            b.CreateRet(pointer);
+            if(bounded)
+            {
+                if(fn->size() != 1u) { return 14; }
+            }
+            else
+            {
+                auto branch{llvm::dyn_cast<llvm::BranchInst>(entry->getTerminator())};
+                if(!branch || !branch->isConditional()) { return 15; }
+                auto cmp{llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition())};
+                if(!cmp || cmp->getPredicate() != llvm::ICmpInst::ICMP_UGE ||
+                    cmp->getOperand(0) != address || cmp->getOperand(1) != b.getInt64(limit - displacement))
+                { return 16; }
+            }
+        }
+        if(llvm::verifyModule(m, &llvm::errs())) { return 17; }
+    }
     auto module{std::make_unique<llvm::Module>("direct-memory-address", context)};
     std::vector<test_case> cases;
     std::size_t full_guard_configurations{};
@@ -167,7 +203,9 @@ int main(int argc, char** argv)
                 llvm::Function::ExternalLinkage, "address_" + std::to_string(cases.size()), *module)};
             b.SetInsertPoint(llvm::BasicBlock::Create(context, "entry", fn));
             unsigned length_reads{};
-            std::uint64_t partial{pointer_bits == 32 ? 1ull << 28 : 1ull << 40};
+            // Each partial guard leaves room for the largest scalar/SIMD access.
+            // Exercise actual non-power-of-two escape limits on both host ABIs.
+            std::uint64_t partial{(pointer_bits == 32 ? 17ull << 16 : 1ull << 41) - 63u};
             auto pointer{d::emit_llvm_jit_memory_address(b, llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(context)),
                 b.CreateZExtOrTrunc(fn->getArg(0), b.getIntNTy(address_bits)), offset, width, mode, partial,
                 [&]() -> llvm::Value* { ++length_reads; return b.CreateZExtOrTrunc(fn->getArg(1), b.getIntNTy(pointer_bits)); })};
@@ -235,6 +273,8 @@ int main(int argc, char** argv)
                                    0xffffffffull, 0x100000000ull, (1ull << 40) - 1, 1ull << 40, 0xffffffffffffffffull})
         for(std::uint64_t length: {0ull, 1ull, 15ull, 16ull, 64ull, 65536ull, 0xffffffffull, 0x100000000ull, 0xffffffffffffffffull})
         { if(!check(address, length)) { return 6; } }
+        if(test.mode == protection::partial_guard &&
+           (!check(test.partial - 1u, 0u) || !check(test.partial, 0u))) { return 6; }
 
         std::uint64_t seed{0x9e3779b97f4a7c15ull};
         auto const random{[&]()

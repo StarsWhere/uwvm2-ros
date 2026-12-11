@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 sys.dont_write_bytecode = True
 from common import (SerialRunner, atomic_json, body_pin, catalog, cgroup_preserved, cgroup_state,
                     document, install_interrupts, opened, require, source_state)
-from profile import ROS1_HISTORICAL, load
+from profile import ROS1_HISTORICAL, ROS2_PRERELEASE, load
 from build_parallelism import (current_affinity, current_host_memory_available,
                                environment_selection, plan as build_plan)
 
@@ -111,14 +111,12 @@ def distribution_entry(path, profile):
     require(re.search(r"(?m)^version: 4\s*$", text), "official index-v4 input required")
     if profile["distro"] == "legacy":
         return {"distro": "legacy", "status": "USER_SOURCE_UNVERIFIED", "input": pin}
-    if profile["distro"] in ROS1_HISTORICAL:
-        require(profile["backend"] == 1 and profile["sdk"]["source_lock"] is not None,
-                "named pre-Groovy SDK requires its explicit source lock")
-        return {"distro": profile["distro"], "status": "end-of-life", "input": pin,
-                "index_v4_presence": "NOT_LISTED",
-                "basis": "https://raw.githubusercontent.com/ros-infrastructure/rep/master/rep-0003.rst",
-                "source_lock": opened(Path(profile["sdk"]["source_lock"]).resolve(strict=True)),
-                "scope": "NAMED_HISTORICAL_TARGET_ONLY_NO_STOCK_CATKIN_OR_UPSTREAM_BINARY_CLAIM"}
+    historical = profile["distro"] in ROS1_HISTORICAL + ROS2_PRERELEASE
+    if historical:
+        backend = 1 if profile["distro"] in ROS1_HISTORICAL else 2
+        require(profile["backend"] == backend and profile["sdk"]["source_lock"] is not None,
+                "historical SDK requires the matching backend and an explicit source lock")
+        source_lock = opened(Path(profile["sdk"]["source_lock"]).resolve(strict=True))
     blocks = list(re.finditer(r"(?m)^  ([a-z][a-z0-9_]*):\s*$", text))
     matches = []
     for index, match in enumerate(blocks):
@@ -129,7 +127,18 @@ def distribution_entry(path, profile):
             require(types == ["ros%d" % profile["backend"]] and len(statuses) == 1,
                     "selected backend differs from physical distribution index")
             matches.append({"distro": profile["distro"], "status": statuses[0], "input": pin})
+    if historical and not matches:
+        ros1 = profile["backend"] == 1
+        return {"distro": profile["distro"], "input": pin, "index_v4_presence": "NOT_LISTED",
+                "status": "end-of-life" if ros1 else "historical-prerelease",
+                "basis": ("https://raw.githubusercontent.com/ros-infrastructure/rep/master/rep-0003.rst"
+                          if ros1 else "https://github.com/ros2/ros2_documentation/blob/rolling/source/Releases.rst"),
+                "source_lock": source_lock,
+                "scope": ("NAMED_HISTORICAL_TARGET_ONLY_NO_STOCK_CATKIN_OR_UPSTREAM_BINARY_CLAIM"
+                          if ros1 else "NAMED_PRERELEASE_SOURCE_ONLY")}
     require(len(matches) == 1, "selected distribution absent or duplicated in index-v4")
+    if historical:
+        matches[0]["source_lock"] = source_lock
     return matches[0]
 
 

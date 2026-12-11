@@ -70,6 +70,7 @@ module;
 #include "uwvm_runtime_execution_entry.h"
 #include "uwvm_runtime_native_stack_guard.h"
 #include "uwvm_runtime_memory_guard_landing.h"
+#include "uwvm_runtime_int_adm_guard.h"
 #include "uwvm_runtime_debug_native_stack.h"
 #include "uwvm_runtime_generated_wasm_bridge.h"
 #include "uwvm_runtime_debug_activation.h"
@@ -183,10 +184,14 @@ module;
 # include <llvm/TargetParser/Host.h>
 # include <llvm/Transforms/InstCombine/InstCombine.h>
 # include <llvm/Transforms/Scalar.h>
+# include <llvm/Transforms/Scalar/DCE.h>
+# include <llvm/Transforms/Scalar/EarlyCSE.h>
 # include <llvm/Transforms/Scalar/GVN.h>
 # include <llvm/Transforms/Scalar/SimplifyCFG.h>
 # include <uwvm2/runtime/compiler/llvm_jit/memory_minimum_proof.h>
+# include <uwvm2/runtime/compiler/llvm_jit/memtag_projection.h>
 # include <llvm/Transforms/Utils.h>
+# include <llvm/Transforms/Utils/Mem2Reg.h>
 #endif
 
 #include "uwvm_runtime_native_unwind.h"
@@ -210,11 +215,20 @@ module;
 
 module uwvm2.runtime;
 import uwvm2.extension.memtag.debug_types;
+import uwvm2.extension.memtag.shadow;
 import uwvm2.extension.memtag.debug_view;
+import uwvm2.extension.memtag.checkpoint;
+import uwvm2.extension.memtag.tag_image;
+import uwvm2.runtime.checkpoint.memory_layout;
+import uwvm2.extension.memtag.managed_allocations;
+import uwvm2.extension.memtag.instruction;
 import uwvm2.runtime.memtag.hardware_thread;
 import uwvm2.runtime.diagnostic.snapshot_archive;
 import uwvm2.runtime.diagnostic.snapshot_diagnostic;
 import uwvm2.runtime.diagnostic.snapshot_state;
+#if defined(UWVM_IMPORT_ROSV2)
+import uwvm2.uwvm.debugger.scene_state;
+#endif
 
 import uwvm2.extension.memtag.color;
 import uwvm2.runtime.memtag.host_access;

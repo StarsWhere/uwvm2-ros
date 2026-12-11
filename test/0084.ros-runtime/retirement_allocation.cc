@@ -10,6 +10,14 @@
 #include <new>
 
 namespace { thread_local bool refuse_allocation{}; }
+#if defined(UWVM_TEST_WRAP_MALLOC)
+extern "C" void* __real_malloc(std::size_t);
+extern "C" void* __wrap_malloc(std::size_t bytes)
+{
+    if(refuse_allocation) return nullptr;
+    return __real_malloc(bytes);
+}
+#endif
 void* operator new(std::size_t bytes)
 {
     if(refuse_allocation)throw std::bad_alloc{};

@@ -42,13 +42,14 @@ xmake f -y -c -m release -p linux -a x86_64 -o build/ros \
   --use-llvm-compiler=y --use-cxx-module=n --march=none \
   --execution-int=uwvm-int --execution-jit=llvm \
   --llvm-build-jobs=1 --llvm-build-targets=Native \
-  --import-ros1=y --import-ros2=y
+  --import-u2rosv2=y
 xmake -j1 uwvm2-ros
 xmake run uwvm2-ros --version
 ```
 
 The mandatory [product gate](../xmake/utility/ros_product.lua) rejects removal
-of WASI32/64, ROS1, ROS2 and socket implementations. It also requires the
+of WASI32/64, ROSv2 and socket implementations. Deprecated ROSv1 hosts and
+unisolated native preloading are independent default-off build options. It also requires the
 LLVM execution backend, native unwind path, source-owned paired libc++ and
 libunwind, thread-local storage, exceptions, WSEA and the mmap memory backend.
 The interpreter can be omitted with `--execution-int=none`. Raw compiler flags
@@ -135,6 +136,12 @@ permissions merely because they share a process or memory. Consult
 [ROS1](command-line/ros1.md) and [ROS2](command-line/ros2.md) for exact API,
 resource, group and operation configuration.
 
+The legacy ROS VM ABI family and its `--ros1-*` / `--ros2-*` deployment options
+are deprecated. Existing behavior remains unchanged. New deployments should
+use [`uwvm_ros_v2`](command-line/ros-scene.md), after checking its implemented
+provider coverage; migrating an import never transfers existing grants.
+This status does not deprecate WASIp1 or the ROS1 bridge design.
+
 The host may preload a Wasm library or explicitly trust a native dynamic library.
 A native library executes host code and is outside Wasm memory isolation.
 It must not be presented as an untrusted guest merely because it participates
@@ -217,20 +224,9 @@ architectures. Instruction-based exception dispatch is unavailable. A compile
 success alone is insufficient: nested exceptions, host transitions, traps and
 replacement generations need execution tests with the matching unwind provider.
 
-WasmMTE is a nonstandard extension. Parsing is enabled by default;
-`--wasm-feature-disable-memtag-extension` rejects it. Execution is independently
-disabled with `--runtime-disable-memtag`, which retains required zeroing/data
-effects while omitting tag checks. These choices remain immutable across
-replacement and checkpoint compilation.
+WasmMTE stores one allocation tag per 16-byte granule of an ADM memory with at least four ignored address bits. The owner fixes the four tag bits when initialized. `parser.memtag` controls admission for a module. `runtime.memtag` selects checked execution, unchecked execution with tags, or plain ADM execution. A software tag owner can serve both checked and unchecked callers. [Wasm module policies](command-line/wasm-module-policy.md)
 
-The reference-compatible implementation uses tagged linear-memory pointers.
-It does not prove protection for every language allocator, GC object,
-continuation or concurrent allocation lifetime. Finite tags can collide and
-same-granule errors can retain a matching tag. Software check followed by a
-data access is not an atomic lifetime transaction: concurrent retagging needs
-an explicit retirement/access protocol. The successor design and its semantic
-model are not yet a production compiler/SDK ABI. Mandatory instrumentation of
-every SDK language remains contingent on that qualification.
+Finite tags can collide, and accesses within one granule can retain a matching tag. Concurrent retagging needs an allocation lifetime protocol. The SDK's instrumented guest ABI is `wasm64_adm16`.
 
 Where usable, hardware MTE requires the actual OS/thread policy, tagged mappings
 and strict synchronous checking. CPU feature detection alone is insufficient.
@@ -362,6 +358,7 @@ On the Linux ROS executable:
 - With that explicit exit policy, **121** reports other unhandled Wasm execution faults or exceptions.
 - With that explicit exit policy, **122** reports a rejected memory-tag access.
 - **123** is an internal-failure record category; internal VM failures always retain native crash termination.
+- **125** reports a refused execution-replay transaction; unrecorded native imports are not dispatched.
 - **126** is used for invalid launch parameters and explicitly promoted warnings.
 - **127** is used for module loading and validation/check failures.
 - **75** reports a missing required authenticated production-update launch
@@ -436,11 +433,7 @@ outstanding execution, lifecycle and performance evidence.
 
 ### WasmMTE launch policy
 
-Use `--wasm-feature-disable-memtag-extension` to reject the extension in parsing,
-or `--runtime-disable-memtag` to disable execution while retaining required
-zeroing. Backend and timing are independent: `--runtime-memtag-backend
-software|hardware` and `--runtime-memtag-mode sync|async`. Defaults are software,
-sync and crash; an unsupported hardware request is a launch error.
+Use `--wasm-policy-global parser.memtag off` to reject the extension in parsing. `--wasm-policy-single MODULE runtime.memtag unchecked` skips ordinary comparisons by that module. `--wasm-policy-memory MODULE INDEX runtime.memtag no` disables tag storage and operations for one local definition. The initializer rejects a conflict between that storage policy and an explicit access policy on the same owner. `runtime.memtag-backend` on the owner and the per-memory override select the backend. Process-wide `--runtime-memtag-mode sync|async` selects delivery. Defaults enable storage and implicit checked access, with automatic backend selection, synchronous delivery and crash. A required hardware owner needs a supported checked mapping.
 
 The action is `--runtime-memtag-action crash`, or explicitly
 `--runtime-memtag-action silent-log out`, `silent-log err`, or
@@ -452,3 +445,14 @@ never follow that MTE path. Report-opening failures exit126; report-write
 failures exit123. Old MTE action/output/worker aliases are not accepted.
 See the [extension contract](runtime/memtag-extension.md) for hardware and async
 delivery limits.
+## Dump disclosure and binary snapshots
+
+The `debug` command-line category provides mutually exclusive
+`--debug-dump-max diagnostic|full` and `--debug-dump-force
+none|diagnostic|full`. The maximum defaults to `full`, is narrowed by the
+debugger permission level, and permits a lower per-export choice. Forced
+disclosure cannot be changed by a session; `none` disables exports. Diagnostic
+snapshots include original static Wasm and fault coordinates while physically
+excluding dynamic sensitive state. Full disclosure and executable restore
+completeness are distinct. See [the binary snapshot contract](runtime/unified-snapshot.md)
+for the current implementation boundary, offline reader and restore limitations.

@@ -26,8 +26,8 @@ extern "C++"
         friend class runtime_checkpoint_guest_worker_bridge;
         friend class runtime_checkpoint_continuation_dispatcher;
         friend class runtime_wasip1_debug_environment;
-        friend void checkpoint_join_published_workers_after_drain(
-            ::std::shared_ptr<runtime_checkpoint_world_transaction> const&) noexcept;
+        friend ::fast_io::thread_join_status checkpoint_join_published_workers_until(
+            ::std::shared_ptr<runtime_checkpoint_world_transaction> const&, ::std::chrono::steady_clock::time_point) noexcept;
         using source_type = ::uwvm2::uwvm::runtime::full::full_source_instance;
         using source_owner = source_type::owner;
         using module_type = checkpoint_world_data::st::wasm_module_storage_t;
@@ -62,6 +62,7 @@ extern "C++"
         // frame owners across drain. New source outlives context and staging
         // rollback, so every private shell is destroyed while all owners live.
         state_type saved_{};
+        bool includes_memtag_directories_{};
         // Actual process-local compilation DATA, never a persisted build/provider
         // manifest or file restore proof. Each original source is bound below.
         ::uwvm2::runtime::checkpoint::compilation_profile::cache_identity_type observed_profile_{};
@@ -90,6 +91,13 @@ extern "C++"
         runtime_checkpoint_world_transaction() noexcept = default;
         [[nodiscard]] bool fail(preparation_status error) noexcept
         { phase_ = error; return false; }
+        using gc_status = checkpoint_world_data::st::gc_object_status;
+        [[nodiscard]] bool fail_gc(gc_status status, preparation_status fallback = preparation_status::type_mismatch) noexcept
+        {
+            if(status == gc_status::out_of_memory) { return fail(preparation_status::allocation_failed); }
+            if(status == gc_status::size_overflow) { return fail(preparation_status::quota_exceeded); }
+            return fail(fallback);
+        }
         [[nodiscard]] bool charge_native(::std::uint64_t count, ::std::uint64_t width) noexcept
         {
             if(width == 0u || native_bytes_ > maximum_native_bytes_ || count > (maximum_native_bytes_-native_bytes_)/width)
@@ -148,6 +156,34 @@ extern "C++"
                 // [safe] matched complete extents BEFORE n reads. No persisted
                 // native pointer is used, and no original file is reopened.
                 if(bytes[n] != object.bytes[n]) { return false; }
+            }
+            return true;
+        }
+        [[nodiscard]] bool check_source_memory_owners(::std::size_t owner, module_type const& source) const noexcept
+        {
+            namespace mt=::uwvm2::extension::memtag;
+            namespace ml=::uwvm2::runtime::checkpoint::memory_layout;
+            ::std::size_t first{}, imports{}, locals{};
+            if(!wire_space<2u>(owner,first,imports,locals) || imports!=source.imported_memory_vec_storage.size() ||
+               locals!=source.local_defined_memory_vec_storage.size()) { return false; }
+            auto const* instance{lookup(modules_[owner].instance)};
+            for(::std::size_t local{}; local!=locals; ++local)
+            {
+                auto const* memory{lookup(instance->links[first+imports+local])};
+                auto const& shadow{source.local_defined_memory_vec_storage.index_unchecked(local).memory.memtag_shadow};
+                // A snapshot can come from another host. Bind its ADM declaration
+                // to this source. The new owner reconstructs the saved tag field.
+                if(!memory || memory->kind!=checkpoint_world_data::cp::object_kind::memory ||
+                   (memory->words[4]!=0u)!=shadow.enabled() ||
+                   memory->words[0]!=static_cast<unsigned>(shadow.width()) ||
+                   ml::ignored_bits(memory->words[7])!=shadow.ignored_bits() ||
+                   !ml::valid(memory->words[7],memory->words[0],memory->words[4])) { return false; }
+                if(!shadow.enabled()) { continue; }
+                if(memory->words[4]!=4u ||
+                   (memory->flags!=0u)!=shadow.shared()) { return false; }
+                mt::checkpoint_tag_image image{};
+                if(!mt::split_checkpoint_tag_image(static_cast<unsigned>(memory->words[4]),memory->words[5],memory->words[6],memory->bytes,image) ||
+                   !mt::matches_checkpoint_permanent_extents(shadow,image)) { return false; }
             }
             return true;
         }
@@ -213,8 +249,9 @@ extern "C++"
                 // binding/build validation is a separate future restore entry.
                 auto const policy{::uwvm2::runtime::checkpoint::module_feature_policy::from_actual_parameter(
                     ::uwvm2::uwvm::wasm::feature::wasm_binfmt_ver1_wasm1p1_parameter(member.new_file->wasm_parameter.binfmt1_para))};
-                if(!policy.valid() || module->flags != 1u || module->words != ::std::array<::std::uint64_t,8u>{
-                    policy.revision,policy.cli_mode,policy.disabled,policy.controlled,0u,0u,0u,0u})
+                if(!policy.valid() || module->flags != 1u || !::uwvm2::runtime::checkpoint::memory_layout::compatible_module_words(module->words, {
+                    policy.revision,policy.cli_mode,policy.disabled,policy.controlled,
+                    ::uwvm2::runtime::checkpoint::memory_layout::module_policy(member.new_file->wasm_parameter.memory_policy),0u,0u,0u}))
                 { return fail(preparation_status::feature_mismatch); }
                 auto const found{prepared_source_->registry_.find(member.new_file->module_name)};
                 if(found == prepared_source_->registry_.end() || context_->unpublished_file_for_module(::std::addressof(found->second)) != member.new_file)
@@ -230,6 +267,7 @@ extern "C++"
                 }
                 if(instance == 0u) { return fail(preparation_status::source_mismatch); }
                 modules_.push_back({member.id, SIZE_MAX, ::std::addressof(found->second), member.new_file, module_ids[n], instance});
+                if(!check_source_memory_owners(n,*member.module)) { return fail(preparation_status::source_mismatch); }
             }
             // Preserve the source-bound dense module IDs. The temporary
             // initializer registry may iterate in another order (notably with
@@ -430,7 +468,7 @@ extern "C++"
                            function.function_type_ptr!=types.type_section_begin+static_cast<::std::size_t>(object->words[2u]) ||
                            (object->words[1u]==1u && !object->bytes.empty()) || (object->words[1u]>1u && object->bytes.empty()))
                         { return fail(preparation_status::source_mismatch); }
-                        if(object->words[1u]>1u && !::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag &&
+                        if(object->words[1u]>1u && !includes_memtag_directories_ &&
                            ::uwvm2::extension::memtag::may_require_allocation_directory(
                                {object->bytes.data(),object->bytes.size()}))
                         { return fail(preparation_status::source_mismatch); }
@@ -601,7 +639,7 @@ extern "C++"
                 { return fail(preparation_status::quota_exceeded); }
                 auto& relocated{objects_[n]};
                 auto const result{staged_gc_.reserve_shell(store,type,expected,object.values.size(),relocated.shell,relocated.value)};
-                if(result!=st::gc_object_status::ok) { return fail(preparation_status::allocation_failed); }
+                if(result!=gc_status::ok) { return fail_gc(result); }
                 relocated.owner=owner;relocated.reference_ready=true;
             }
             return true;
@@ -631,9 +669,9 @@ extern "C++"
                     owner=inner->owner;
                 }
                 native_value actual{};
-                if(!relocate_value(value,owner,actual) ||
-                   staged_gc_.stage_external_bridge(modules_[owner].actual->gc_store,actual.template as<reference>(),objects_[n].value)!=st::gc_object_status::ok)
-                { return fail(preparation_status::allocation_failed); }
+                if(!relocate_value(value,owner,actual)) { return fail(preparation_status::type_mismatch); }
+                auto const staged{staged_gc_.stage_external_bridge(modules_[owner].actual->gc_store,actual.template as<reference>(),objects_[n].value)};
+                if(staged!=gc_status::ok) { return fail_gc(staged); }
                 objects_[n].owner=owner;objects_[n].reference_ready=true;
             }
             return true;
@@ -725,7 +763,8 @@ extern "C++"
                 if(declared.kind==k::reference)
                 {
                     auto const ref{native.template as<reference>()};ex::instance_root root{};
-                    if(!staged_gc_.pending_reference_root(module.gc_store,ref,root)) { return fail(preparation_status::type_mismatch); }
+                    auto const retained{staged_gc_.pending_reference_root(module.gc_store,ref,root)};
+                    if(retained!=gc_status::ok) { return fail_gc(retained); }
                     // [fixed native carrier <=16][new immutable typed payload]
                     // [safe] real reference membership/type/root precedes byte span.
                     field=ex::payload_field::wasm_reference({native.bits.data(),sizeof(reference)},::std::move(root));
@@ -742,8 +781,9 @@ extern "C++"
             ex::diagnostic_trace_ref diagnostic{};if(!build_original_exception_diagnostic(object,diagnostic)) { return false; }
             if(!charge_native(1u, sizeof(ex::value))) { return false; }
             auto value{ex::value::make_owned(::std::static_pointer_cast<void const>(tag.exception_identity),::std::move(fields),::std::move(diagnostic))};
-            if(!value || staged_gc_.stage_exception(module.gc_store,value,objects_[index].value)!=st::gc_object_status::ok)
-            { return fail(preparation_status::allocation_failed); }
+            if(!value) { return fail(preparation_status::allocation_failed); }
+            auto const staged{staged_gc_.stage_exception(module.gc_store,value,objects_[index].value)};
+            if(staged!=gc_status::ok) { return fail_gc(staged); }
             objects_[index].owner=owner;objects_[index].reference_ready=true;return true;
         }
         [[nodiscard]] bool build_all_exceptions()
@@ -894,14 +934,15 @@ extern "C++"
                     if(declared==nullptr || !slot_type_matches(object.values[field].type,relocated.owner,declared->storage) ||
                        !relocate_value(object.values[field],relocated.owner,values[field])) { return fail(preparation_status::type_mismatch); }
                 }
-                if(staged_gc_.fill_shell(relocated.shell,{values.data(),values.size()})!=st::gc_object_status::ok)
-                { return fail(preparation_status::type_mismatch); }
+                auto const filled{staged_gc_.fill_shell(relocated.shell,{values.data(),values.size()})};
+                if(filled!=gc_status::ok) { return fail_gc(filled); }
             }
             return true;
         }
         [[nodiscard]] bool fill_memory_object(object_id id)
         {
             namespace cp=checkpoint_world_data::cp;
+            namespace mt=::uwvm2::extension::memtag;
             auto const* saved{lookup(id)};auto const* target{native(id)};
             if(saved==nullptr || saved->kind!=cp::object_kind::memory || target==nullptr || target->owner>=modules_.size() ||
                target->local>=records<2u,false>(*modules_[target->owner].actual).size()) { return fail(preparation_status::source_mismatch); }
@@ -922,12 +963,16 @@ extern "C++"
                 chunks.push_back({object.words[0u],{object.bytes.data(),object.bytes.size()}});
             }
             auto const remaining{maximum_native_bytes_-native_bytes_};
-            if(!charge_native(saved->words[1u],65536u) || !charge_native(saved->bytes.size(),1u) || remaining>SIZE_MAX ||
-               !context_->stage_saved_memory_image(actual,static_cast<unsigned>(saved->words[0u]),saved->flags!=0u,
-                   saved->words[1u],saved->words[2u],saved->words[3u],{chunks.data(),chunks.size()},
-                   static_cast<unsigned>(saved->words[4u]),{saved->bytes.data(),saved->bytes.size()},static_cast<::std::size_t>(remaining)))
-            { return fail(preparation_status::allocation_failed); }
-            return true;
+            mt::checkpoint_tag_image image{};
+            auto const tag_bits{static_cast<unsigned>(saved->words[4])};
+            if(!mt::split_checkpoint_tag_image(tag_bits,saved->words[5],saved->words[6],saved->bytes,image))
+            { return fail(preparation_status::malformed); }
+            if(remaining>SIZE_MAX || !charge_native(saved->words[1u],65536u) || !charge_native(image.tags.size(),1u) ||
+               !charge_native(saved->words[6],mt::managed_allocations::bytes_per_extent))
+            { return fail(preparation_status::quota_exceeded); }
+            return context_->stage_saved_memory_image(actual,static_cast<unsigned>(saved->words[0u]),saved->flags!=0u,
+                saved->words[1u],saved->words[2u],saved->words[3u],{chunks.data(),chunks.size()},
+                tag_bits,saved->words[7u],image,static_cast<::std::size_t>(remaining)) || fail(preparation_status::allocation_failed);
         }
         [[nodiscard]] bool fill_table_object(object_id id)
         {
@@ -974,12 +1019,13 @@ extern "C++"
                 chunks.push_back({object.words[0u],{values.data(),values.size()}});++cursor;
             }
             auto const remaining{maximum_native_bytes_-native_bytes_};
-            if(cursor!=owned.size() || remaining>SIZE_MAX ||
-               !charge_native(saved->words[1u],sizeof(checkpoint_world_data::st::local_defined_table_elem_storage_t)) ||
-               !context_->stage_saved_table_image(actual,static_cast<unsigned>(saved->words[0u]),
+            if(cursor!=owned.size() || remaining>SIZE_MAX) { return fail(preparation_status::allocation_failed); }
+            if(!charge_native(saved->words[1u],sizeof(checkpoint_world_data::st::local_defined_table_elem_storage_t))) { return false; }
+            auto retained{gc_status::ok};
+            if(!context_->stage_saved_table_image(actual,static_cast<unsigned>(saved->words[0u]),
                 saved->words[1u],saved->words[2u],saved->words[3u],expected,default_value,{chunks.data(),chunks.size()},
-                static_cast<::std::size_t>(remaining)))
-            { return fail(preparation_status::allocation_failed); }
+                static_cast<::std::size_t>(remaining),retained))
+            { return retained == gc_status::ok ? fail(preparation_status::allocation_failed) : fail_gc(retained); }
             return true;
         }
         [[nodiscard]] bool fill_global_object(object_id id)
@@ -995,10 +1041,11 @@ extern "C++"
             native_value value{};
             if(!slot_type_matches(saved->values[0u].type,owner,{expected}) || !relocate_value(saved->values[0u],owner,value))
             { return fail(preparation_status::type_mismatch); }
+            auto retained{gc_status::ok};
             auto const filled{expected.kind==checkpoint_world_data::rt::value_kind::reference ?
-                context_->stage_saved_reference_global(actual,expected,saved->flags!=0u,value.template as<reference>()) :
+                context_->stage_saved_reference_global(actual,expected,saved->flags!=0u,value.template as<reference>(),retained) :
                 context_->stage_saved_numeric_global(actual,expected,saved->flags!=0u,value)};
-            return filled || fail(preparation_status::type_mismatch);
+            return filled || fail_gc(retained);
         }
         [[nodiscard]] bool fill_data_object(object_id id)
         {
@@ -1029,7 +1076,9 @@ extern "C++"
                 { return fail(preparation_status::type_mismatch); }
                 values[n]=relocated.template as<reference>();
             }
-            return context_->stage_saved_element_segment(actual,saved->flags!=0u,expected,{values.data(),values.size()}) || fail(preparation_status::source_mismatch);
+            auto retained{gc_status::ok};
+            return context_->stage_saved_element_segment(actual,saved->flags!=0u,expected,{values.data(),values.size()},retained) ||
+                fail_gc(retained, preparation_status::source_mismatch);
         }
         [[nodiscard]] bool charge_context_resource_backing(::std::size_t& element_bytes)
         {
@@ -1112,7 +1161,13 @@ extern "C++"
         {
             namespace cp=checkpoint_world_data::cp;
             if(!source_type::has_canonical_owner(original) || actual_epoch==0u || maximum_native_bytes==0u || !current_profile) { return {}; }
-            try
+            using transaction_owner = ::uwvm2::utils::container::std_unique_ptr<runtime_checkpoint_world_transaction>;
+            auto allocation_failed = [&]() -> transaction_owner
+            {
+                diagnostic.resource_diagnostic = static_cast<unsigned>(preparation_status::allocation_failed);
+                return {};
+            };
+            auto prepare = [&]() -> transaction_owner
             {
                 // Validation/semantic comparison allocate bounded cold scratch.
                 // Keep them inside the real rollback exception boundary; a
@@ -1131,28 +1186,44 @@ extern "C++"
                 result->staged_gc_.native_budget_charge_=&charge_staged_native_backing;
                 if(!result->charge_exclusive_graph_copy(saved)) { return {}; }
                 result->saved_=saved;result->observed_profile_=current_profile->cache_identity();
+                // Earlier State10 writers captured only shadows. Managed sources
+                // require an explicit directory, including an empty one, on
+                // every tagged owner. Actual enabled owners are bound below.
+                for(auto const& object:saved.objects)
+                {
+                    if(object.kind!=cp::object_kind::memory || object.words[4]==0u) { continue; }
+                    result->includes_memtag_directories_=object.words[5]==::uwvm2::extension::memtag::checkpoint_directory_revision;
+                    if(!result->includes_memtag_directories_) { break; }
+                }
                 auto const remaining{maximum_native_bytes-result->native_bytes_};
                 auto const source_cap{static_cast<::std::size_t>((::std::min)(remaining,static_cast<::std::uint64_t>(maximum_original_source_bytes)))};
                 auto copied{context_type::prepare_owned_original_source(original,actual_epoch,source_cap)};
-                if(copied.status!=context_type::source_copy_status::prepared_unpublished || !copied.source) { return {}; }
+                if(copied.status!=context_type::source_copy_status::prepared_unpublished || !copied.source)
+                {
+                    if(copied.status == context_type::source_copy_status::copy_failed) { result->phase_ = preparation_status::allocation_failed; }
+                    if(copied.status == context_type::source_copy_status::source_limit) { result->phase_ = preparation_status::quota_exceeded; }
+                    return {};
+                }
                 result->prepared_source_=::std::move(copied.source);result->phase_=preparation_status::source_prepared;
                 if(!result->charge_native(result->prepared_source_->file_.source_size(),1u)) { return {}; }
                 for(auto const& file:result->prepared_source_->preload_files_)
                 { if(!result->charge_native(file.source_size(),1u)) { return {}; } }
                 result->context_.reset(::uwvm2::utils::allocator::fast_io_strict::object<context_type>([&](context_type* uwvm_allocated) { return ::new(static_cast<void*>(uwvm_allocated)) context_type{result->prepared_source_,result->staged_gc_}; }));
-                if(result->context_->build_resource_skeleton()!=context_type::skeleton_result::built ||
+                if(result->context_->build_resource_skeleton(*original,result->includes_memtag_directories_)!=context_type::skeleton_result::built ||
                    !result->bind_actual_modules(original,actual_epoch) || !result->bind_all_native_resources(original,actual_epoch) ||
                    !result->reserve_all_gc_shells() || !result->build_pending_bridges() || !result->build_all_exceptions() ||
                    !result->fill_all_gc_shells() || !result->fill_all_instance_resources()) { return {}; }
                 return result; // DATA only; no old native frame/store owner escapes.
-            }
+            };
+            try { return ::uwvm2::utils::allocator::resource::recoverable_parser_allocations::prepare_candidate(prepare, allocation_failed); }
+            catch(::std::bad_alloc const&) { return allocation_failed(); }
             catch(...) { return {}; } // private RAII rollback, original world not mutated.
         }
         [[nodiscard]] bool prepare_all_native_engines(
             ::uwvm2::runtime::checkpoint::compilation_profile::owner const& actual_profile,
             bool unwind_stack,
             ::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::llvm_jit_debug_safe_point_granularity granularity,
-            ::std::size_t maximum_endpoint_functions)
+            ::std::size_t maximum_endpoint_functions, llvm_jit_checkpoint_engine_location& location)
         {
             namespace checkpoint=::uwvm2::runtime::checkpoint;
             if(!unwind_stack) { return false; } // Restored ROS worlds must retain checked crash stacks.
@@ -1176,6 +1247,7 @@ extern "C++"
             for(auto const owner:actual_dense_module_owners_)
             {
                 if(owner>=modules_.size() || modules_[owner].new_actual_id>=engines_.size()) { return fail(preparation_status::source_mismatch); }
+                location = {llvm_jit_checkpoint_engine_location::stage::module, modules_[owner].new_actual_id, SIZE_MAX};
                 auto actual_module{context_->prepare_compiler_module_owner(modules_[owner].actual)};
                 if(!actual_module || !actual_module->matches_unpublished_file() || actual_module->file()!=modules_[owner].file)
                 { return fail(preparation_status::source_mismatch); }
@@ -1206,7 +1278,7 @@ extern "C++"
                     if(!charge_native(function->bytes.size(),1u)) { return false; }
                     bodies[local].public_function_index=imported+local;bodies[local].generation=function->words[1u];bodies[local].body=function->bytes;
                 }
-                auto compiled{engine_type::prepare(*actual_module,modules_[owner].new_actual_id,actual_profile,bodies,stack_policy,granularity,this,&charge_staged_native_backing)};
+                auto compiled{engine_type::prepare(*actual_module,modules_[owner].new_actual_id,actual_profile,bodies,stack_policy,granularity,this,&charge_staged_native_backing,location)};
                 engine_diagnostic_=static_cast<unsigned>(compiled.status);
                 if(compiled.status!=engine_type::preparation_status::ok || !compiled.data)
                 {

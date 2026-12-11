@@ -57,6 +57,7 @@ module;
 #  include <llvm/Config/llvm-config.h>
 #  include <llvm/ADT/SmallPtrSet.h>
 #  include <llvm/ADT/DenseMap.h>
+#  include <llvm/ADT/PostOrderIterator.h>
 #  include <llvm/ADT/SmallVector.h>
 #  include <llvm/IR/ValueHandle.h>
 #  include <llvm/IR/ValueSymbolTable.h>
@@ -64,6 +65,7 @@ module;
 #  include <llvm/Bitcode/BitcodeWriter.h>
 #  include <llvm/IR/Attributes.h>
 #  include <llvm/IR/BasicBlock.h>
+#  include <llvm/IR/CFG.h>
 #  include <llvm/IR/CallingConv.h>
 #  include <llvm/IR/Constants.h>
 #  include <llvm/IR/Function.h>
@@ -111,6 +113,8 @@ import uwvm2.runtime.compiler.llvm_jit.compile_all_from_uwvm.translate.memtag_en
 import uwvm2.runtime.memtag.bridge;
 import uwvm2.runtime.memtag.wait;
 import uwvm2.extension.memtag.instruction;
+import uwvm2.extension.memtag.storage;
+import uwvm2.extension.memtag.shadow;
 import uwvm2.extension.memtag.encoding;
 import uwvm2.runtime.compiler.llvm_jit.compile_all_from_uwvm.translate.memtag_check_ir;
 

@@ -25,6 +25,7 @@
 #include <uwvm2/utils/container/standard.h>
 
 #ifndef UWVM_MODULE
+# include <uwvm2/uwvm/runtime/initializer/init_limit.h>
 // std
 # include <cstddef>
 # include <cstdint>
@@ -72,7 +73,12 @@ namespace uwvm2::runtime::lib
 #if !defined(UWVM_MODULE)
 namespace uwvm2::uwvm::run
 {
-    extern "C++" { struct dev_rebuild_input; inline int prepare_owned_full_cli_source(bool, bool, dev_rebuild_input*) noexcept; }
+    extern "C++"
+    {
+        struct dev_rebuild_input;
+        inline int prepare_owned_full_cli_source(bool, bool, dev_rebuild_input*) noexcept;
+        inline int prepare_owned_full_cli_generation(bool, bool, dev_rebuild_input*, bool) noexcept;
+    }
 }
 #endif
 
@@ -131,7 +137,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
     class full_source_instance final
     {
 #if !defined(UWVM_MODULE)
-        friend int ::uwvm2::uwvm::run::prepare_owned_full_cli_source(bool, bool, ::uwvm2::uwvm::run::dev_rebuild_input*) noexcept;
+        friend int ::uwvm2::uwvm::run::prepare_owned_full_cli_generation(bool, bool, ::uwvm2::uwvm::run::dev_rebuild_input*, bool) noexcept;
 #endif
         enum class cache_cli_origin { unknown, ordinary_full_cli };
         cache_cli_origin cache_cli_origin_{cache_cli_origin::unknown};
@@ -156,14 +162,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
         // prepared code owner therefore retains its original parser/store graph
         // even after the selected source is retired and replaced.
         ::uwvm2::utils::container::std_vector<full_preload_input> preload_inputs_{};
-        ::uwvm2::utils::container::vector<::uwvm2::uwvm::wasm::type::wasm_file_t> preload_files_{};
+        decltype(::uwvm2::uwvm::wasm::storage::preloaded_wasm) preload_files_{};
         struct preload_binding
         {
             ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const* module{};
             ::std::size_t id{(::std::numeric_limits<::std::size_t>::max)()};
             ::std::uint_least64_t validation_epoch{};
         };
-        mutable ::uwvm2::utils::container::std_vector<preload_binding> preload_bindings_{};
+        mutable ::uwvm2::utils::container::initializer_std_vector<preload_binding> preload_bindings_{};
         // Actual final source owns isolated declaration/export and rewritten-name
         // buffers beyond context teardown; maps are not global-selector credentials.
         decltype(::uwvm2::uwvm::wasm::storage::all_module) checkpoint_declarations_{};
@@ -224,6 +230,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
                     u8"uwvm: [error] preload graph exceeds the supported 4095-module admission limit");
                 ::uwvm2::uwvm::io::fast_exit(::uwvm2::uwvm::io::diagnostic_exit_status::invalid_option);
             }
+            if(!::uwvm2::uwvm::runtime::initializer::initializer_limit.permits_module_counts(preload_inputs_.size()) ||
+               !::uwvm2::utils::container::try_reserve_initializer_vector(preload_files_, preload_inputs_.size()))
+            {
+#ifdef UWVM_CPP_EXCEPTIONS
+                throw ::std::bad_alloc{};
+#else
+                ::uwvm2::utils::allocator::resource::initializer_metadata_limit();
+#endif
+            }
             preload_files_.resize(preload_inputs_.size()); preload_bindings_.resize(preload_inputs_.size());
             // FINAL array extents established BEFORE any filename borrow or parse.
             for(::std::size_t index{}; index != preload_files_.size(); ++index)
@@ -247,6 +262,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
         [[nodiscard]] static mutable_owner create_unparsed(::uwvm2::utils::container::std_u8string file_name, ::uwvm2::utils::container::std_u8string rename = {},
             ::uwvm2::utils::container::std_vector<full_preload_input> inputs = {})
         {
+            namespace source_input = ::uwvm2::uwvm::wasm::storage::input;
+            for(auto& input : inputs)
+            {
+                source_input::input_policy policy{input.parameters, source_input::input_name{input.file_name.data(), input.file_name.size()},
+                    source_input::input_name{input.module_name.data(), input.module_name.size()}};
+                if(input.image && !source_input::admit_owned_input(input.image, policy)) { return {}; }
+            }
             // Real nonconst allocation, including both file/map objects. Bind the
             // weak control-block identity before any const owner is published.
             auto completion{::std::shared_ptr<full_source_destruction_completion>{::uwvm2::utils::container::adopt_shared(::uwvm2::utils::allocator::fast_io_strict::object<full_source_destruction_completion>([&](full_source_destruction_completion* uwvm_allocated) { return ::new(static_cast<void*>(uwvm_allocated)) full_source_destruction_completion{}; }))}};
@@ -545,10 +567,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
             ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const* module) const noexcept
         {
             if(!actual_debug_memory_provider_census(id,epoch,module))return false;
-            // Stable v1 only. RMW/portable/scene providers keep their existing
-            // behavior and need independent executable-snapshot adapters.
+            // Stable v1 and independent scene (u2rosv2) providers are adapted;
+            // RMW/portable providers still need independent adapters.
             for(::std::size_t n{4u};n<debug_ros_identities_.size();++n)
-                if(debug_ros_identities_[n])return false;
+                if(n!=static_cast<::std::size_t>(builtin_ros_kind::scene) && debug_ros_identities_[n])return false;
             return true;
         }
         [[nodiscard]] bool actual_checkpoint_builtin_function(::std::size_t id,
@@ -561,7 +583,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
                 {output=candidate;return true;}
             builtin_ros_function_data ros{};
             if(!actual_builtin_ros_function(id,epoch,module,imported,ros) ||
-               static_cast<unsigned>(ros.kind)>=4u)return false;
+               (static_cast<unsigned>(ros.kind)>=4u && ros.kind!=builtin_ros_kind::scene))return false;
             candidate.ros_family=static_cast<unsigned>(ros.kind)+1u;
             candidate.function_index=ros.function_index;candidate.interface_sha256=ros.interface_sha256;
             candidate.parameter_count=ros.parameter_count;candidate.result_count=ros.result_count;
@@ -655,6 +677,45 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::full
             return true;
         }
     public:
+        // Under closed ordinary admission, qualify the initial worker against
+        // the complete source, including modules outside its dependency graph.
+        // Every native function leaf must be a concrete synchronous WASIp1
+        // adapter. In particular a re-export cannot hide a thread-spawn leaf.
+        // Aliases and cross-module calls must agree on the access-check policy.
+        [[nodiscard]] bool has_serial_threaded_memories(::std::size_t id, ::std::uint_least64_t epoch) const noexcept
+        {
+            if(!has_actual_ordinary_cli_cache_origin() || !actual_builtin_provider_census(id,epoch,main_module_,true))
+            { return false; }
+            // Omit native ROS providers, including idle registrations with
+            // independent resources. Foreign modules and DLs failed the census.
+            for(auto const& identity:debug_ros_identities_)if(identity)return false;
+            bool shared_shadow{};
+            for(auto const& [name,module]:registry_)
+            {
+                auto const member=bound_initialized_module_id(&module);
+                bool module_checks{}, main_checks{};
+                if(!actual_validated_file(member,epoch,&module) ||
+                   !module.has_uniform_tagged_memory_checks(module_checks) ||
+                   !main_module_->has_uniform_tagged_memory_checks(main_checks) ||
+                   module_checks != main_checks)return false;
+                for(auto const& local:module.local_defined_memory_vec_storage)
+                {
+                    auto const& shadow=local.memory.memtag_shadow;
+                    shared_shadow |= shadow.enabled() && shadow.shared();
+                }
+                using link=::uwvm2::uwvm::runtime::storage::imported_function_link_kind;
+                for(::std::size_t i{};i<module.imported_function_vec_storage.size();++i)
+                {
+                    auto const kind=module.imported_function_vec_storage.index_unchecked(i).link_kind;
+                    if(kind==link::defined || kind==link::imported)continue;
+                    builtin_wasip1_function_data wasi{};
+                    if(kind!=link::local_imported || !actual_builtin_wasip1_function(member,epoch,&module,i,wasi))
+                    { return false; }
+                }
+            }
+            return shared_shadow;
+        }
+
         [[nodiscard]] bool actual_builtin_ros_function(::std::size_t actual_id,
             ::std::uint_least64_t actual_epoch,
             ::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const* actual_module,

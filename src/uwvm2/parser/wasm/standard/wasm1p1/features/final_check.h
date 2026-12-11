@@ -42,6 +42,46 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
     {
     };
 
+    /// @brief Record the module's reference declarations once for function validators.
+    template <::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
+    inline constexpr void collect_function_reference_declarations(
+        ::uwvm2::parser::wasm::binfmt::ver1::wasm_binfmt_ver1_module_extensible_storage_t<Fs...>& module)
+    {
+        using namespace ::uwvm2::parser::wasm::standard::wasm1::features;
+        using ::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple;
+        using ::uwvm2::parser::wasm::standard::wasm1::opcode::op_basic;
+        using ::uwvm2::parser::wasm::standard::wasm1::type::external_types;
+        auto const& imports{get_first_type_in_tuple<import_section_storage_t<Fs...>>(module.sections)};
+        auto const& functions{get_first_type_in_tuple<function_section_storage_t>(module.sections)};
+        auto const count{imports.importdesc.index_unchecked(0u).size() + functions.funcs.size()};
+        auto const& exports{get_first_type_in_tuple<export_section_storage_t<Fs...>>(module.sections)};
+        auto const& globals{get_first_type_in_tuple<global_section_storage_t<Fs...>>(module.sections)};
+        auto const& tables{get_first_type_in_tuple<table_section_storage_t<Fs...>>(module.sections)};
+        auto& elements{get_first_type_in_tuple<element_section_storage_t<Fs...>>(module.sections)};
+        auto& refs{elements.declared_refs};
+        refs.words.clear();
+        auto const collect_expr{[&](auto const& expr, bool table_initializer = false)
+        {
+            for(auto const& op: expr.opcodes)
+            {
+                if(op.opcode == static_cast<op_basic>(0xd2u))
+                { refs.record(count, op.storage.ref_func_idx, table_initializer); }
+            }
+        }};
+        for(auto const& exp: exports.exports)
+        {
+            if(exp.exports.type == external_types::func) { refs.record(count, exp.exports.storage.func_idx); }
+        }
+        for(auto const& global: globals.local_globals) { collect_expr(global.expr); }
+        for(auto const& expr: tables.initializers) { collect_expr(expr, true); }
+        for(auto const& elem: elements.elems)
+        {
+            auto const& segment{elem.storage.segment};
+            for(auto const index: segment.vec_funcidx) { refs.record(count, index); }
+            for(auto const& expr: segment.vec_expr) { collect_expr(expr); }
+        }
+    }
+
     /// @brief Run wasm1 final checks and then verify the optional data count section.
     /// @details Code-section opcode/index validation belongs to src/uwvm2/validation/standard/wasm1p1.
     template <::uwvm2::parser::wasm::concepts::wasm_feature... Fs>
@@ -75,6 +115,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::parser::wasm::standard::wasm1p1::features
                 ::uwvm2::parser::wasm::base::throw_wasm_parse_code(::fast_io::parse_code::invalid);
             }
         }
+        collect_function_reference_declarations(module_storage);
     }
 }
 

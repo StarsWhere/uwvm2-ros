@@ -20,10 +20,12 @@ function activate(context) {
       typeof vscode.workspace.onDidOpenTextDocument === "function")
     require(path.join(context.extensionPath, "wasm_language.js")).register(vscode, context, sessions);
   const wasmView=require(path.join(context.extensionPath,"wasm_view.js")).register(vscode,context,sessions);
+  const asmView=require(path.join(context.extensionPath,"asm_view.js")).register(vscode,context,sessions);
+  require(path.join(context.extensionPath,"quick_launch.js")).register(vscode,context,sessions);
   // Exact/next execution position at source, Wasm and assembly level.
   if (vscode.window && typeof vscode.window.createTextEditorDecorationType === "function")
     require(path.join(context.extensionPath,"positions.js")).register(vscode,context,sessions,wasmView);
-  require(path.join(context.extensionPath,"debug_tools.js")).register(vscode,context,sessions,inspection,wasmView);
+  require(path.join(context.extensionPath,"debug_tools.js")).register(vscode,context,sessions,inspection,wasmView,asmView);
   const completeBreakpointState = require(path.join(context.extensionPath,"breakpoint_sync.js")).register(vscode,context,sessions) === true;
   const sessionPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   // A separate scheme avoids replacing any IDE/other debugger source provider.

@@ -335,7 +335,7 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
     auto const& provider{state.actual.modules[provider_owner]};
     ::uwvm2::uwvm::runtime::full::builtin_checkpoint_function_data binding{};
     if(!provider.source->actual_checkpoint_builtin_function(static_cast<::std::size_t>(provider.id),epoch,provider.module,provider_index,binding) ||
-        binding.function_index >= 128u || binding.parameter_count > 16u || binding.result_count > 16u ||
+        binding.function_index >= (binding.ros_family==9u?256u:(binding.ros_family?64u:128u)) || binding.parameter_count > 16u || binding.result_count > 16u ||
         actual.import_type_ptr == nullptr)
     { (void)state.fail(census_error::unavailable_capability); return 0u; }
     // Complete original/owned-rewrite import declaration preflight ran BEFORE
@@ -368,14 +368,18 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
     // [fixed private108-byte owner] end
     // [safe] exact owner extent BEFORE one-past; output never outlives owner.
     ::fast_io::basic_obuffer_view<unsigned char> output{bytes.data(),bytes.data()+bytes.size()};
-    auto const magic=binding.ros_family?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
-        ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'};
+    auto const is_rosv2{binding.ros_family==9u};
+    auto const binding_kind{is_rosv2?cp::builtin_ros_v2_binding_kind:(binding.ros_family?cp::builtin_ros_v1_binding_kind:cp::builtin_wasip1_binding_kind)};
+    auto const binding_rev{is_rosv2?1u:(binding.ros_family?binding.ros_family:1u)};
+    auto const magic=is_rosv2?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','2','B','0','1'}:
+        (binding.ros_family?::std::array<unsigned char,12u>{'U','W','V','M','R','O','S','V','1','B','0','1'}:
+        ::std::array<unsigned char,12u>{'U','W','V','M','W','A','S','I','P','1','B','1'});
     // [owned12-byte magic] end
     // [safe] exact array extent BEFORE one-past; the bounded byte stream keeps
     // its unsigned-character type, and no text transcoding changes this format.
     ::fast_io::operations::write_all(output,magic.data(),magic.data()+magic.size());
     ::fast_io::io::print(output,::fast_io::mnp::le_put<64u>(binding.function_index),
-        ::fast_io::mnp::le_put<64u>(::std::uint64_t{binding.ros_family?binding.ros_family:1u}));
+        ::fast_io::mnp::le_put<64u>(::std::uint64_t{binding_rev}));
     // Header is12+8+8=28bytes; actual knowninterface hash is fixed32bytes.
     // [owned108 ... committed28][32 digest bytes] end
     // [safe] exact fixed extents BEFORE deriving endpoints/copying/advancing.
@@ -394,8 +398,7 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
     if(resource == 0u || function == 0u) { return 0u; }
     // Reacquire after BOTH allocations: no object reference survives growth.
     auto* adapter{state.object(resource)}; adapter->flags=3u;
-    adapter->words={binding.ros_family?cp::builtin_ros_v1_binding_kind:cp::builtin_wasip1_binding_kind,
-        binding.ros_family?binding.ros_family:1u,binding.function_index+1u,0u,0u,0u,0u,0u};
+    adapter->words={binding_kind,binding_rev,binding.function_index+1u,0u,0u,0u,0u,0u};
     adapter->bytes.resize(bytes.size());
     ::fast_io::freestanding::my_memcpy(adapter->bytes.data(),bytes.data(),bytes.size());
     if(!cp::state_details::valid_builtin_binding(*adapter)) { (void)state.fail(census_error::invalid_shape); return 0u; }
@@ -432,11 +435,13 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
             state.object(wire)->words = {imports + local, generation, type, 0u, 0u, 0u, 0u, 0u};
             if(generation != 1u)
             {
-                // The O(1) resolver above authenticated the actual committed
-                // record-owned transaction, engine/source/epoch/plan/current targets.
                 if(local >= record.llvm_jit_checkpoint_generation_owners.size())
                 { return state.fail(census_error::stale_generation); }
                 auto const* transaction{record.llvm_jit_checkpoint_generation_owners[local]};
+                // A restored native root holds the same effective source as an
+                // immutable parser object, independent of hot-commit authority.
+                if(!transaction)
+                { transaction=checkpoint_root_generation_publication_bridge::current_restored_body(record,local,generation); }
                 if(transaction == nullptr || transaction->section_bytes.empty() ||
                     transaction->section_bytes.size() > static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()))
                 { return state.fail(census_error::stale_generation); }
@@ -446,10 +451,6 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
                 if(transaction->section_bytes.size() > UINTPTR_MAX - base || first < base || last <= first ||
                     last - base > transaction->section_bytes.size()) { return state.fail(census_error::invalid_shape); }
                 auto const offset{static_cast<::std::size_t>(first - base)}, length{static_cast<::std::size_t>(last - first)};
-                if(!::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag &&
-                   ::uwvm2::extension::memtag::may_require_allocation_directory(
-                       {reinterpret_cast<::std::byte const*>(first),length}))
-                { return state.fail(census_error::unavailable_capability); }
                 if(!state.charge_payload(length)) { return false; }
                 auto& bytes{state.object(wire)->bytes}; bytes.resize(length);
                 // [actual committed section owner ... offset][exact local-decls+body] end
@@ -478,30 +479,17 @@ template<::uwvm2::parser::wasm::concepts::wasm_feature... Features>
     }
     return true;
 }
-struct census_allocator_quiescence
-{
-    ::std::atomic_flag* flag{};
-    explicit census_allocator_quiescence(::std::atomic_flag* actual) noexcept
-    { if(actual != nullptr && !actual->test_and_set(::std::memory_order_acquire)) { flag = actual; } }
-    census_allocator_quiescence(census_allocator_quiescence const&) = delete;
-    census_allocator_quiescence& operator=(census_allocator_quiescence const&) = delete;
-    ~census_allocator_quiescence()
-    {
-        if(flag != nullptr)
-        {
-            flag->clear(::std::memory_order_release);
-#if __cpp_lib_atomic_wait >= 201907L
-            flag->notify_all();
-#endif
-        }
-    }
-};
 [[nodiscard]] static bool census_copy_memory_extent(complete_census_work& state, census_object_id wire,
     ::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t const& actual,
     ::std::byte* base, ::std::size_t length)
 {
     auto const& declaration{*actual.memory_type_ptr};
-    if(actual.memory.custom_page_size_log2 != 16u || length % 65536u != 0u ||
+    if(actual.memory.custom_page_size_log2 != 16u)
+    {
+        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: checkpoint capture currently requires 64 KiB Wasm memory pages.");
+        return state.fail(census_error::unavailable_capability);
+    }
+    if(length % 65536u != 0u ||
         length > static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()) ||
         (length != 0u && base == nullptr) || length > UINTPTR_MAX - reinterpret_cast<::std::uintptr_t>(base))
     { return state.fail(census_error::invalid_shape); }
@@ -509,26 +497,38 @@ struct census_allocator_quiescence
     // The actual initializer's configured limits replace the declaration,
     // including accepted warned widening. Preserve that exact effective policy.
     auto const saved_bounds{::uwvm2::uwvm::runtime::storage::checkpoint_effective_memory_bounds(
-        declaration.address64, actual.effective_limits)};
+        declaration.address64, actual.effective_limits, declaration.adm_bits, declaration.memtag)};
     auto const minimum{saved_bounds.minimum}, effective_max{saved_bounds.maximum};
     if(pages < minimum || pages > effective_max || (declaration.shared && !declaration.limits.present_max))
     { return state.fail(census_error::invalid_shape); }
     auto* memory{state.object(wire)}; if(memory == nullptr) { return false; }
     memory->flags = declaration.shared ? 1u : 0u;
-    memory->words = {declaration.address64 ? 64u : 32u, pages, minimum, effective_max, 0u, 0u, 0u, 0u};
     auto const& tags{actual.memory.memtag_shadow};
+    if(tags.ignored_bits() != declaration.adm_bits || tags.enabled() != actual.stores_memory_tags()) { return state.fail(census_error::invalid_shape); }
+    memory->words = {declaration.address64 ? 64u : 32u, pages, minimum, effective_max, 0u, 0u, 0u,
+        ::uwvm2::runtime::checkpoint::memory_layout::encode(tags)};
     if(tags.enabled())
     {
-        // The collector has already parked all VM workers and closed host access.
-        // This state format stores raw shadow bytes, not managed extents or reservations.
-        if(!tags.allocation_directory().empty()) { return state.fail(census_error::unavailable_capability); }
-        auto const count{length/16u};
-        if(!state.charge_payload(count)) { return false; }
-        memory->words[4u]=tags.width()==::uwvm2::extension::memtag::address_width::i32?4u:8u;
-        memory->bytes.resize(count);
-        auto const result{::uwvm2::extension::memtag::copy_debug_tags(tags,length,0u,length,
-            {reinterpret_cast<::std::uint8_t*>(memory->bytes.data()),count})};
-        if(result.status!=::uwvm2::extension::memtag::debug_tag_status::available || result.count!=count)
+        namespace mt=::uwvm2::extension::memtag;
+        auto const width{declaration.address64 ? mt::address_width::i64 : mt::address_width::i32};
+        if(tags.width()!=width || tags.shared()!=declaration.shared) { return state.fail(census_error::invalid_shape); }
+        // The same closed host gate and parked cohort protect the shadow and
+        // both visits to its directory. AVL order is independent of node addresses.
+        auto const& directory{tags.allocation_directory()};
+        auto const extents{mt::checkpoint_extent_count(directory)};
+        auto const granules{length/static_cast<::std::size_t>(mt::granule_size)};
+        if(granules>memory->bytes.max_size() || extents>(memory->bytes.max_size()-granules)/mt::checkpoint_extent_bytes)
+        { return state.fail(census_error::limit_exceeded); }
+        auto const payload{granules+extents*mt::checkpoint_extent_bytes};
+        if(!state.charge_payload(payload)) { return false; }
+        memory->words[4u]=4u;
+        memory->words[5u]=mt::checkpoint_directory_revision;
+        memory->words[6u]=extents;
+        memory->bytes.resize(payload);
+        auto const result{mt::copy_debug_tags(tags,length,0u,length,
+            {reinterpret_cast<::std::uint8_t*>(memory->bytes.data()),granules})};
+        if(result.status!=mt::debug_tag_status::available || result.count!=granules ||
+           !mt::copy_checkpoint_extents(directory,::std::span{memory->bytes}.subspan(granules)))
         { return state.fail(census_error::invalid_shape); }
     }
     // Scan every committed page through the same allocation-tag-aware copy
@@ -552,27 +552,11 @@ template<typename Memory>
 [[nodiscard]] static bool census_copy_memory(complete_census_work& state, census_object_id wire,
     ::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t const& actual, Memory const& memory)
 {
-    if constexpr(Memory::can_mmap)
-    {
-        if(memory.memory_length_p == nullptr) { return state.fail(census_error::invalid_shape); }
-        // Stable mmap base; actual hostclose+allpark exclude writes/grow. No
-        // software access guard is added to generated memory instructions.
-        return census_copy_memory_extent(state, wire, actual, memory.memory_begin,
-            memory.memory_length_p->load(::std::memory_order_acquire));
-    }
-    else if constexpr(Memory::support_multi_thread)
-    {
-        if(memory.growing_flag_p == nullptr || memory.active_ops_p == nullptr)
-        { return state.fail(census_error::invalid_shape); }
-        census_allocator_quiescence guard{memory.growing_flag_p};
-        // Never wait while the ONE stopped-cohort mutex is held: a retained
-        // operation might need that cohort to resume. Return a cold retry instead.
-        if(guard.flag == nullptr || memory.active_ops_p->load(::std::memory_order_acquire) != 0u)
-        { return state.fail(census_error::unavailable_capability); }
-        return census_copy_memory_extent(state, wire, actual, memory.memory_begin, memory.memory_length);
-    }
-    else
-    { return census_copy_memory_extent(state, wire, actual, memory.memory_begin, memory.memory_length); }
+    static_assert(Memory::can_mmap);
+    if(memory.memory_length_p == nullptr) { return state.fail(census_error::invalid_shape); }
+    // The stopped cohort and closed host callbacks exclude writes and growth.
+    return census_copy_memory_extent(state, wire, actual, memory.memory_begin,
+        memory.memory_length_p->load(::std::memory_order_acquire));
 }
 [[nodiscard]] static bool census_reference_declaration(auto const& declaration, core_type& type) noexcept
 {
@@ -808,8 +792,7 @@ template<typename Memory>
         auto const& pin{state.actual.modules[owner]};
         auto const* file{pin.source->actual_validated_file(static_cast<::std::size_t>(pin.id), epoch_, pin.module)};
         if(file == nullptr || file->binfmt_ver != 1u || !file->has_owned_source_image() || file->source_size() < 8u ||
-            (!::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag &&
-             !::uwvm2::uwvm::runtime::validator::admits_tag_only_checkpoint(*file)) ||
+            !::uwvm2::uwvm::runtime::validator::admits_memtag_checkpoint(*file,true) ||
             !census_declaration_preflight(state, owner, *file, file->wasm_module_storage.wasm_binfmt_ver1_storage))
         { return state.fail(census_error::unavailable_capability); }
         auto const& module{*pin.module};
@@ -836,7 +819,8 @@ template<typename Memory>
         // Exact immutable WF policy, after actual source/epoch/member proof.
         // Module flags1 records this policy; legacy flags0 is detached DATA only.
         state.object(module_wire)->flags = 1u;
-        state.object(module_wire)->words = {policy.revision, policy.cli_mode, policy.disabled, policy.controlled, 0u, 0u, 0u, 0u};
+        state.object(module_wire)->words = {policy.revision, policy.cli_mode, policy.disabled, policy.controlled,
+            ::uwvm2::runtime::checkpoint::memory_layout::module_policy(file.wasm_parameter.memory_policy), 0u, 0u, 0u};
         state.snapshot.required_features |= policy.compatibility_mask();
         if(bytes > static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()) ||
             bytes > UINTPTR_MAX - reinterpret_cast<::std::uintptr_t>(file.source_cbegin()) || !state.charge_payload(bytes))

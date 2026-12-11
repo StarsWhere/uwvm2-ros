@@ -55,6 +55,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::checkpoint
     inline constexpr ::std::size_t observation_fused_snapshot_tag{observation_local_snapshot_tag >> 1u};
     inline constexpr unsigned observation_local_count_bits{9u};
     inline constexpr ::std::size_t observation_local_count_mask{(::std::size_t{1u} << observation_local_count_bits)-1u};
+    // In a non-fused resumable safepoint packet the public prefix is followed
+    // by one packed native pointer to the current function's local-address table.
+    inline constexpr ::std::size_t resumable_local_addresses_tag{::std::size_t{1u} << observation_local_count_bits};
     inline constexpr ::std::uint64_t observation_fused_max_site{
         (observation_fused_snapshot_tag-1u) >> observation_local_count_bits};
     [[nodiscard]] inline constexpr bool observer_workspace_fits(::std::size_t locals, ::std::size_t slots) noexcept
@@ -84,7 +87,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::checkpoint
     }
     // Resolved original-module syntax/validation policy DATA. Every effective
     // field that changes Core parsing/validation is represented: cli_mode,
-    // nineteen proposal switches, the independent memtag extension policy, and
+    // nineteen proposal switches, WasmADM and WasmMTE admission, and
     // two legacy controllable restrictions.
     // CLI ownership bookkeeping and parser resource quotas are separate; this
     // record is not a parser budget, compilation owner or restore credential.
@@ -100,17 +103,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::checkpoint
         {
             module_feature_policy copied{};
             copied.cli_mode = static_cast<::std::uint64_t>(p.cli_mode);
-            ::std::array<bool, 20u> const fields{p.disable_multi_value, p.disable_reference_types,
+            ::std::array<bool, 21u> const fields{p.disable_multi_value, p.disable_reference_types,
                 p.disable_table_instructions, p.disable_multiple_tables, p.disable_bulk_memory,
                 p.disable_sign_extension, p.disable_nontrapping_float_to_int, p.disable_simd,
                 p.disable_extended_const, p.disable_table_initializer, p.disable_relaxed_simd,
                 p.disable_multi_memory, p.disable_tail_call, p.disable_memory64, p.disable_table64,
                 p.disable_function_references, p.disable_gc, p.disable_exceptions, p.disable_threads,
-                p.disable_memtag_extension};
+                p.disable_memtag_extension, p.disable_adm_extension};
             for(::std::size_t n{}; n != fields.size(); ++n)
             { if(fields[n]) { copied.disabled |= ::std::uint64_t{1u} << n; } }
             copied.controlled = (p.controllable_allow_multi_result_vector ? 1u : 0u) |
-                (p.controllable_allow_multi_table ? 2u : 0u);
+                (p.controllable_allow_multi_table ? 2u : 0u) | (p.disable_custom_page_sizes ? 0u : 4u);
             return copied;
         }
         // Compatibility requirements are derived from this actual enabled
@@ -126,7 +129,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::checkpoint
             add(1u, 1u); add(7u, 2u); add(10u, 3u); add(4u, 4u);
             add(6u, 6u); add(5u, 7u); add(12u, 8u); add(13u, 9u);
             add(11u, 10u); add(14u, 11u); add(16u, 12u); add(15u, 13u);
-            add(17u, 14u); add(8u, 15u); add(18u, 16u); add(17u, 17u); add(19u, 18u);
+            add(17u, 14u); add(8u, 15u); add(18u, 16u); add(17u, 17u); add(20u, 19u);
+            if((disabled & (::std::uint64_t{1u} << 20u)) == 0u) { add(19u, 18u); }
+            if(controlled & 4u) { result |= ::std::uint64_t{1u} << 20u; }
             return result;
         }
         using identity = ::std::array<::std::uint64_t, 4u>;
@@ -184,7 +189,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::checkpoint
         // A global flag, a borrowed address or a mutable runtime bool cannot
         // distinguish ordinary, observation-only and restorable generated IR.
         using cache_identity_type = ::std::array<::std::uint64_t, 10u>;
-        inline static constexpr ::std::uint64_t resumable_policy_revision{18u};
+        inline static constexpr ::std::uint64_t resumable_policy_revision{19u};
         [[nodiscard]] cache_identity_type cache_identity() const noexcept
         {
             // Explicit codegen policy versions distinguish identical caps:
@@ -221,6 +226,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::checkpoint
             // exception cleanup remains; old generated cache entries expire.
             // Resumable v18 includes the ROS hidden provenance operand in the
             // exact typed continuation ABI and seeds it through the live runtime.
+            // v19 binds the active local cells at cooperative debugger stops.
             auto const policy{purpose_ == compilation_purpose::observe_values ? 65u : resumable_policy_revision};
             return {0x554357504c4f4731u, policy, state_schema_revision, native_resume_abi_revision, native_slot_bytes, cap_.frames, cap_.slots_per_frame, cap_.controls_per_frame, cap_.handlers_per_frame, native_workspace_limit};
         }

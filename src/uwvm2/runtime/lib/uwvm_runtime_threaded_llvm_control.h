@@ -66,6 +66,7 @@
                 return;
             }
             auto* caller=e->child;auto const saved_function=e->function;auto const saved_crossing=e->cross_module;
+            ::uwvm2::extension::memtag::scoped_access_checks tag_checks{callee->module_->effective_module_checks_tags()};
             e->child=callee;e->cross_module|=callee!=caller;
             using entry=void(UWVM2_RUNTIME_LLVM_JIT_RAW_ENTRY_PTR_ABI*)(::std::uintptr_t,::std::uintptr_t,::std::size_t,::std::uintptr_t,::std::size_t);
             auto const raw=callee->entries_[function-callee->imports_].raw;
@@ -325,7 +326,64 @@
             if(f.getReturnType()->isVoidTy())b.CreateRetVoid();
             else b.CreateRet(::llvm::Constant::getNullValue(f.getReturnType()));
         }
-        [[nodiscard]] bool add_control(::llvm::Module& module)
+        // Simplification only returns an existing SSA value or a constant. A
+        // single pass over scalar integer operations keeps every original
+        // block, call, memory access and trap in place for instrumentation.
+        static void simplify_control_inputs(::llvm::Function& function)
+        {
+            ::llvm::SimplifyQuery const query{function.getDataLayout()};
+            for(auto& block:function)for(auto it=block.begin();it!=block.end();)
+            {
+                auto& operation=*it++;
+                if(!operation.getType()->isIntegerTy()||
+                   !::llvm::isa<::llvm::BinaryOperator,::llvm::ICmpInst,::llvm::CastInst,::llvm::SelectInst>(operation)||
+                   !::std::all_of(operation.op_begin(),operation.op_end(),
+                       [](::llvm::Use const& operand){return operand->getType()->isIntegerTy();}))continue;
+                if(!operation.use_empty())
+                {
+                    auto* const simpler=::llvm::simplifyInstruction(&operation,query.getWithInstruction(&operation));
+                    if(simpler==nullptr)continue;
+                    operation.replaceAllUsesWith(simpler);
+                }
+                operation.eraseFromParent();
+            }
+        }
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+        // The caller inserts the owner comparison and select ahead of every
+        // original instruction except static allocas. Reuse those two pure
+        // definitions for original host/Wasm calls as well as control calls.
+        // Each expression contains exactly one use of the function-local input.
+        static void reuse_ros_token_operation(::llvm::Value& input,::llvm::Instruction& operation)
+        {
+            for(auto it=input.use_begin();it!=input.use_end();)
+            {
+                auto* const candidate=::llvm::dyn_cast<::llvm::Instruction>((it++)->getUser());
+                if(candidate==nullptr||candidate==&operation||!operation.isIdenticalTo(candidate))continue;
+                candidate->replaceAllUsesWith(&operation);
+                candidate->eraseFromParent();
+            }
+        }
+        [[nodiscard]] static ::llvm::Value* prepare_control_ros_token(::llvm::Instruction*& body_begin)
+        {
+            namespace emit=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
+            ::llvm::IRBuilder<> builder(body_begin);
+            auto* const token=emit::llvm_jit_ros_provenance(builder);
+            if(auto* select=::llvm::dyn_cast_or_null<::llvm::SelectInst>(token))
+            {
+                auto* const comparison=::llvm::cast<::llvm::ICmpInst>(select->getCondition());
+                reuse_ros_token_operation(*comparison->getOperand(0u),*comparison);
+                reuse_ros_token_operation(*comparison,*select);
+                // The original first instruction may itself have been a copy.
+                body_begin=select->getNextNode();
+            }
+            return token;
+        }
+#endif
+        static constexpr char poll_name[]{"uwvm.threaded.poll.v1"},enter_name[]{"uwvm.threaded.enter.v1"};
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+        static constexpr char ros_poll_name[]{"uwvm.threaded.poll.ros.v1"},ros_enter_name[]{"uwvm.threaded.enter.ros.v1"};
+#endif
+        [[nodiscard]] bool add_control(::llvm::Module& module,bool plain_memory)
         {
             namespace emit=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
             for(auto const& global:module.globals())if(global.isThreadLocal())return false;
@@ -341,10 +399,32 @@
                 emit::apply_llvm_jit_host_calling_conv(*f);
                 return add_external(*f,target)?f:nullptr;
             };
-            auto* poll_fn=declare("uwvm.threaded.poll.v1",poll_type,world_->admission().instruction_control()?address(&instruction_control_poll):address(&poll));
-            auto* enter_fn=declare("uwvm.threaded.enter.v1",poll_type,world_->admission().instruction_control()?address(&instruction_control_enter):address(&enter));
+            // Cooperative debugger control requires an observed group.
+            // Instruction control services its debugger and journal at the
+            // separate before-instruction site.
+            auto const& admission{world_->admission()};
+            bool const debug_function_boundaries{
+                admission.debug_observation() != ::uwvm2::runtime::wasm_threads::threaded_debug_observation::none &&
+                !admission.instruction_control()};
+            // ADM and tagged owners have separate region lowering. Keep
+            // their existing control placement while optimizing plain memory.
+            bool const place_cycle_checks{plain_memory &&
+                admission.debug_observation() == ::uwvm2::runtime::wasm_threads::threaded_debug_observation::none &&
+                !admission.instruction_control()};
+            auto* poll_fn=declare(poll_name,poll_type,debug_function_boundaries?address(&poll):address(&cancellation_poll));
+            auto* enter_fn=declare(enter_name,poll_type,debug_function_boundaries?address(&enter):address(&cancellation_enter));
             auto* leave_fn=declare("uwvm.threaded.leave.v1",leave_type,address(&leave));
             if(poll_fn==nullptr||enter_fn==nullptr||leave_fn==nullptr)return false;
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+            auto* ros_poll_type=::llvm::FunctionType::get(word,{word,word},false);
+            auto* ros_leave_type=::llvm::FunctionType::get(::llvm::Type::getVoidTy(c),{word},false);
+            auto* ros_poll_fn=declare(ros_poll_name,ros_poll_type,debug_function_boundaries?
+                address(&ros_control_probe<&poll>):address(&ros_cancellation_poll));
+            auto* ros_enter_fn=declare(ros_enter_name,ros_poll_type,debug_function_boundaries?
+                address(&ros_control_probe<&enter>):address(&ros_control_probe<&cancellation_enter>));
+            auto* ros_leave_fn=declare("uwvm.threaded.leave.ros.v1",ros_leave_type,address(&ros_control_leave));
+            if(ros_poll_fn==nullptr||ros_enter_fn==nullptr||ros_leave_fn==nullptr)return false;
+#endif
             for(auto& f:module)
             {
                 if(f.isDeclaration())continue;
@@ -357,12 +437,31 @@
                 // ahead of the genuine entry/depth/cancellation check.
                 auto& entry=f.getEntryBlock();
                 ::llvm::SmallVector<::llvm::AllocaInst*,16> frame_allocas;
+                ::llvm::SmallVector<::llvm::AllocaInst*,16> private_locals;
                 for(auto& instruction:entry)
                     if(auto* allocation=::llvm::dyn_cast<::llvm::AllocaInst>(&instruction))
                     {
                         if(!allocation->isStaticAlloca()||allocation->getAlign().value()>16u)return false;
-                        frame_allocas.push_back(allocation);
+                        // Promote only frame slots used by ordinary loads and
+                        // stores. In particular, a lifetime intrinsic or a
+                        // host-visible address retains its original probe site.
+                        auto const simple_access=[](::llvm::User const* user) noexcept
+                        {
+                            if(auto const* load=::llvm::dyn_cast<::llvm::LoadInst>(user))return load->isSimple();
+                            if(auto const* store=::llvm::dyn_cast<::llvm::StoreInst>(user))return store->isSimple();
+                            return false;
+                        };
+                        if(::llvm::isAllocaPromotable(allocation)&&
+                           ::std::all_of(allocation->user_begin(),allocation->user_end(),simple_access))
+                            private_locals.push_back(allocation);
+                        else frame_allocas.push_back(allocation);
                     }
+                if(!private_locals.empty())
+                {
+                    ::llvm::DominatorTree dominators{f};
+                    ::llvm::PromoteMemToReg(private_locals,dominators);
+                }
+                simplify_control_inputs(f);
                 for(auto current=frame_allocas.rbegin();current!=frame_allocas.rend();++current)
                 {
                     auto point=entry.getFirstInsertionPt();
@@ -384,7 +483,8 @@
                         if(call->isInlineAsm())
                         {
                             auto* a=::llvm::cast<::llvm::InlineAsm>(call->getCalledOperand());
-                            if(!a->getAsmString().empty()||a->getConstraintString()!="~{memory}")return false;
+                            if(!emit::is_threaded_scalar_move(*call) &&
+                               (!a->getAsmString().empty()||a->getConstraintString()!="~{memory}"))return false;
                             continue;
                         }
                         if(target!=nullptr&&target->isIntrinsic())
@@ -401,9 +501,14 @@
                         if(is_trap)traps.push_back(call);else calls.push_back(call);
                     }
                 }
-                // Replace the original fatal-only unreachable suffix. We retain
-                // its exact trap kind and call arguments; it now records group
-                // outcome and returns through actual native frames.
+                // Every failed check in this function returns the same carrier.
+                // Create its exit after collecting the original blocks so it
+                // gets one leave below and cannot acquire a poll of its own.
+                auto* const stop_exit=::llvm::BasicBlock::Create(c,"threaded.stop",::std::addressof(f));
+                ::llvm::IRBuilder<> stop_builder(stop_exit);
+                return_carrier(stop_builder,f);
+
+                // Record the exact trap at its original site before leaving.
                 for(auto* call:traps)
                 {
                     if(!call->getType()->isVoidTy())return false;
@@ -415,23 +520,76 @@
                         dead.eraseFromParent();
                     }
                     call->removeFnAttr(::llvm::Attribute::NoReturn);
-                    ::llvm::IRBuilder<> b(block);return_carrier(b,f);
+                    ::llvm::IRBuilder<> b(block);b.CreateBr(stop_exit);
                 }
+                auto entry_begin=entry.getFirstInsertionPt();
+                while(entry_begin!=entry.end()&&::llvm::isa<::llvm::AllocaInst>(*entry_begin))++entry_begin;
+                if(entry_begin==entry.end())return false;
+                auto* body_begin=::std::addressof(*entry_begin);
+                auto* entry_control=enter_fn;
+                auto* poll_control=poll_fn;
+                auto* leave_control=leave_fn;
+                ::llvm::SmallVector<::llvm::Value*,2> probe_arguments{::llvm::ConstantInt::get(word,function)};
+                ::llvm::SmallVector<::llvm::Value*,1> leave_arguments;
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+                if(auto* token=prepare_control_ros_token(body_begin))
+                {
+                    // A raw thunk has no token. Every token-bearing entry,
+                    // including a tail adapter, uses the publishing ABI even
+                    // when the token is zero and must fail authentication.
+                    entry_control=ros_enter_fn;
+                    poll_control=ros_poll_fn;
+                    leave_control=ros_leave_fn;
+                    probe_arguments.push_back(token);
+                    leave_arguments.push_back(token);
+                }
+#endif
+                auto control_call=[](::llvm::IRBuilder<>& builder,::llvm::Function* target,::llvm::ArrayRef<::llvm::Value*> arguments)
+                {
+                    return emit::apply_llvm_jit_calling_conv(builder.CreateCall(target->getFunctionType(),target,arguments),
+                        emit::get_llvm_jit_host_calling_conv());
+                };
                 auto probe=[&](::llvm::Instruction* before,::llvm::Function* probe_fn)
                 {
                     auto* block=before->getParent();
                     auto* continued=block->splitBasicBlock(before->getIterator(),"threaded.cont");
                     block->getTerminator()->eraseFromParent();
-                    auto* cancelled=::llvm::BasicBlock::Create(c,"threaded.stop",::std::addressof(f),continued);
                     ::llvm::IRBuilder<> b(block);
-                    auto* observed=emit::apply_llvm_jit_host_calling_conv(b.CreateCall(poll_type,probe_fn,
-                        {::llvm::ConstantInt::get(word,function)}));
+                    auto* observed=control_call(b,probe_fn,probe_arguments);
                     observed->setTailCallKind(::llvm::CallInst::TCK_NoTail);
-                    b.CreateCondBr(b.CreateICmpNE(observed,::llvm::ConstantInt::get(word,0u)),cancelled,continued);
-                    b.SetInsertPoint(cancelled);return_carrier(b,f);
+                    // Branch on the original native-word result. Zero is the
+                    // sole continuing case; every other value takes stop_exit.
+                    b.CreateSwitch(observed,stop_exit,1u)->addCase(::llvm::ConstantInt::get(word,0u),continued);
                 };
+                auto const cycle_blocks=place_cycle_checks ? cancellation_cycle_blocks(f) : decltype(cancellation_cycle_blocks(f)){};
+                // Some generated blocks already prohibit a stop point inside
+                // one Wasm operation. Retain existing placement if a chosen
+                // cycle entry falls in one of those blocks.
+                bool const check_cycles_only=place_cycle_checks && ::std::none_of(cycle_blocks.begin(),cycle_blocks.end(),[](auto const& site){
+                    auto const* end=site.first->getTerminator();
+                    return end->getMetadata("uwvm.threaded.scalar.bounds") || end->getMetadata("uwvm.gc.scalar.local.region");
+                });
                 for(auto* block:blocks)
                 {
+                    if(block->getTerminator()->getMetadata("uwvm.threaded.scalar.bounds"))
+                    {
+                        // This additional edge of one scalar's bounds check
+                        // only reads the live extent. Its original trap and
+                        // continuation still receive their original probes.
+                        if(block==&entry || !::llvm::isa<::llvm::CondBrInst>(block->getTerminator()))return false;
+                        unsigned extents{};
+                        for(auto& inst:*block)
+                        {
+                            if(auto* load=::llvm::dyn_cast<::llvm::LoadInst>(&inst))
+                            {
+                                if(load->getType()!=word || load->isVolatile() || load->getOrdering()!=::llvm::AtomicOrdering::Acquire)return false;
+                                ++extents;
+                            }
+                            else if(!::llvm::isa<::llvm::BinaryOperator,::llvm::CastInst,::llvm::ICmpInst,::llvm::CondBrInst>(inst))return false;
+                        }
+                        if(extents!=1u)return false;
+                        continue;
+                    }
                     if(block->getTerminator()->getMetadata("uwvm.gc.scalar.local.region")!=nullptr)
                     {
                         // One finite checked numeric instruction. No raw GC
@@ -445,11 +603,11 @@
                             if(::llvm::isa<::llvm::CallBase,::llvm::AllocaInst>(instruction))return false;
                         continue;
                     }
-                    auto first=block->getFirstInsertionPt();
                     bool const entry_block=block==::std::addressof(f.getEntryBlock());
-                    if(entry_block)while(first!=block->end()&&::llvm::isa<::llvm::AllocaInst>(*first))++first;
+                    if(check_cycles_only && !entry_block && !cycle_blocks.contains(block))continue;
+                    auto first=entry_block?body_begin->getIterator():block->getFirstInsertionPt();
                     if(first==block->end())return false;
-                    probe(::std::addressof(*first),entry_block?enter_fn:poll_fn);
+                    probe(::std::addressof(*first),entry_block?entry_control:poll_control);
                 }
                 for(auto* call:calls)
                 {
@@ -457,23 +615,95 @@
                     auto* next=call->getNextNode();if(next==nullptr)return false;
                     // Tail hint becomes ordinary call because the stop check must
                     // precede SSA use / memory effects. musttail stays untouched.
-                    call->setTailCallKind(::llvm::CallInst::TCK_NoTail);probe(next,poll_fn);
+                    call->setTailCallKind(::llvm::CallInst::TCK_NoTail);probe(next,poll_control);
                 }
                 for(auto& block:f)if(auto* ret=::llvm::dyn_cast<::llvm::ReturnInst>(block.getTerminator()))
                 {
                     auto* before=static_cast<::llvm::Instruction*>(ret);
                     auto* previous=ret->getPrevNode();auto* tail=::llvm::dyn_cast_or_null<::llvm::CallInst>(previous);
                     if(tail!=nullptr&&tail->isMustTailCall())before=tail;
-                    ::llvm::IRBuilder<> b(before);emit::apply_llvm_jit_host_calling_conv(b.CreateCall(leave_type,leave_fn,{}));
+                    ::llvm::IRBuilder<> b(before);control_call(b,leave_control,leave_arguments);
                 }
             }
             return !::llvm::verifyModule(module);
         }
-        [[nodiscard]] static bool prove_stop_cycles(::llvm::Module const& module)
+        static constexpr char control_target_section[]{".rodata.uwvm.threaded.targets"};
+
+        // One ELF relocation binds the private cell to the same audited external
+        // declaration. A function with repeated probes loads its target once.
+        // Every call, its arguments, its return check and its position survive.
+        static void reuse_control_target(::llvm::Function& target)
         {
-            // After the actual optimizer: remove blocks with real poll/enter
-            // calls. Kahn's algorithm must consume the remaining entire CFG,
-            // including unreachable / irreducible cycles, without recursion.
+            auto& module=*target.getParent();
+            ::llvm::GlobalVariable* cell{};
+            for(auto& function:module)
+            {
+                ::llvm::SmallVector<::llvm::CallInst*,8> calls;
+                for(auto& block:function)for(auto& instruction:block)
+                    if(auto* call=::llvm::dyn_cast<::llvm::CallInst>(&instruction);
+                       call!=nullptr&&call->getCalledFunction()==&target&&call->getCallingConv()==target.getCallingConv())
+                        calls.push_back(call);
+                // Small call sites cost less as direct branches. AArch64 may
+                // need two relocations to materialize the local cell address.
+                if(calls.size()<4u)continue;
+                if(cell==nullptr)
+                {
+                    cell=new ::llvm::GlobalVariable(module,target.getType(),true,
+                        ::llvm::GlobalValue::PrivateLinkage,&target,"uwvm.threaded.control.target");
+                    cell->setSection(control_target_section);
+                    cell->setAlignment(::llvm::Align{alignof(void*)});
+                }
+                auto& entry=function.getEntryBlock();
+                ::llvm::IRBuilder<> builder(&entry,entry.getFirstInsertionPt());
+                auto* loaded=builder.CreateLoad(target.getType(),cell,"threaded.control.target");
+                loaded->setAlignment(::llvm::Align{alignof(void*)});
+                loaded->setVolatile(true);
+                for(auto* call:calls)
+                {
+                    // These function attributes also apply at an indirect site.
+                    for(auto kind:{::llvm::Attribute::NoUnwind,::llvm::Attribute::NoInline,
+                                   ::llvm::Attribute::Convergent,::llvm::Attribute::NoDuplicate})
+                        if(target.hasFnAttribute(kind))call->addFnAttr(kind);
+                    call->setCalledOperand(loaded);
+                }
+            }
+        }
+        void reuse_control_targets(::llvm::Module& module) const
+        {
+            for(auto const& binding:externals_)
+            {
+                if(binding.address!=address(&poll)&&binding.address!=address(&cancellation_poll)
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+                   &&binding.address!=address(&publish_ros_provenance)
+                   &&binding.address!=address(&ros_control_probe<&poll>)
+                   &&binding.address!=address(&ros_cancellation_poll)
+#endif
+                )continue;
+                auto* target=module.getFunction(::uwvm2::runtime::compiler::llvm_jit::fast_io_support::ref(binding.name));
+                if(target!=nullptr&&target->isDeclaration())reuse_control_target(*target);
+            }
+        }
+        // Both the cycle proof and the native stack graph inspect the final IR.
+        // Only the exact function in an immutable private control cell can
+        // qualify as a known target. Guest table dispatch stays indirect.
+        [[nodiscard]] static ::llvm::Function const* fixed_call_target(::llvm::CallBase const& call) noexcept
+        {
+            if(auto const* direct=call.getCalledFunction())return direct;
+            auto const* load=::llvm::dyn_cast<::llvm::LoadInst>(call.getCalledOperand());
+            if(load==nullptr||!load->isVolatile())return nullptr;
+            auto const* cell=::llvm::dyn_cast<::llvm::GlobalVariable>(load->getPointerOperand());
+            if(cell==nullptr||cell->getParent()!=call.getModule()||!cell->hasPrivateLinkage()||
+               !cell->isConstant()||!cell->hasInitializer()||cell->getSection()!=control_target_section)return nullptr;
+            auto const* target=::llvm::dyn_cast<::llvm::Function>(cell->getInitializer());
+            return target!=nullptr&&target->isDeclaration()&&target->getFunctionType()==call.getFunctionType()&&
+                target->getCallingConv()==call.getCallingConv()?target:nullptr;
+        }
+#include "uwvm_runtime_threaded_llvm_native_poll.h"
+        [[nodiscard]] static bool prove_stop_cycles(::llvm::Module const& module,native_poll_witnesses const& native_polls)
+        {
+            // Remove real checked calls and the exact acquire instructions
+            // inserted after optimization. Kahn must consume the remaining
+            // CFG, including unreachable and irreducible cycles.
             for(auto const& f:module)
             {
                 if(f.isDeclaration())continue;
@@ -481,9 +711,33 @@
                 for(auto const& block:f)
                 {
                     bool has_probe{};
-                    for(auto const& i:block)if(auto const* call=::llvm::dyn_cast<::llvm::CallInst>(&i))
-                        if(auto const* target=call->getCalledFunction())
-                            has_probe|=target->getName()=="uwvm.threaded.poll.v1"||target->getName()=="uwvm.threaded.enter.v1";
+                    for(auto const& i:block)
+                    {
+                        if(auto const* load=::llvm::dyn_cast<::llvm::LoadInst>(&i))
+                            if(auto const it=native_polls.find(load);it!=native_polls.end())
+                            {
+                                auto const* cmp=::llvm::dyn_cast_or_null<::llvm::ICmpInst>(load->getNextNode());
+                                auto const* branch=::llvm::dyn_cast<::llvm::CondBrInst>(block.getTerminator());
+                                auto const* slow=it->second;
+                                auto const* zero=cmp ? ::llvm::dyn_cast<::llvm::ConstantInt>(cmp->getOperand(1u)) : nullptr;
+                                if(!load->isVolatile()||load->getOrdering()!=::llvm::AtomicOrdering::Acquire||
+                                   !load->getType()->isIntegerTy(8u)||!cmp||cmp->getPredicate()!=::llvm::CmpInst::ICMP_EQ||
+                                   cmp->getOperand(0u)!=load||!zero||!zero->isZero()||!branch||
+                                   branch->getCondition()!=cmp||branch->getSuccessor(1u)!=slow->getParent()||
+                                   fixed_call_target(*slow)==nullptr)return false;
+                                has_probe=true;
+                            }
+                        auto const* call=::llvm::dyn_cast<::llvm::CallInst>(&i);
+                        if(!call)continue;
+                        if(auto const* target=fixed_call_target(*call))
+                        {
+                            auto const name=target->getName();
+                            has_probe|=name==poll_name||name==enter_name;
+#if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
+                            has_probe|=name==ros_poll_name||name==ros_enter_name;
+#endif
+                        }
+                    }
                     if(!has_probe)nodes.push_back(&block);
                 }
                 ::llvm::DenseMap<::llvm::BasicBlock const*,::std::size_t> degree;

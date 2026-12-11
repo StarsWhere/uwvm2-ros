@@ -62,6 +62,7 @@ def configured(packs,documents):
             flags+=['--ros-scene-grant','robot',ident,kind,ident,'native-communication',','.join(actions(kind)),
                 '--ros-scene-limit','robot',ident,'max-resources','1',
                 '--ros-scene-communication-bind','robot',ident,name,row['identity']]
+    flags+=['--ros-scene-grant','robot','observe-client','service',alias(0,'service-client'),'service-observer','service.available']
     flags+=['--ros-scene-communication-pair','robot','robot','worker.0','worker.1','5000000000']
     return flags
 
@@ -128,10 +129,15 @@ def successful_guest(documents,width,memory):
         for family,name,codecs in [('topic',m['topic'],['std-string']),('service',m['service'],['set-bool-request','set-bool-response'])]:
             row=m['rows'][name];p=row['definition'];schema_caps=[m['caps'][c] for c in codecs]
             body=bytes(16)+u64(len(codecs))+bytes(8*len(codecs))+profile(m['profiles'][name])+text(p['name'])+text('std_srvs/srv/SetBool'if family=='service'else'std_msgs/msg/String')+text(p['role'])+u64(1)+bytes(8)
-            patches=[(0,cap),(8,m['node'])]+[(24+8*n,value)for n,value in enumerate(schema_caps)]+[(len(body)-8,g.refresh(900000000))]
+            deadline=f'{family}-open-deadline-{i}'
+            g.globals.add(deadline)
+            g.body.append(g.refresh(900000000)+' global.set $'+deadline)
+            patches=[(0,cap),(8,m['node'])]+[(24+8*n,value)for n,value in enumerate(schema_caps)]+[(len(body)-8,'global.get $'+deadline)]
             target=m['caps'][name]
             g.raw(family+'.open',target,body,patches,capacity=47,expected=90)
-            g.raw(family+'.open',target,body,patches,capacity=48);m[family+'_request']=g.save(f'{family}-request-{i}',520)
+            # The asynchronous dispatcher may return EAGAIN before issuing a ticket.
+            # Retry the identical request with its original key and deadline.
+            g.polling(family+'.open',target,body,patches,capacity=48);m[family+'_request']=g.save(f'{family}-request-{i}',520)
     for i,m in enumerate(members):
         for family,kind in [('topic',2),('service',3)]:
             cap=m['caps'][m[family]];patches=[(0,m[family+'_request'])]
@@ -142,15 +148,31 @@ def successful_guest(documents,width,memory):
     # Let native DDS discovery progress; this is semantic setup, not a latency claim.
     g.globals.add('discovery');g.body.append(g.refresh(2000000000)+' global.set $discovery')
     g.body.append('loop $discovery.wait');g.body.append(g.refresh(0)+' global.get $discovery i64.lt_u br_if $discovery.wait end')
+    observer=g.open('observe-client')
+    client=members[0]['service_id'];source=members[0]['caps']['service-client']
+    other=members[1]['caps']['service-server']
+    g.raw('service.available',observer,bytes(8),[(0,client)],expected=22)
+    g.raw('service.available',observer,bytes(16),[(0,client)],expected=13)
+    g.raw('service.available',observer,bytes(16),[(0,client),(8,other)],expected=13)
+    g.raw('service.available',source,bytes(16),[(0,client),(8,source)],expected=13)
+    g.raw('service.available',observer,bytes(16),[(0,client),(8,source)],capacity=31,expected=90)
+    # The real client getter may complete successfully before DDS discovery.
+    # Poll its correlated operation, then retry a new observation until ready.
+    g.body.append('loop $readiness')
+    g.polling('service.available',observer,bytes(16),[(0,client),(8,source)],capacity=32)
+    g.bound();g.body.append(g.word(512)+' i64.eqz br_if $readiness end')
     def mutate(side,family,body,correlation=None):
         m=members[side];endpoint=m[family+'_id'];cap=m['caps'][m[family]]
         codec='std-string'if family=='topic'else'set-bool-response'if correlation else'set-bool-request'
         message=text(definition.CODECS[codec][0])+text('scene-canonical')+blob(body)
         request=bytes(8)+u64(1)+bytes(8)+(bytes(8)if correlation else b'')+message+bytes(8)
-        patches=[(0,endpoint),(16,endpoint)]+([(24,correlation)]if correlation else[])+[(len(request)-8,g.refresh(900000000))]
+        deadline='mutation-deadline'
+        g.globals.add(deadline)
+        g.body.append(g.refresh(900000000)+' global.set $'+deadline)
+        patches=[(0,endpoint),(16,endpoint)]+([(24,correlation)]if correlation else[])+[(len(request)-8,'global.get $'+deadline)]
         name='topic.publish'if family=='topic'else'service.respond'if correlation else'service.submit'
         g.raw(name,cap,request,patches,capacity=1,expected=90)
-        g.raw(name,cap,request,patches);return g.save(f'{family}-mutation-{side}')
+        g.polling(name,cap,request,patches);return g.save(f'{family}-mutation-{side}')
     def receive(side,family,payload,correlation=None):
         m=members[side];endpoint=m[family+'_id'];cap=m['caps'][m[family]]
         # An outstanding queued reservation retains its exact deadline, even

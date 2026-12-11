@@ -1,8 +1,4 @@
-"""Acquire pinned compiler and WABT for the existing four product profiles.
-
-This step records provider bytes; the following original product and regression
-steps supply execution results. It installs no system packages.
-"""
+"""Acquire the pinned host compiler, WABT and SDK v2 headers for hosted ROSv2 checks."""
 from pathlib import Path
 import argparse
 import json
@@ -66,7 +62,7 @@ def main():
                 stream.write(key+'='+value+'\n')
         row.update(status='PASS_PINNED_PROVIDER_BYTES_ONLY', executables={
             key: {'path': value, 'sha256': digest(value)} for key, value in values.items() if key != 'UWVM_ROS_SDK_ROOT'},
-            standard_library='libstdc++ selected explicitly by original product driver option')
+            sdk_revision=locked['sdk_commit'])
     except BaseException as error:
         row['error'] = repr(error)
         raise

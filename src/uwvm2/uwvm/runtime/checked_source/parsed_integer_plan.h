@@ -167,7 +167,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::checked_source
             // Native file/read/quota/allocation failure is compiler resource
             // unavailability. It never writes a Wasm validation error, mints a
             // validity seal or falls back to a mutable mapped source.
-            auto image{::uwvm2::utils::control::owned_file_image::read(file_name, source_image_limit)};
+            wasm::type::wasm_parameter_t parameters{};
+            parameters.binfmt1_para = features;
+            auto image{wasm::storage::input::read_wasm_image(file_name, wasm::storage::input::input_name{rename.data(), rename.size()},
+                parameters, source_image_limit)};
             if(!image)
             {
                 if(image_status != nullptr) { *image_status = {image.error, image.native_error}; }
@@ -188,9 +191,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::checked_source
             auto const generation{::uwvm2::runtime::lib::observe_compiler_runtime_generation_host_api()};
             auto source{full_source::create_unparsed(::std::move(file_name), ::std::move(rename))};
             if(!full::select_unparsed_full_source_after_drain(source)) { return {}; }
-            wasm::type::wasm_parameter_t parameters{}; parameters.binfmt1_para = features;
             if(wasm::loader::load_wasm_file(source->file_for_native_initialization(), source->owned_file_name(),
-                source->owned_rename(), parameters, ::std::move(image.image)) != wasm::loader::load_wasm_file_rtl::ok) { return {}; }
+                source->owned_rename(), parameters, ::std::move(image.image)) != wasm::loader::load_wasm_file_rtl::ok)
+            {
+                // The loader rolled the unparsed file back. Release this candidate's
+                // empty selection so another drained preparation can acquire it.
+                if(full::selected_full_source_matches_owner(source)) { full::retire_selected_full_source_after_drain(); }
+                return {};
+            }
             // The real file has adopted the SAME exclusive image before parsing.
             // bytes/digest_end are const borrows of that now-file-owned allocation;
             // successful adoption preserves both endpoints, never a postparse copy.
@@ -207,8 +215,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::checked_source
             if(!validation::uses_core3_validation_policy(policy)) { return {}; }
             ::uwvm2::utils::container::std_unique_ptr<parsed_integer_source_plan> pending{::uwvm2::utils::allocator::fast_io_strict::object<parsed_integer_source_plan>([&](parsed_integer_source_plan* uwvm_allocated) { return ::new(static_cast<void*>(uwvm_allocated)) parsed_integer_source_plan{::std::move(source), generation, limits, identity}; })};
             auto const& parsed{pending->source_->file().wasm_module_storage.wasm_binfmt_ver1_storage};
-            validation::validate_module_declarations_with_runtime_policy(parsed, error, pending->features_);
-            return finish_typed_seal(::std::move(pending), parsed, error);
+            return ::uwvm2::utils::allocator::resource::recoverable_parser_allocations::prepare_candidate([&]() -> owner
+            {
+#if defined(UWVM_CPP_EXCEPTIONS)
+                try
+#endif
+                {
+                    validation::validate_module_declarations_with_runtime_policy(parsed, error, pending->features_);
+                    return finish_typed_seal(::std::move(pending), parsed, error);
+                }
+#if defined(UWVM_CPP_EXCEPTIONS)
+                catch(::std::bad_alloc const&) { return {}; }
+#endif
+            }, [&]() -> owner { error = {}; return {}; });
         }
         [[nodiscard]] full_source::owner source() const noexcept { return source_; }
         [[nodiscard]] auto const& features() const noexcept { return features_; }

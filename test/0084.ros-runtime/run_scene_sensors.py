@@ -127,7 +127,7 @@ def main():
         start=time.monotonic();result=subprocess.run(cmd,capture_output=True,pass_fds=descriptors,timeout=120);errors=result.stderr.decode(errors='replace')
         (out/(name+'.stdout')).write_bytes(result.stdout);(out/(name+'.stderr')).write_bytes(result.stderr);passed=(result.returncode==0)==success
         if crash:
-            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(28 if width==32 else 56))
+            width,memory,slot=crash;pointer={'request':128,'output':512,'length':2048}[slot]|(5<<(width-4))
             passed=result.returncode==-signal.SIGILL and all(t in errors for t in ['[crash] memory-protection','Exit status: 122',f'Memory index: {memory}',f'Pointer: {pointer}','Pointer tag: 5','Allocation tag: 3'])
         violations=[]
         if aliases:
@@ -153,7 +153,7 @@ def main():
                 descriptors=tuple(rd for rd,wr in pipes)
                 selected=configured(descriptors)if native else policy(OPERATIONS,'deny'if scenario=='denied'else'allow')
                 flags=['--runtime-'+engine,*selected]
-                if guest['tagged']:flags+=['--runtime-memtag-backend','software','--runtime-memtag-mode','sync']
+                if guest['tagged']:flags+=['--wasm-policy-global', 'runtime.memtag-backend','software','--runtime-memtag-mode','sync']
                 if scenario=='tag-aliases':flags+=['--runtime-memtag-action','silent-log','err']
                 crash=(guest['width'],guest['memory'],scenario.split('-')[2])if scenario.startswith('mismatch-')else None
                 queues=[0,len(PACKET),len(PACKET)]if scenario in ['success','fp']else [len(PACKET)]*3 if native else None

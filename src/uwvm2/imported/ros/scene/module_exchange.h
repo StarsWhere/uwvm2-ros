@@ -8,8 +8,8 @@
  * in the receiving Wasm sandbox; the host never executes a decoder or native
  * function supplied by either endpoint.
  *
- * Requests and responses have separate, preallocated storage. Consumption
- * overwrites the entire reserved capacity. A delivered guest exchange region
+ * Requests and responses have separate, preallocated storage. Each slot starts fully zeroed. Consumption
+ * overwrites every byte written to that buffer. The unused suffix stays zero. A delivered guest exchange region
  * is registered by trusted runtime glue and retained until respond/acknowledge.
  * Cancellation, observed expiry, revocation and retirement erase both sides.
  * A failed erasure quarantines the slot; it cannot be reported complete or
@@ -22,6 +22,7 @@
 #ifndef UWVM_SCENE_MODULE_EXCHANGE_MACROS_ONLY
 #include "authority.h"
 #include "erased_buffer.h"
+#include "module_buffer_audit.h"
 #include "wire.h"
 #include <uwvm2/utils/container/unique.h>
 #include <cstring>
@@ -67,10 +68,23 @@ namespace uwvm2::imported::ros::scene::module_exchange
          * and broker-storage erasure, quarantine and authority are unaffected.
          */
         bool clear_after_copy{true};
+        // Host deployment subscription only. An empty mask takes the ordinary
+        // path without touching the process-wide diagnostic writer.
+        std::uint8_t capture_stages{};
+        ::uwvm2::utils::container::std_string capture_environment{};
     };
+    /** @brief Dispatch only the successfully committed extent of an operator-selected stage. */
+    inline void capture_committed(plan const& p,module_buffer_audit::stage stage,caller who,
+                                  std::span<std::uint8_t const> body) noexcept
+    {
+        if(p.capture_stages & module_buffer_audit::bit(stage))
+            module_buffer_audit::output.capture(p.capture_environment,p.route,stage,who.generation,body);
+    }
     inline bool valid(plan const& value)noexcept
     {
-        return identifier(value.route)&&identifier(value.client)&&identifier(value.server)&&value.client!=value.server&&
+        return ((value.capture_stages==0 && value.capture_environment.empty()) ||
+                (value.capture_stages && value.capture_stages<=15 && identifier(value.capture_environment))) &&
+            identifier(value.route)&&identifier(value.client)&&identifier(value.server)&&value.client!=value.server&&
             identifier(value.semantic)&&identifier(value.request_schema)&&identifier(value.response_schema)&&
             value.request_bytes<=maximum_bytes&&value.response_bytes<=maximum_bytes&&value.slots&&value.slots<=maximum_slots&&
             value.deadline_ns&&value.deadline_ns<=static_cast<std::uint64_t>(INT64_MAX);
@@ -84,9 +98,25 @@ namespace uwvm2::imported::ros::scene::module_exchange
         caller client{},server{};phase state{};
         resources::nanoseconds deadline{};
         region request_region,response_region;
+        /** @brief Allocate and zero both capacities before publishing the route. */
+        void prepare(std::size_t request_capacity,std::size_t response_capacity)
+        {
+            request.resize_for_overwrite(request_capacity);request.erase();
+            response.resize_for_overwrite(response_capacity);response.erase();
+        }
+        /** @brief Erase the complete written prefix. Only submit and respond write
+         * to these buffers, both from offset zero under the router lock. They set
+         * the corresponding size before any callback. The suffix stays zero from
+         * prepare or a previous erase, including after short writes and retries.
+         * Guest regions have independent lengths and still require full erasure.
+         */
+        void erase_request()noexcept
+        {erase_bytes(request.writable().first(static_cast<std::size_t>(request_size)));request_size=0;}
+        void erase_response()noexcept
+        {erase_bytes(response.writable().first(static_cast<std::size_t>(response_size)));response_size=0;}
         bool erase()noexcept
         {
-            request.erase();response.erase();request_size=response_size=0;
+            erase_request();erase_response();
             // Always attempt both regions, even if the first owner is unavailable.
             bool left=request_region.clear(),right=response_region.clear();
             if(!left||!right){state=phase::quarantined;return false;}
@@ -186,8 +216,7 @@ namespace uwvm2::imported::ros::scene::module_exchange
             for(std::uint64_t i{};i<value.slots;++i)
             {
                 auto item=::uwvm2::utils::container::make_unique<slot>();
-                item->request.resize_for_overwrite(static_cast<std::size_t>(value.request_bytes));
-                item->response.resize_for_overwrite(static_cast<std::size_t>(value.response_bytes));item->erase();
+                item->prepare(static_cast<std::size_t>(value.request_bytes),static_cast<std::size_t>(value.response_bytes));
                 next.slots.emplace_back(std::move(item));
             }
             routes.emplace(value.route,std::move(next));reserved+=bytes;return error::success;
@@ -244,7 +273,9 @@ namespace uwvm2::imported::ros::scene::module_exchange
                 if(!input.empty())std::memcpy(selected->request.writable().data(),input.data(),input.size());
                 selected->request_size=input.size();selected->token=id;selected->client=who;selected->server=route.server;selected->deadline=deadline;
                 selected->state=phase::queued;
-                if(!deliver(id,{})){selected->erase();return error::invalid;}return error::success;
+                if(!deliver(id,{})){selected->erase();return error::invalid;}
+                capture_committed(plan,module_buffer_audit::stage::submit,who,selected->request.view().first(input.size()));
+                return error::success;
             }
             if(action==operation::take)
             {
@@ -256,7 +287,8 @@ namespace uwvm2::imported::ros::scene::module_exchange
                 selected->request_region=delivery;
                 if(!deliver(selected->token,selected->request.view().first(static_cast<std::size_t>(selected->request_size))))
                 {if(!selected->request_region.clear()){selected->state=phase::quarantined;return error::io;}return error::invalid;}
-                selected->request.erase();selected->request_size=0;selected->server=who;selected->state=phase::received;return error::success;
+                capture_committed(plan,module_buffer_audit::stage::take,who,selected->request.view().first(static_cast<std::size_t>(selected->request_size)));
+                selected->erase_request();selected->server=who;selected->state=phase::received;return error::success;
             }
             for(auto& item:route.slots)if(item->token==token&&token){selected=item.get();break;}
             if(!selected)return error::bad_handle;
@@ -279,7 +311,9 @@ namespace uwvm2::imported::ros::scene::module_exchange
                 selected->state=phase::responded;
                 // A lost receipt retains the response. Replaying a response is
                 // refused; the client can still consume the committed result.
-                return deliver(token,{})?error::success:error::invalid;
+                if(!deliver(token,{}))return error::invalid;
+                capture_committed(plan,module_buffer_audit::stage::respond,who,selected->response.view().first(input.size()));
+                return error::success;
             }
             if(action==operation::result)
             {
@@ -290,7 +324,8 @@ namespace uwvm2::imported::ros::scene::module_exchange
                 selected->response_region=delivery;
                 if(!deliver(token,selected->response.view().first(static_cast<std::size_t>(selected->response_size))))
                 {if(!selected->response_region.clear()){selected->state=phase::quarantined;return error::io;}return error::invalid;}
-                selected->response.erase();selected->response_size=0;selected->state=phase::delivered;return error::success;
+                capture_committed(plan,module_buffer_audit::stage::result,who,selected->response.view().first(static_cast<std::size_t>(selected->response_size)));
+                selected->erase_response();selected->state=phase::delivered;return error::success;
             }
             if(action==operation::acknowledge)
             {
@@ -304,6 +339,26 @@ namespace uwvm2::imported::ros::scene::module_exchange
         void revoke(std::string_view alias)noexcept
         {std::lock_guard lock{mutex};auto owner=aliases.find(alias);if(owner==aliases.end())return;
             auto it=routes.find(owner->second);if(it==routes.end())return;it->second.retired=true;for(auto& item:it->second.slots)(void)item->erase();}
+        bool has_active_retained_delivery() const noexcept
+        {
+            std::unique_lock lock{mutex,std::try_to_lock};if(!lock.owns_lock())return true;
+            for(auto const& [name,route]:routes){(void)name;for(auto const& item:route.slots)if(item->state!=phase::free)return true;}
+            return false;
+        }
+        void rebind_principals(std::span<std::pair<caller,caller> const> mapping) noexcept
+        {
+            std::lock_guard lock{mutex};
+            auto remap=[&](caller& who) noexcept
+            {
+                if(!who.instance)return;
+                for(auto const& [from,to]:mapping)if(same(who,from)){who=to;return;}
+            };
+            for(auto& [name,route]:routes)
+            {
+                (void)name;remap(route.client);remap(route.server);
+                for(auto& item:route.slots){remap(item->client);remap(item->server);remap(item->request_region.owner);remap(item->response_region.owner);}
+            }
+        }
         void retire_member(caller who)noexcept
         {std::lock_guard lock{mutex};for(auto& [name,route]:routes){(void)name;
             if(same(route.client,who)||same(route.server,who)){route.retired=true;for(auto& item:route.slots)(void)item->erase();}}}

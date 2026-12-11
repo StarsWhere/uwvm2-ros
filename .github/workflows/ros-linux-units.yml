@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   compiler-and-units:
-    name: Linux x86_64 / compiler and four unit suites only
+    name: Linux x86_64 / scene authority, SDK v2 wire and IPC
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:

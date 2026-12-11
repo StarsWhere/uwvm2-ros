@@ -632,8 +632,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::utils::mutex
                         continue;
                     }
 
-                    auto const desired{old | pending_mask};
-                    if(!bits.compare_exchange_weak(old, desired, ::std::memory_order_release, ::std::memory_order_relaxed))
+                    // An idle lock has no readers to drain. Publish the ticket and
+                    // acquire ownership in the same transition. A waiting writer
+                    // already owns PENDING, so the idle path cannot pass it.
+                    bool const idle{old == 0u};
+                    auto const desired{idle ? (writer_mask | pending_mask) : (old | pending_mask)};
+                    if(!bits.compare_exchange_weak(old, desired, ::std::memory_order_acq_rel, ::std::memory_order_relaxed))
                     {
                         // CAS failed, retry with updated 'old'.
                         if(++spin_count > 1000u) { ::fast_io::this_thread::yield(); }
@@ -643,6 +647,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::utils::mutex
                         }
                         continue;
                     }
+
+                    if(idle) { break; }
 
                     // Successfully acquired the pending ticket; reload
                     // current state in the next iteration and proceed to

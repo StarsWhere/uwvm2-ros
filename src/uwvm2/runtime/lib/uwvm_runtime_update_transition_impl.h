@@ -15,14 +15,14 @@
     if(plan.memories.size() > s.pending_directories.size()) { return false; }
     for(auto& memory:plan.memories)
     {
+        if(memory.index >= module.local_defined_memory_vec_storage.size()) { return false; }
         auto const& actual{module.local_defined_memory_vec_storage.index_unchecked(memory.index).memory};
-        memory.tagged=actual.memtag_shadow.enabled();
+        if(memory.tagged != actual.memtag_shadow.enabled() || memory.adm_bits != actual.memtag_shadow.ignored_bits()) { return false; }
         if(!memory.tagged) { continue; }
-        if(actual.memtag_shadow.width()!=mt::address_width::i32 || actual.memtag_shadow.shared() ||
-           memory.byte_size>actual.memtag_shadow.prepared_memory_bytes() || memory.byte_size%16u!=0u) { return false; }
-        memory.allocation_tags.assign(memory.byte_size/16u,0u);
+        if(actual.memtag_shadow.width()!=(memory.address64 ? mt::address_width::i64 : mt::address_width::i32) || actual.memtag_shadow.shared() ||
+           memory.byte_size>actual.memtag_shadow.prepared_memory_bytes()) { return false; }
+        memory.allocation_tags.assign(memory.byte_size/16u + (memory.byte_size%16u != 0u),0u);
     }
-    if(::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag) { return true; }
     // Module transition comparison requires identical custom sections. Read the
     // already validated original descriptors, but prepare fresh allocation tags
     // exactly as initial launch does; tagged pointers in active data stay bytes.
@@ -30,6 +30,8 @@
     using custom_type=::uwvm2::parser::wasm::standard::wasm1::features::custom_section_storage_t;
     auto const& custom{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<custom_type>(
         file.wasm_module_storage.wasm_binfmt_ver1_storage.sections)};
+    ::std::array<::uwvm2::runtime::memtag::static_color_usage<16>,
+        ::std::tuple_size_v<decltype(s.pending_directories)>> static_colors{};
     for(auto const& section:custom.customs)
     {
         if(section.custom_name!=mt::linear_globals_section_name) { continue; }
@@ -38,7 +40,7 @@
         bool valid{true};
         auto checked{mt::visit_linear_globals({begin,static_cast<::std::size_t>(end-begin)},
             [&](::std::uint32_t index,::std::uint64_t& bytes) noexcept
-            { if(index>=plan.memories.size()) { return false; } bytes=plan.memories[index].byte_size;return true; },
+            { if(index>=plan.memories.size() || !plan.memories[index].tagged) { return false; } bytes=plan.memories[index].byte_size;return true; },
             [&](mt::linear_global_descriptor descriptor)
             {
                 if(!valid || descriptor.byte_length==0u) { return; }
@@ -48,11 +50,11 @@
                 auto const last{(descriptor.address+descriptor.byte_length-1u)/mt::granule_size};
                 ::std::uint8_t tag{};
                 valid=::uwvm2::runtime::memtag::reserve_static_extent(
-                    s.pending_directories[descriptor.memory_index],mt::address_width::i32,false,
+                    s.pending_directories[descriptor.memory_index],
                     memory.allocation_tags.size(),first,last,
                     [&](::std::uint64_t i, ::std::uint8_t& value) noexcept
                     { value=memory.allocation_tags[static_cast<::std::size_t>(i)];return true; },
-                    ::uwvm2::runtime::memtag::next_random_tag,tag);
+                    ::uwvm2::runtime::memtag::next_random_tag,static_colors[descriptor.memory_index],tag);
                 if(valid)
                 {
                     for(auto i{first};i<=last;++i) { memory.allocation_tags[static_cast<::std::size_t>(i)]=tag; }
@@ -72,16 +74,18 @@
     {
         if(memory.index >= module.local_defined_memory_vec_storage.size()) { return false; }
         auto const& actual{module.local_defined_memory_vec_storage.index_unchecked(memory.index).memory};
-        if(actual.custom_page_size_log2 != 16u || actual.get_page_size() != memory.byte_size / 65536u ||
+        auto const& tags{actual.memtag_shadow};
+        if(actual.custom_page_size_log2 != memory.page_shift || actual.get_page_size() != (memory.byte_size >> memory.page_shift) ||
+           tags.ignored_bits() != memory.adm_bits || tags.enabled() != memory.tagged ||
+           (tags.width() == ::uwvm2::extension::memtag::address_width::i64) != memory.address64 ||
            (memory.byte_size != 0u && actual.memory_begin == nullptr) || (plan.reset_state && memory.bytes.size() != memory.byte_size)) { return false; }
         if(plan.reset_state)
         {
-            auto const& tags{actual.memtag_shadow};
-            if(memory.tagged!=tags.enabled() || (!memory.tagged && !memory.allocation_tags.empty())) { return false; }
+            if(!memory.tagged && !memory.allocation_tags.empty()) { return false; }
             if(memory.tagged)
             {
-                if(tags.width()!=::uwvm2::extension::memtag::address_width::i32 || tags.shared() ||
-                   memory.byte_size>tags.prepared_memory_bytes() || memory.allocation_tags.size()!=memory.byte_size/16u) { return false; }
+                if(tags.shared() || memory.byte_size>tags.prepared_memory_bytes() ||
+                   memory.allocation_tags.size()!=memory.byte_size/16u + (memory.byte_size%16u != 0u)) { return false; }
                 for(auto tag:memory.allocation_tags) { if(tag>15u) { return false; } }
                 if(tags.hardware_active() && (tags.hardware_base()!=actual.memory_begin ||
                    !::uwvm2::extension::memtag::hardware_mte::enable_current_thread_sync())) { return false; }
@@ -194,19 +198,25 @@
         if(!::uwvm2::extension::memtag::copy_debug_memory(actual.memtag_shadow,
             {actual.memory_begin,memory.byte_size},0u,const_cast<unsigned char*>(memory.bytes.data()),memory.byte_size,true)) { return false; }
         if(!memory.tagged) { continue; }
-        auto const view{actual.memtag_shadow.template view<::std::uint32_t,false>(memory.byte_size)};
-        for(::std::size_t first{};first<memory.allocation_tags.size();)
+        auto publish_tags = [&]<typename Address>() noexcept
         {
-            auto last{first+1u};while(last<memory.allocation_tags.size() && memory.allocation_tags[last]==memory.allocation_tags[first]) { ++last; }
-            if(!view.store(view.insert(static_cast<::std::uint32_t>(first*16u),memory.allocation_tags[first]),(last-first)*16u)) { return false; }
-            first=last;
-        }
+            auto const view{actual.memtag_shadow.template view<Address,false>(memory.byte_size)};
+            for(::std::size_t first{};first<memory.allocation_tags.size();)
+            {
+                auto last{first+1u};while(last<memory.allocation_tags.size() && memory.allocation_tags[last]==memory.allocation_tags[first]) { ++last; }
+                auto const end{(::std::min)(memory.byte_size,last*16u)};
+                if(!view.store(view.with_tag(static_cast<Address>(first*16u),memory.allocation_tags[first]),end-first*16u)) { return false; }
+                first=last;
+            }
+            return true;
+        };
+        if(!(memory.address64 ? publish_tags.template operator()<::std::uint64_t>() : publish_tags.template operator()<::std::uint32_t>())) { return false; }
         actual.memtag_shadow.allocation_directory().take(s.pending_directories[memory.index]);
     }
     for(::std::size_t i{}; i < s.module_plan->data_segments.size(); ++i)
     {
         auto& actual{module.local_defined_data_vec_storage.index_unchecked(i).data}; auto const& proposed{s.module_plan->data_segments[i]};
-        actual.byte_begin = reinterpret_cast<::std::byte const*>(s.pending_data_image->data() + proposed.payload_offset);
+        actual.byte_begin = s.pending_data_image->bytes().data() + proposed.payload_offset;
         actual.byte_end = actual.byte_begin + proposed.payload_size; actual.offset = proposed.offset;
     }
     s.current_data_image = s.pending_data_image;
@@ -222,7 +232,7 @@
 {
     auto const* configured{active_policy_binding()}; if(!configured) { return false; }
     ::uwvm2::utils::container::std_vector<unsigned char> material;
-    append_execution_safety_policy(material);
+    if(!append_execution_safety_policy(material)) { return false; }
     auto const& file{::uwvm2::uwvm::wasm::storage::active_execute_wasm()};
     update::append_u64(material, file.module_name.size()); for(auto c : file.module_name) { material.push_back(static_cast<unsigned char>(c)); }
     update::append_u64(material, reinterpret_cast<::std::uintptr_t>(configured)); update::append_u64(material, plan.interface_enabled());

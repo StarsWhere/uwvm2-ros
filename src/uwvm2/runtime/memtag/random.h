@@ -25,7 +25,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::memtag
     {
         struct tag_entropy_buffer
         {
+#if defined(UWVM_TEST)
             ::std::array<::std::uint8_t,256u> bytes{};
+#else
+            ::std::array<::std::uint8_t,4096u> bytes{};
+#endif
             ::std::size_t position{bytes.size()};
         };
         // VM-private OS entropy; no guest interface permission or address controls
@@ -90,11 +94,72 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::memtag
         auto* actual=current_tag_entropy_observer;
         return actual?actual->next(actual->context,tag,next_native_random_tag):next_native_random_tag(tag);
     }
+    // The private allocation bridge can consume a complete native draw inside a
+    // pinned snapshot only when it needs neither a callback nor a buffer refill.
+    // position is exhausted until the atfork discard hook and OS refill succeed.
+    // A speculative selection may leave this word for the full transition,
+    // which owns rejection sampling and its retry budget. accept cannot refill
+    // entropy or call outside the current owner snapshot.
+    template<typename Accept>
+    [[nodiscard,gnu::always_inline]] inline bool try_buffered_allocation_entropy_if(Accept&& accept) noexcept
+    {
+#if defined(__linux__)
+        auto& buffer{details::entropy_buffer};
+        if(current_tag_entropy_observer || buffer.position > buffer.bytes.size()-2u) { return false; }
+        auto const pos{buffer.position};
+        auto const word{static_cast<::std::uint16_t>(buffer.bytes[pos] | (unsigned(buffer.bytes[pos+1u]) << 8u))};
+        if(!accept(word)) { return false; }
+        buffer.position=pos+2u;
+        return true;
+#else
+        static_cast<void>(accept);
+        return false;
+#endif
+    }
+    [[nodiscard,gnu::always_inline]] inline bool try_peek_buffered_allocation_entropy(::std::uint16_t& word, ::std::size_t& pos) noexcept
+    {
+#if defined(__linux__)
+        auto const& buffer{details::entropy_buffer};
+        if(current_tag_entropy_observer || buffer.position > buffer.bytes.size() - 2u) [[unlikely]] { return false; }
+        pos = buffer.position;
+        word = static_cast<::std::uint16_t>(buffer.bytes[pos] | (unsigned(buffer.bytes[pos + 1u]) << 8u));
+        return true;
+#else
+        static_cast<void>(word);
+        static_cast<void>(pos);
+        return false;
+#endif
+    }
+    [[gnu::always_inline]] inline void commit_buffered_allocation_entropy(::std::size_t pos) noexcept
+    {
+#if defined(__linux__)
+        details::entropy_buffer.position = pos + 2u;
+#else
+        static_cast<void>(pos);
+#endif
+    }
+    [[nodiscard,gnu::always_inline]] inline bool try_buffered_random_byte(::std::uint8_t& out) noexcept
+    {
+#if defined(__linux__)
+        auto& buffer{details::entropy_buffer};
+        if(current_tag_entropy_observer || buffer.position >= buffer.bytes.size()) [[unlikely]] { return false; }
+        out = buffer.bytes[buffer.position++];
+        return true;
+#else
+        static_cast<void>(out);
+        return false;
+#endif
+    }
+    [[nodiscard]] inline bool try_buffered_allocation_entropy(::std::uint16_t& word) noexcept
+    {
+        return try_buffered_allocation_entropy_if([&](::std::uint16_t candidate) noexcept
+        { word=candidate; return true; });
+    }
     /// @brief Draw a uniform nonzero allocation tag for a newly instantiated linear global.
     /// @details Each draw passes through the same entropy source as a random-tag instruction.
     /// Worker recording and replay therefore observe every rejected byte in order. Independent
-    /// uniform bytes exhaust 32 draws with probability 2^-128 for memory32 or 2^-256 for
-    /// memory64. A source failure or exhaustion leaves the destination unmodified.
+    /// uniform bytes exhaust 32 draws with probability 2^-128 at either address width.
+    /// A source failure or exhaustion leaves the destination unmodified.
     [[nodiscard]] inline bool next_nonzero_global_tag(::uwvm2::extension::memtag::address_width width,
                                                       ::std::uint8_t& tag) noexcept
     {

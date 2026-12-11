@@ -167,19 +167,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache::self_executable
             // Standalone identity readers may be built without the signed cache.
             ::fast_io::sha256_context hash{};
 # endif
-            ::std::byte bytes[4096]{};
+            constexpr ::std::size_t kPreferredChunkBytes{262144uz};
+            ::std::byte fallback_bytes[4096]{};
+            ::std::unique_ptr<::std::byte[]> heap_bytes{new(::std::nothrow) ::std::byte[kPreferredChunkBytes]};
+            ::std::byte* const chunk_ptr{heap_bytes ? heap_bytes.get() : fallback_bytes};
+            ::std::size_t const chunk_cap{heap_bytes ? kPreferredChunkBytes : sizeof(fallback_bytes)};
             ::off_t offset{};
             while(offset != captured.st_size)
             {
                 auto remaining{static_cast<::std::uintmax_t>(captured.st_size - offset)};
-                auto const amount{remaining > sizeof(bytes) ? sizeof(bytes) : static_cast<::std::size_t>(remaining)};
-                auto const count{::pread(candidate.value, bytes, amount, offset)};
+                auto const amount{remaining > chunk_cap ? chunk_cap : static_cast<::std::size_t>(remaining)};
+                auto const count{::pread(candidate.value, chunk_ptr, amount, offset)};
                 if(count < 0) { if(errno == EINTR) { continue; } return; }
                 if(count == 0) { return; }
 # if defined(UWVM_RUNTIME_LLVM_JIT_CACHE_USE_OPENSSL_ED25519)
-                if(::EVP_DigestUpdate(hash.get(), bytes, static_cast<::std::size_t>(count)) != 1) { return; }
+                if(::EVP_DigestUpdate(hash.get(), chunk_ptr, static_cast<::std::size_t>(count)) != 1) { return; }
 # else
-                hash.update(bytes, bytes + count);
+                hash.update(chunk_ptr, chunk_ptr + count);
 # endif
                 offset += count;
             }

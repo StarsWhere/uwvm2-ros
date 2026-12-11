@@ -4,6 +4,7 @@
 #include <uwvm2/utils/container/standard.h>
 #ifndef UWVM_MODULE
 # include <memory>
+# include <optional>
 # include <bit>
 # include <vector>
 # include <limits>
@@ -11,6 +12,7 @@
 # include <utility>
 # include "threaded_allocation.h"
 # include "init.h"
+# include <uwvm2/runtime/compiler/shared/wasm_memory64.h>
 # include <uwvm2/runtime/wasm_threads/admission.h>
 #endif
 
@@ -116,6 +118,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         using owner = ::std::shared_ptr<ThreadedChildWorld const>;
         struct result { threaded_child_error error; owner world; };
     private:
+        template<typename Create>
+        [[nodiscard]] static result prepare_world(Create&& create)
+        {
+            auto refused = [] { return result{threaded_child_error::allocation_failure, {}}; };
+            try { return ::uwvm2::utils::allocator::resource::recoverable_parser_allocations::prepare_candidate(create, refused); }
+            catch(::std::bad_alloc const&) { return refused(); }
+        }
         using store_type = ::uwvm2::uwvm::runtime::storage::gc_object_store;
         using reference = ::uwvm2::uwvm::runtime::storage::gc_reference;
         using memory_type = ::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t;
@@ -154,6 +163,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             return nullptr;
         }
         initializer_limit_t limits_{};
+        ::std::size_t declared_table_elements_{}, declared_segment_bytes_{}, dependency_count_{};
+        ::std::uint_least64_t declared_local_memory_bytes_{};
         ::uwvm2::uwvm::wasm::type::all_module_t declaration_{};
         threaded_single_entry_view<::uwvm2::uwvm::wasm::type::all_module_t> declarations_{};
         decltype(::uwvm2::uwvm::wasm::storage::all_module_export) exports_{};
@@ -287,7 +298,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             {
                 auto* member = m == 0u ? self : self->peers_[m - 1u].get();
                 auto context = member->context();
-                auto result = details::apply_wasm1_active_element_and_data_segments_for_module_in_context(
+                auto result = details::apply_wasm1_active_element_and_data_segments_for_module_in_context<details::active_segment_pass::child_imported_data>(
                     context, member->file_->module_name, *member->module_);
                 if(result != details::active_segment_result::ok) { return result; }
             }
@@ -296,12 +307,19 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
         [[nodiscard]] bool initialize_private_global_tags() const noexcept
         {
+            // The parent has validated the static descriptors, including
+            // descriptors on owners that disable runtime tag storage.
             namespace mt=::uwvm2::extension::memtag;
-            if(::uwvm2::uwvm::runtime::runtime_mode::runtime_disable_memtag)return true;
+            namespace rt_mt=::uwvm2::runtime::memtag;
             // Source sections were validated before admission. Resolve aliases
             // again against this private graph. Borrowed shared owners retain
             // their existing tags; only newly instantiated owners are tagged.
             using custom_t=::uwvm2::parser::wasm::standard::wasm1::features::custom_section_storage_t;
+            using shadow_key=mt::shadow_storage const*;
+            using color_usage=rt_mt::static_color_usage<>;
+            using color_allocator=threaded_std_allocator<::std::pair<shadow_key const,color_usage>>;
+            ::uwvm2::utils::container::std_map<shadow_key,color_usage,::std::less<shadow_key>,color_allocator>
+                static_colors{::std::less<shadow_key>{}, color_allocator{allocation_}};
             for(auto m:initialization_order_)
             {
                 auto const& parsed=file(m)->wasm_module_storage.wasm_binfmt_ver1_storage;
@@ -316,7 +334,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     bool success=true;
                     auto checked=mt::visit_linear_globals({reinterpret_cast<::std::byte const*>(begin),static_cast<::std::size_t>(end-begin)},
                         [&](::std::uint32_t index,::std::uint64_t& bytes) noexcept
-                        {auto* mem=native_memory(m,index);if(!mem)return false;bytes=mem->get_page_size()*UINT64_C(65536);return true;},
+                        {
+                            auto* mem=native_memory(m,index);
+                            if(!mem)return false;
+                            bytes=mem->memory_length_p->load(::std::memory_order_acquire);
+                            return true;
+                        },
                         [&](mt::linear_global_descriptor descriptor) noexcept
                         {
                             if(!success||!descriptor.byte_length)return;
@@ -324,14 +347,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                             bool owned{};
                             for(::std::size_t n{};n<module_count();++n)for(auto const& local:module(n)->local_defined_memory_vec_storage)
                                 owned|=&local.memory==mem;
-                            if(!owned)return;
-                            if(!mem->memtag_shadow.enabled()){success=false;return;}
+                            if(!owned || !mem->memtag_shadow.enabled())return;
                             ::std::uint8_t tag{};
                             auto const& shadow{mem->memtag_shadow};
-                            success=::uwvm2::runtime::memtag::stage_static_allocation(
-                                shadow,descriptor.address,descriptor.byte_length,tag) &&
-                                ::uwvm2::runtime::memtag::write_static_allocation(
-                                    shadow,descriptor.address,descriptor.byte_length,tag);
+                            try
+                            {
+                                auto& colors{static_colors.try_emplace(&shadow,shadow.width(),shadow.hardware_selected()).first->second};
+                                success=rt_mt::stage_static_allocation(shadow,descriptor.address,descriptor.byte_length,colors,tag) &&
+                                    rt_mt::write_static_allocation(shadow,descriptor.address,descriptor.byte_length,tag);
+                            }
+                            catch(::std::bad_alloc const&) { success=false; }
                         });
                     if(!checked||!success)return false;
                 }
@@ -389,31 +414,30 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             { return {threaded_child_error::invalid_admission, {}}; }
             auto account{threaded_allocation_pin::create(admission.limits().max_child_storage_bytes)};
             if(!account) { return {threaded_child_error::allocation_failure, {}}; }
-            try
+            return prepare_world([&]() -> result
             {
-            auto child{::std::allocate_shared<ThreadedChildWorld>(threaded_std_allocator<ThreadedChildWorld>{account}, ::std::move(retained), account)};
-            child->self_ = child;
-            module_type const* selected{};
-            for(auto const& [name,module]:child->source_->registry())
-            {
-                static_cast<void>(name);
-                if(child->source_->bound_initialized_module_id(::std::addressof(module))==source_id)
-                { selected=::std::addressof(module);break; }
-            }
-            if(!selected || !child->source_->actual_validated_file(source_id,
-                admission.source_validation_epoch(),selected))
-            { return {threaded_child_error::invalid_source,{}}; }
-            child->parent_=selected;child->source_id_=source_id;
-            auto const error{child->preflight()};
-            if(error != threaded_child_error::ok) { return {error, {}}; }
-            auto const initialized{child->build()};
-            if(initialized != threaded_child_error::ok) { return {initialized, {}}; }
-            auto const linked{child->build_graph()};
-            if(linked != threaded_child_error::ok) { return {linked, {}}; }
-            if(!child->issue_validated_code()) { return {threaded_child_error::declaration_mismatch, {}}; }
-            return {threaded_child_error::ok, ::std::move(child)};
-            }
-            catch(::std::bad_alloc const&) { return {threaded_child_error::allocation_failure, {}}; }
+                auto child{::std::allocate_shared<ThreadedChildWorld>(threaded_std_allocator<ThreadedChildWorld>{account}, ::std::move(retained), account)};
+                child->self_ = child;
+                module_type const* selected{};
+                for(auto const& [name,module]:child->source_->registry())
+                {
+                    static_cast<void>(name);
+                    if(child->source_->bound_initialized_module_id(::std::addressof(module))==source_id)
+                    { selected=::std::addressof(module);break; }
+                }
+                if(!selected || !child->source_->actual_validated_file(source_id,
+                    admission.source_validation_epoch(),selected))
+                { return {threaded_child_error::invalid_source,{}}; }
+                child->parent_=selected;child->source_id_=source_id;
+                auto const error{child->preflight()};
+                if(error != threaded_child_error::ok) { return {error, {}}; }
+                auto const initialized{child->build()};
+                if(initialized != threaded_child_error::ok) { return {initialized, {}}; }
+                auto const linked{child->build_graph()};
+                if(linked != threaded_child_error::ok) { return {linked, {}}; }
+                if(!child->issue_validated_code()) { return {threaded_child_error::declaration_mismatch, {}}; }
+                return {threaded_child_error::ok, ::std::move(child)};
+            });
         }
         // The main thread must also use a cancellation-aware profile engine.
         // Its storage is the actual already-initialized parent, not a second
@@ -427,22 +451,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             { return {threaded_child_error::invalid_admission, {}}; }
             auto account{threaded_allocation_pin::create(admission.limits().max_child_storage_bytes)};
             if(!account) { return {threaded_child_error::allocation_failure, {}}; }
-            try
+            return prepare_world([&]() -> result
             {
-            auto parent{::std::allocate_shared<ThreadedChildWorld>(threaded_std_allocator<ThreadedChildWorld>{account}, ::std::move(retained), account)};
-            parent->kind_ = storage_kind::actual_parent;
-            parent->self_ = parent;
-            auto const error{parent->preflight()};
-            if(error != threaded_child_error::ok) { return {error, {}}; }
-            parent->module_view_ = parent->parent_;
-            parent->public_modules_.bind(parent->file_->module_name, *parent->parent_);
-            if(!parent->verify_thread_entry()) { return {threaded_child_error::invalid_thread_entry, {}}; }
-            auto const linked{parent->build_graph()};
-            if(linked != threaded_child_error::ok) { return {linked, {}}; }
-            if(!parent->issue_validated_code()) { return {threaded_child_error::declaration_mismatch, {}}; }
-            return {threaded_child_error::ok, ::std::move(parent)};
-            }
-            catch(::std::bad_alloc const&) { return {threaded_child_error::allocation_failure, {}}; }
+                auto parent{::std::allocate_shared<ThreadedChildWorld>(threaded_std_allocator<ThreadedChildWorld>{account}, ::std::move(retained), account)};
+                parent->kind_ = storage_kind::actual_parent;
+                parent->self_ = parent;
+                auto const error{parent->preflight()};
+                if(error != threaded_child_error::ok) { return {error, {}}; }
+                parent->module_view_ = parent->parent_;
+                parent->public_modules_.bind(parent->file_->module_name, *parent->parent_);
+                if(!parent->verify_thread_entry()) { return {threaded_child_error::invalid_thread_entry, {}}; }
+                auto const linked{parent->build_graph()};
+                if(linked != threaded_child_error::ok) { return {linked, {}}; }
+                if(!parent->issue_validated_code()) { return {threaded_child_error::declaration_mismatch, {}}; }
+                return {threaded_child_error::ok, ::std::move(parent)};
+            });
         }
         [[nodiscard]] registry_type const& registry() const noexcept
         { return public_modules_; }
@@ -547,35 +570,43 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         [[nodiscard]] ::std::size_t memory_growth_limit(::uwvm2::object::memory::linear::native_memory_t const& memory,
             ::std::size_t declared) const noexcept
         {
+            auto const owner_limit{::uwvm2::runtime::compiler::shared::wasm_memory64::owner_growth_limit_bytes(memory, declared)};
             for(::std::size_t m{};m<module_count();++m)
             {
                 for(auto const& owned:module(m)->local_defined_memory_vec_storage)
-                    if(&owned.memory==&memory)return (::std::min)(declared,admission().max_local_memory_bytes());
+                    if(&owned.memory==&memory)return (::std::min)(owner_limit,admission().max_local_memory_bytes());
                 for(auto const* shared:node(m)->shared_memories_)
-                    if(&shared->memory==&memory)return (::std::min)(declared,admission().max_shared_memory_bytes());
+                    if(&shared->memory==&memory)return (::std::min)(owner_limit,admission().max_shared_memory_bytes());
             }
             return 0u;
         }
         [[nodiscard]] bool charge_memory_growth(::uwvm2::object::memory::linear::native_memory_t const& memory,
-            ::std::uint64_t pages) const noexcept
+            ::std::uint64_t pages, ::std::size_t maximum_bytes) const noexcept
         {
+            auto const shift{memory.custom_page_size_log2};
+            auto const limit_pages{maximum_bytes >> shift};
+            auto const old_pages{memory.get_page_size()};
+            if(old_pages > limit_pages || pages > limit_pages - old_pages) { return false; }
             ::std::size_t total{};bool owned{};auto const cap=admission().max_local_memory_bytes();
             for(::std::size_t m{};m<module_count();++m)
                 for(auto const& local:module(m)->local_defined_memory_vec_storage)
                 {
-                    auto const n=local.memory.get_page_size();if(n>(cap-total)/65536u)return false;
-                    total+=n*65536u;if(&local.memory==&memory)owned=true;
+                    auto const n=local.memory.memory_length_p->load(::std::memory_order_acquire);
+                    if(n>cap-total)return false;
+                    total+=n;if(&local.memory==&memory)owned=true;
                 }
             if(owned)
             {
-                if(pages>(cap-total)/65536u)return false;
-                auto bytes=static_cast<::std::size_t>(pages)*65536u;
+                if(pages>((cap-total)>>shift))return false;
+                auto const old_bytes{static_cast<::std::size_t>(old_pages)<<shift};
+                auto const new_bytes{static_cast<::std::size_t>(old_pages+pages)<<shift};
+                auto const old_charge{memory.charged_memory_bytes(old_bytes)}, new_charge{memory.charged_memory_bytes(new_bytes)};
+                if(old_charge==SIZE_MAX || new_charge==SIZE_MAX || new_charge<old_charge)return false;
+                auto bytes=new_charge-old_charge;
                 if(memory.memtag_shadow.enabled())
                 {
-                    auto const old=static_cast<::std::uint64_t>(memory.get_page_size());
-                    if(pages>UINT64_MAX-old)return false;
-                    auto const before=memory_tag_storage_bytes(old,memory.sequentially_consistent_size);
-                    auto const after=memory_tag_storage_bytes(old+pages,memory.sequentially_consistent_size);
+                    auto const before=memory_tag_storage_bytes(old_bytes,memory.sequentially_consistent_size);
+                    auto const after=memory_tag_storage_bytes(new_bytes,memory.sequentially_consistent_size);
                     if(before==SIZE_MAX||after==SIZE_MAX||after<before||after-before>SIZE_MAX-bytes)return false;
                     bytes+=after-before;
                 }
@@ -587,13 +618,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         }
         // The private account includes committed shadow pages and their shared
         // tag gate. Virtual address reservation alone does not consume bytes.
-        [[nodiscard]] static ::std::size_t memory_tag_storage_bytes(::std::uint64_t pages,bool shared) noexcept
+        [[nodiscard]] static ::std::size_t memory_tag_storage_bytes(::std::size_t bytes,bool shared) noexcept
         {
             auto const [page,valid]=::uwvm2::object::memory::platform_page::get_platform_page_size();
             if(!valid||page==0u||(page&(page-1u)))return SIZE_MAX;
             auto const stride=shared?sizeof(::std::atomic<::std::uint8_t>):sizeof(::std::uint8_t);
-            if(pages>(SIZE_MAX-(page-1u))/(4096u*stride))return SIZE_MAX;
-            auto const rounded=(static_cast<::std::size_t>(pages)*4096u*stride+page-1u)&~(page-1u);
+            auto const granules{bytes/16u+(bytes%16u != 0u)};
+            if(granules>(SIZE_MAX-(page-1u))/stride)return SIZE_MAX;
+            auto const rounded=(granules*stride+page-1u)&~(page-1u);
             auto const gate=shared?sizeof(::uwvm2::utils::mutex::rwlock_t):0u;
             return rounded>SIZE_MAX-gate?SIZE_MAX:rounded+gate;
         }
@@ -651,9 +683,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         {return position<initialization_order_.size()?initialization_order_[position]:SIZE_MAX;}
         [[nodiscard]] ::std::size_t initialization_dependency_count(::std::size_t index) const noexcept
         {
-            auto const* n=node(index);if(!n)return 0u;
-            return n->parent_->imported_function_vec_storage.size()+n->shared_globals_.size()+
-                n->parent_->imported_tag_vec_storage.size()+n->imported_table_targets_.size()+n->imported_memory_targets_.size();
+            auto const* n{node(index)};
+            return n == nullptr ? 0uz : n->dependency_count_;
         }
         [[nodiscard]] bool initialization_dependency(::std::size_t index,::std::size_t ordinal,
             ::std::size_t& output) const noexcept
@@ -876,7 +907,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             if(x.link_kind != imported_memory_storage_t::imported_memory_link_kind::defined ||
                 x.target.defined_ptr != resolved_private_import_memory(i) ||
                 x.import_type_ptr != y.import_type_ptr || x.effective_limits.min != y.effective_limits.min ||
-                x.effective_limits.max != y.effective_limits.max || x.effective_limits.present_max != y.effective_limits.present_max)
+                x.effective_limits.max != y.effective_limits.max || x.effective_limits.present_max != y.effective_limits.present_max ||
+                x.requested_mode != y.requested_mode || x.skip_tag_checks != y.skip_tag_checks)
             { return false; }
         }
         for(::std::size_t i{}; i != shared_globals_.size(); ++i)
@@ -934,53 +966,65 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             using tag = ::uwvm2::uwvm::runtime::storage::tag_instance_identity const;
             return ::std::allocate_shared<tag>(threaded_std_allocator<tag>{owner->allocation_});
         }
-        inline ::uwvm2::object::memory::linear::native_memory_t
-        initialization_context<initialization_purpose::threaded_child>::make_memory() const
-        {
-            return []<typename Memory>() -> Memory
-            {
-                if constexpr(requires {typename Memory::fallible_construction_t;})
-                {
-                    Memory memory{typename Memory::fallible_construction_t{}};
-                    if(!memory.memory_length_p||!memory.growing_mutex_p)throw ::std::bad_alloc{};
-                    return memory;
-                }
-                else throw ::std::bad_alloc{};
-            }.template operator()<::uwvm2::object::memory::linear::native_memory_t>();
-        }
         inline void initialization_context<initialization_purpose::threaded_child>::prepare_memory(
             ::uwvm2::uwvm::runtime::storage::local_defined_memory_storage_t& record,::std::size_t index) const
         {
             auto owner=owner_->lock();if(!owner||index>=owner->parent_->local_defined_memory_vec_storage.size())throw ::std::bad_alloc{};
             auto const& source=owner->parent_->local_defined_memory_vec_storage.index_unchecked(index);
-            auto prepare=[&]<typename Memory>(Memory& memory)
+            if(source.stores_memory_tags() != record.stores_memory_tags() ||
+               source.stores_memory_tags() != source.memory.memtag_shadow.enabled())throw ::std::bad_alloc{};
+            auto prepare=[&]<typename Memory>(Memory& memory, Memory const& original)
             {
                 if constexpr(requires{typename Memory::fallible_construction_t;})
                 {
                     bool const wide=wasm_memory_is_address64(*record.memory_type_ptr);
                     bool const shared=wasm_memory_is_shared(*record.memory_type_ptr);
                     auto const pages=record.effective_limits.min;
-                    constexpr auto metadata=sizeof(::std::atomic_size_t)+sizeof(::uwvm2::utils::mutex::mutex_t);
-                    if(pages>(SIZE_MAX-metadata)/65536u||!owner->allocation_.get().charge(static_cast<::std::size_t>(pages)*65536u+metadata))throw ::std::bad_alloc{};
+                    constexpr auto registry_bytes = ::uwvm2::object::memory::signal::detail::segment_registry::entry_bytes;
+                    memory.custom_page_size_log2=original.custom_page_size_log2;
+                    if(pages>(SIZE_MAX>>memory.custom_page_size_log2))throw ::std::bad_alloc{};
+                    auto const bytes{static_cast<::std::size_t>(pages)<<memory.custom_page_size_log2};
+                    auto const charge{memory.charged_memory_bytes(bytes)};
+                    if(charge == SIZE_MAX || !owner->allocation_.get().charge(charge) || !owner->allocation_.get().charge(registry_bytes))
+                    { throw ::std::bad_alloc{}; }
                     memory.status=wide?decltype(memory.status)::wasm64:decltype(memory.status)::wasm32;
+                    // Retain the concrete parent's plan, including its local override and any narrow-host fallback.
+                    memory.reservation_budget_bytes = original.get_acquire_reserved_space_ceil();
+                    memory.reservation_limit_bytes = original.reservation_limit_bytes;
+                    memory.reservation_adm_bits = original.reservation_adm_bits;
+                    memory.reservation_tagged = original.reservation_tagged;
+                    memory.reservation_manual = original.reservation_manual;
+                    memory.reservation_alias_count = original.reservation_alias_count;
+                    memory.allow_reservation_fallback = false;
+                    memory.use_planned_reservation = true;
                     memory.sequentially_consistent_size=shared;
                     if(!memory.try_init_by_page_count(static_cast<::std::size_t>(pages),record.effective_limits.present_max?
                         static_cast<::std::size_t>((::std::min)(static_cast<::std::uint64_t>(record.effective_limits.max),static_cast<::std::uint64_t>(SIZE_MAX))):SIZE_MAX,
                         owner->parent_->imported_memory_vec_storage.size()+index))throw ::std::bad_alloc{};
                     if(source.memory.memtag_shadow.enabled())
                     {
-                        namespace mt=::uwvm2::extension::memtag;
-                        auto const tag_bytes=ThreadedChildWorld::memory_tag_storage_bytes(pages,shared);
+                        auto const tag_bytes=ThreadedChildWorld::memory_tag_storage_bytes(bytes,shared);
                         if(tag_bytes==SIZE_MAX||!owner->allocation_.get().charge(tag_bytes))throw ::std::bad_alloc{};
-                        if(memory.enable_memtag(wide?mt::address_width::i64:mt::address_width::i32,shared)!=mt::storage_error::none)
-                            throw ::std::bad_alloc{};
+                    }
+                    record.backend = original.memtag_shadow.resolved_backend();
+                    auto const saved_tag_start{original.memtag_shadow.enabled() ?
+                        ::std::optional<unsigned>{original.memtag_shadow.tag_start_bit()} : ::std::nullopt};
+                    if(!configure_owner_addressing(record, current_module(), record.checks_memory_tags(), saved_tag_start)) { throw ::std::bad_alloc{}; }
+                    if(memory.memtag_shadow.enabled())
+                    {
+                        namespace mt=::uwvm2::extension::memtag;
                         auto const hardware=::uwvm2::runtime::memtag::activate_owner_hardware(memory);
                         if(!hardware&&(hardware.error!=mt::hardware_mte::setup_error::unsupported||memory.memtag_shadow.hardware_selected()))
                             throw ::std::bad_alloc{};
                     }
                 }
                 else throw ::std::bad_alloc{};
-            };prepare(record.memory);
+            };prepare(record.memory, source.memory);
+        }
+        inline bool initialization_context<initialization_purpose::threaded_child>::charge_metadata(::std::size_t bytes) const noexcept
+        {
+            auto owner{owner_->lock()};
+            return owner && owner->allocation_.get().charge(bytes);
         }
         inline void initialization_context<initialization_purpose::threaded_child>::prepare_table(
             ::uwvm2::uwvm::runtime::storage::local_defined_table_storage_t& table, ::std::size_t index) const noexcept
@@ -1011,7 +1055,12 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         // Deallocation later goes through this EXACT allocator implementation.
         // No malloc block is adopted by a mimalloc/custom/Windows allocator.
         using compatible = ::fast_io::native_global_allocator;
-        if constexpr(!::std::is_same_v<typename Vector::allocator_type, compatible>) { return false; }
+        if constexpr(::std::is_same_v<typename Vector::allocator_type, ::uwvm2::utils::container::initializer_allocator>)
+        {
+            return ::uwvm2::utils::container::try_reserve_initializer_vector(vector, count,
+                [&](::std::size_t bytes) noexcept { return allocation_.get().charge(bytes); });
+        }
+        else if constexpr(!::std::is_same_v<typename Vector::allocator_type, compatible>) { return false; }
         else
         {
             if(!vector.empty() || vector.capacity() != 0uz ||
@@ -1053,23 +1102,24 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             ::std::size_t bytes{};
             if(count > SIZE_MAX || !::uwvm2::utils::allocator::resource::checked_bytes(static_cast<::std::size_t>(count),
                 sizeof(::uwvm2::uwvm::runtime::storage::local_defined_table_elem_storage_t),bytes) ||
-                bytes > ::uwvm2::utils::allocator::resource::initializer_allocation_bytes ||
+                bytes > details::initializer_backing_limit(file_->wasm_parameter.initializer_limits) ||
                 !prepared_table_charges_[i].resize(bytes)) { return false; }
             if(!preallocate_vector(prepared_tables_[i],static_cast<::std::size_t>(count)))
             { return false; }
         }
-        ::std::size_t expressions{};
+        details::element_expression_counts counts{};
+        auto const limit{(::std::min)(limits_.max_element_expressions, file_->wasm_parameter.initializer_limits.element_expressions)};
         for(auto const& segment : p.local_defined_element_vec_storage)
         {
-            auto const count{segment.element_type_ptr->storage.segment.vec_expr.size()};
-            if(count > (::std::numeric_limits<::std::size_t>::max)() - expressions) { return false; }
-            expressions += count;
+            auto const& declaration{segment.element_type_ptr->storage.segment};
+            // The child replays active/passive declarations even after the parent drops them.
+            if(declaration.declarative) { continue; }
+            if(!counts.add(::uwvm2::uwvm::runtime::storage::runtime_element_family(segment, p), declaration.vec_expr.size(), limit))
+            { return false; }
         }
-        // Every reference family uses separately accounted, preallocated
-        // storage before the shared initializer evaluates an element payload.
-        return preallocate_vector(out.element_expr_funcref_vec_storage, expressions) &&
-            preallocate_vector(out.element_expr_externref_vec_storage, expressions) &&
-            preallocate_vector(out.element_expr_gc_ref_vec_storage, expressions);
+        return preallocate_vector(out.element_expr_funcref_vec_storage, counts.functions) &&
+            preallocate_vector(out.element_expr_externref_vec_storage, counts.opaque) &&
+            preallocate_vector(out.element_expr_gc_ref_vec_storage, counts.gc);
     }
 
     inline threaded_child_error ThreadedChildWorld::preflight()
@@ -1175,7 +1225,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     if(!leaf->effective_limits.present_max||!supports_shared_child_memory(leaf->memory))
                         return threaded_child_error::unsupported_import;
                     auto const maximum=static_cast<::std::uint_least64_t>(leaf->effective_limits.max);
-                    if(maximum>admission_->max_shared_memory_bytes()/65536u)return threaded_child_error::memory_limit;
+                    if(maximum>(admission_->max_shared_memory_bytes()>>leaf->memory.custom_page_size_log2))return threaded_child_error::memory_limit;
                     if(::std::find(shared_memories_.begin(),shared_memories_.end(),leaf)==shared_memories_.end())shared_memories_.push_back(leaf);
                 }
                 imported_memory_targets_.push_back(leaf);
@@ -1207,12 +1257,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 break;
             }
         }
+        ::std::size_t dependencies{};
+        for(auto count : {p.imported_function_vec_storage.size(), shared_globals_.size(), p.imported_tag_vec_storage.size(),
+                          imported_table_targets_.size(), imported_memory_targets_.size()})
+        {
+            if(count > SIZE_MAX - dependencies) { return threaded_child_error::count_limit; }
+            dependencies += count;
+        }
+        dependency_count_ = dependencies;
+        auto const backing_limit{details::initializer_backing_limit(file_->wasm_parameter.initializer_limits)};
         ::std::size_t table_elements{};
         for(auto const& t : p.local_defined_table_vec_storage)
         {
             if(t.table_type_ptr == nullptr) { return threaded_child_error::declaration_mismatch; }
             auto const minimum{t.table_type_ptr->limits.min};
-            if(minimum > admission_->max_table_elements() - table_elements)
+            if(minimum > backing_limit / sizeof(local_defined_table_elem_storage_t) || minimum > admission_->max_table_elements() - table_elements)
             { return threaded_child_error::table_limit; }
             table_elements += static_cast<::std::size_t>(minimum);
         }
@@ -1221,9 +1280,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         {
             if(m.memory_type_ptr == nullptr) { return threaded_child_error::declaration_mismatch; }
             auto const minimum{static_cast<::std::uint_least64_t>(m.effective_limits.min)};
-            if(minimum > (admission_->max_local_memory_bytes() - local_bytes) / 65536u)
+            auto const shift{m.memory.custom_page_size_log2};
+            if(shift >= ::std::numeric_limits<::std::size_t>::digits || minimum > (backing_limit >> shift) ||
+               minimum > ((admission_->max_local_memory_bytes() - local_bytes) >> shift))
             { return threaded_child_error::memory_limit; }
-            local_bytes += minimum * 65536u;
+            local_bytes += minimum << shift;
         }
         ::std::uint_least64_t segment_bytes{};
         for(auto const& segment : p.local_defined_data_vec_storage)
@@ -1253,6 +1314,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             { return threaded_child_error::segment_limit; }
             segment_bytes += count * slot_size;
         }
+        declared_table_elements_ = table_elements;
+        declared_segment_bytes_ = static_cast<::std::size_t>(segment_bytes);
+        declared_local_memory_bytes_ = local_bytes;
         auto const& start{::uwvm2::parser::wasm::concepts::operation::get_first_type_in_tuple<
             ::uwvm2::parser::wasm::standard::wasm1::features::start_section_storage_t>(
                 file_->wasm_module_storage.wasm_binfmt_ver1_storage.sections)};
@@ -1309,7 +1373,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         auto world{context()};
         // Final map address is already stable BEFORE declarations, local
         // identities, reference expressions or code addresses can borrow it.
-        details::initialize_from_wasm_file_in_context(world, *file_, *module_);
+        if(details::local_mmap_declarations(file_->wasm_module_storage.wasm_binfmt_ver1_storage).size() != parent_->local_defined_memory_vec_storage.size())
+        { return threaded_child_error::declaration_mismatch; }
+        details::initialize_from_wasm_file_in_context(world, *file_, *module_, nullptr, parent_);
 #if defined(UWVM_RUNTIME_LLVM_JIT)
         module_->module_name = file_->module_name;
 #endif
@@ -1340,6 +1406,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
             target.import_type_ptr = original.import_type_ptr;
             target.effective_limits = original.effective_limits;
             target.is_opposite_side_imported = original.is_opposite_side_imported;
+            target.requested_mode = original.requested_mode;
+            target.skip_tag_checks = original.skip_tag_checks;
         }
         for(::std::size_t i{}; i != shared_globals_.size(); ++i)
         {
@@ -1377,7 +1445,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
         // Prepare child-local state now, retaining imported active data until
         // this instance's real native execution turn. Every new instance must
         // apply those segments, including their implicit data.drop.
-        if(details::apply_wasm1_active_element_and_data_segments_for_module_in_context(world, file_->module_name, *module_, true) !=
+        if(details::apply_wasm1_active_element_and_data_segments_for_module_in_context<details::active_segment_pass::child_private_storage>(
+               world, file_->module_name, *module_) !=
            details::active_segment_result::ok)
         { return threaded_child_error::unsupported_initialization_shape; }
         // Independent LLVM engines cold-bind their OWN compact table views;

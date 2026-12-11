@@ -25,8 +25,10 @@ int main()
                        { return classify_runtime_state_transition(published, requested) == runtime_state_transition::reject_requires_reset; }};
 
     auto changed{published};
-    changed.memtag_execution_disabled = true;
+    changed.memtag_execution_mode = 1u;
     if(!expect_reject(changed)) { return 19; }
+    changed.memtag_execution_mode = 2u;
+    if(!expect_reject(changed)) { return 20; }
     changed = published;
     changed.runtime_compiler = 2u;
     if(!expect_reject(changed)) { return 4; }
