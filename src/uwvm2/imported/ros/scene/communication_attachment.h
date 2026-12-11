@@ -19,7 +19,7 @@ namespace uwvm2::imported::ros::scene::communication_attachment
 {
     namespace protocol=drivers::protocol;
     inline constexpr std::uint64_t magic=UINT64_C(0x43534f52564d5755);
-    inline constexpr std::uint64_t hello=1,ready=2,activate=3,attached=4,release=5;
+    inline constexpr std::uint64_t hello=1,ready=2,activate=3,attached=4,release=5,enable_secure=6;
     /** @brief Trusted inherited endpoints; directions are viewed from this VM. */
     struct registration
     {
@@ -29,14 +29,17 @@ namespace uwvm2::imported::ros::scene::communication_attachment
         std::array<int,7> pipes{-1,-1,-1,-1,-1,-1,-1};
         protocol::binding identity;
         std::uint64_t startup_ns{},session_until{},stderr_bytes{};
+        int peer_time_namespace{-1};
+        int audit{-1};
     };
     inline bool valid(registration const& value)noexcept
     {
-        if(value.control<0||!value.peer.pid||value.peer.pid>INT32_MAX||value.peer.uid>UINT32_MAX||value.peer.gid>UINT32_MAX||
+        if(value.control<0||value.peer_time_namespace< -1||value.peer_time_namespace==value.control||value.audit< -1||value.audit==value.control||
+            (value.audit>=0&&value.audit==value.peer_time_namespace)||!value.peer.pid||value.peer.pid>INT32_MAX||value.peer.uid>UINT32_MAX||value.peer.gid>UINT32_MAX||
             !protocol::valid(value.identity)||!value.startup_ns||value.startup_ns>60000000000ull||
             !value.session_until||value.session_until>INT64_MAX||value.stderr_bytes>65536)return false;
         for(std::size_t i{};i<value.pipes.size();++i)
-        {if(value.pipes[i]<0||value.pipes[i]==value.control)return false;for(std::size_t j{};j<i;++j)if(value.pipes[i]==value.pipes[j])return false;}
+        {if(value.pipes[i]<0||value.pipes[i]==value.control||value.pipes[i]==value.peer_time_namespace||value.pipes[i]==value.audit)return false;for(std::size_t j{};j<i;++j)if(value.pipes[i]==value.pipes[j])return false;}
         return true;
     }
     /** @brief Inert endpoint registration bound to an authenticated startup definition. */
@@ -55,6 +58,22 @@ namespace uwvm2::imported::ros::scene::communication_attachment
         error channel(registration value)noexcept
         {if(frozen_)return error::denied;if(channel_set_)return error::conflict;if(!valid(value))return error::invalid;
          registration_=value;channel_set_=true;return error::success;}
+        error peer_time_namespace(int fd)noexcept
+        {
+            if(frozen_||!channel_set_)return error::denied;
+            if(registration_.peer_time_namespace!=-1)return error::conflict;
+            if(fd<3)return error::invalid;
+            auto next=registration_;next.peer_time_namespace=fd;if(!valid(next))return error::invalid;
+            registration_=next;return error::success;
+        }
+        error audit_channel(int fd)noexcept
+        {
+            if(frozen_||!channel_set_)return error::denied;
+            if(registration_.audit!=-1)return error::conflict;
+            if(fd<3)return error::invalid;
+            auto next=registration_;next.audit=fd;if(!valid(next))return error::invalid;
+            registration_=next;return error::success;
+        }
         error freeze()noexcept
         {if(frozen_)return error::conflict;if(!profile_set_||!channel_set_||!valid(registration_))return error::invalid;frozen_=true;return error::success;}
         registration const& endpoints()const noexcept{return registration_;}
@@ -76,9 +95,10 @@ namespace uwvm2::imported::ros::scene::communication_attachment
     };
     class connection
     {
-        drivers::channel control_;std::array<descriptor,7> pipes_;descriptor lifetime_;
+        drivers::channel control_;std::array<descriptor,7> pipes_;descriptor lifetime_,audit_;
         registration registration_;buffers::profile profile_;std::array<std::uint8_t,1024> identity_{};std::size_t extent_{};
-        pid_t owner_{::getpid()};std::atomic<bool> stopping_{};bool prepared_{},sent_{},ready_{},activation_sent_{},attached_{};
+        pid_t owner_{::getpid()};std::atomic<bool> stopping_{};bool prepared_{},sent_{},ready_{},activation_sent_{},attached_{},secure_enabled_{};
+        std::mutex shutdown_mutex_;
         std::uint64_t deadline_{};
         static std::uint64_t now()noexcept{return static_cast<std::uint64_t>(resources::steady_now());}
         bool same_process()const noexcept{return owner_==::getpid();}
@@ -126,9 +146,17 @@ namespace uwvm2::imported::ros::scene::communication_attachment
         {
             if(!same_process()||prepared_||!config.frozen())return error::denied;
             auto const& input=config.endpoints();if(!valid(input)||now()>=input.session_until)return error::invalid;
-            auto status=control_.bind(input.control,input.peer);if(status!=error::success)return status;
+            auto status=control_.bind(input.control,input.peer,input.peer_time_namespace);if(status!=error::success)return status;
             struct rollback{connection* self;~rollback(){if(!self->prepared_)self->disconnect();}} unwind{this};
             registration_=input;profile_=config.profile();
+            if(input.audit>=0)
+            {
+                int type{};socklen_t length=sizeof(type);sockaddr_storage address{};ucred peer{};
+                if(::getsockopt(input.audit,SOL_SOCKET,SO_TYPE,&type,&length)||type!=SOCK_SEQPACKET)return error::denied;
+                length=sizeof(address);if(::getpeername(input.audit,reinterpret_cast<sockaddr*>(&address),&length)||address.ss_family!=AF_UNIX)return error::denied;
+                length=sizeof(peer);if(::getsockopt(input.audit,SOL_SOCKET,SO_PEERCRED,&peer,&length)||length!=sizeof(peer)||peer.uid!=0)return error::denied;
+                int copy=::fcntl(input.audit,F_DUPFD_CLOEXEC,3);if(copy<0)return error::bad_handle;audit_.reset(copy);
+            }
             wire::writer out{identity_};out.text(profile_.identity.view());out.blob(profile_.sha256);
             std::array<std::pair<dev_t,ino_t>,7> identities{};
             for(std::size_t i{};i<7;++i)
@@ -167,7 +195,24 @@ namespace uwvm2::imported::ros::scene::communication_attachment
             else if(status!=error::again)request_stop();
             return status;
         }
-        void request_stop()noexcept{if(same_process())stopping_.store(true,std::memory_order_release);}
+        /** The caller must retain current node and context authority throughout this send. */
+        error enable_sros()noexcept
+        {
+            if(!live()||!attached_||secure_enabled_)return error::denied;
+            auto status=send(enable_secure);if(status==error::success)secure_enabled_=true;
+            return status;
+        }
+        void request_stop()noexcept
+        {
+            if(!same_process()||stopping_.exchange(true,std::memory_order_acq_rel))return;
+            if(registration_.audit>=0)
+            {
+                // No later authority can reactivate this exclusive worker. A
+                // queued release is followed by EOF even if the peer is busy.
+                std::unique_lock lock{shutdown_mutex_,std::try_to_lock};
+                if(lock.owns_lock()){(void)send(release);control_.shutdown_peer();}
+            }
+        }
         /** @brief Close only this session after all local RPC/relay users drain. */
         void disconnect()noexcept
         {
@@ -176,8 +221,9 @@ namespace uwvm2::imported::ros::scene::communication_attachment
             // borrowed session. Fence every published borrower before closing
             // descriptors; a later fd reuse must never revive the session.
             if(prepared_)request_stop();
-            if(same_process()&&sent_&&control_)(void)send(release);
-            control_.close();for(auto& pipe:pipes_)pipe.reset();lifetime_.reset();erase_bytes(identity_);
+            std::lock_guard shutdown{shutdown_mutex_};
+            if(same_process()&&registration_.audit<0&&sent_&&control_)(void)send(release);
+            control_.close();for(auto& pipe:pipes_)pipe.reset();lifetime_.reset();audit_.reset();erase_bytes(identity_);
         }
         /** @brief Session fence for borrowed RPC/relay users, without peer lifecycle authority.
          * @details Users must drain before disconnect. Expiry is checked before
@@ -206,6 +252,7 @@ namespace uwvm2::imported::ros::scene::communication_attachment
         int process_fd()const noexcept{return lifetime_.get();}
         int input_fd()const noexcept{return pipes_[0].get();}int output_fd()const noexcept{return pipes_[1].get();}
         int stderr_fd()const noexcept{return pipes_[2].get();}int transport_fd(std::size_t index)const noexcept{return index<4?pipes_[index+3].get():-1;}
+        int audit_fd()const noexcept{return audit_.get();}
         std::uint64_t stderr_bytes()const noexcept{return registration_.stderr_bytes;}
         buffers::profile const& configuration_profile()const noexcept{return profile_;}
     };

@@ -229,12 +229,39 @@ namespace uwvm2::imported::ros::scene
             if(pairs_.size()>=budget("pairs"))return error::too_large;
             if(!workers_.contains(left)||!workers_.contains(right))return error::bad_handle;
             for(auto const& [key,value]:pairs_){(void)key;if(value.left==left||value.right==left||value.left==right||value.right==right)return error::conflict;}
+            // The legacy relay accepts only its explicitly unauthenticated profile.
+            for(auto const* worker:{&workers_.find(left)->second,&workers_.find(right)->second})
+                for(auto const& definition:worker->definition.definitions)
+                    if(definition.kind==communication_configuration::family::context&&
+                       std::get<communication::context_plan>(definition.policy).network!=communication::transport::unauthenticated_loopback)return error::denied;
             auto const& a=workers_.find(left)->second.definition.network;auto const& b=workers_.find(right)->second.definition.network;
             if(a.domain!=b.domain||a.local_participant!=b.peer_participant||b.local_participant!=a.peer_participant||
                a.local_prefix!=b.peer_prefix||b.local_prefix!=a.peer_prefix||a.local_discovery!=b.peer_discovery||
                b.local_discovery!=a.peer_discovery||a.local_user!=b.peer_user||b.local_user!=a.peer_user)return error::invalid;
             for(std::size_t i{};i<4;++i)if(a.allowed[i]!=b.allowed[i^1])return error::invalid;
             try{pairs_.emplace(string(name),pair{string(left),string(right),retirement_ns});return error::success;}
+            catch(std::bad_alloc const&){return error::no_memory;}catch(...){return error::io;}
+        }
+        /** A single secure worker has no raw network relay and still needs exact node authority. */
+        error isolated_worker(std::string_view name,std::string_view worker,std::uint64_t retirement_ns)noexcept
+        {
+            if(frozen_)return error::denied;
+            if(!identifier(name)||!identifier(worker)||!retirement_ns||retirement_ns>60000000000ull)return error::invalid;
+            if(pairs_.contains(name))return error::conflict;
+            if(pairs_.size()>=budget("pairs"))return error::too_large;
+            auto found=workers_.find(worker);if(found==workers_.end())return error::bad_handle;
+            if(found->second.attachment.endpoints().audit<3||found->second.attachment.endpoints().peer_time_namespace<3)return error::denied;
+            for(auto const& [key,value]:pairs_){(void)key;if(value.left==worker||value.right==worker)return error::conflict;}
+            std::size_t contexts{};
+            for(auto const& definition:found->second.definition.definitions)
+                if(definition.kind==communication_configuration::family::context)
+                {
+                    ++contexts;
+                    if(definition.backend!=communication_configuration::provider::ros2_sros_worker||
+                       std::get<communication::context_plan>(definition.policy).network!=communication::transport::sros2_isolated)return error::denied;
+                }
+            if(contexts!=1)return error::denied;
+            try{pairs_.emplace(string(name),pair{string(worker),string{},retirement_ns});return error::success;}
             catch(std::bad_alloc const&){return error::no_memory;}catch(...){return error::io;}
         }
         communication_host::limits host_limits()const noexcept
@@ -256,7 +283,8 @@ namespace uwvm2::imported::ros::scene
         {
             if(frozen_)return error::conflict;
             if(empty()){frozen_=true;reserved_bytes=0;return error::success;}
-            if(assigned_!=all_budget||workers_.empty()||workers_.size()!=pairs_.size()*2)return error::invalid;
+            std::size_t grouped{};for(auto const& [name,group]:pairs_){(void)name;grouped+=group.right.empty()?1:2;}
+            if(assigned_!=all_budget||workers_.empty()||workers_.size()!=grouped)return error::invalid;
             try
             {
                 using family=communication_configuration::family;

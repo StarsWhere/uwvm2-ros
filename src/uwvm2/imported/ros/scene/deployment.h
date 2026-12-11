@@ -1083,6 +1083,10 @@ namespace uwvm2::imported::ros::scene
         /** @brief Register a deployment-owned ROS process and its fixed-direction channels. */
         error communication_channel(std::string_view name,std::string_view worker,communication_attachment::registration value)
         {return communication_setting(name,[&](auto& settings){return settings.worker_setting(worker,[&](auto& attachment){return attachment.channel(value);});});}
+        error communication_channel_time_namespace(std::string_view name,std::string_view worker,int fd)
+        {return communication_setting(name,[&](auto& settings){return settings.worker_setting(worker,[&](auto& attachment){return attachment.peer_time_namespace(fd);});});}
+        error communication_channel_audit(std::string_view name,std::string_view worker,int fd)
+        {return communication_setting(name,[&](auto& settings){return settings.worker_setting(worker,[&](auto& attachment){return attachment.audit_channel(fd);});});}
         /** @brief Bind an exact sealed definition to an already granted logical alias. */
         error communication_binding(std::string_view name,std::string_view alias,std::string_view worker,std::string_view profile)
         {
@@ -1093,6 +1097,8 @@ namespace uwvm2::imported::ros::scene
         }
         error communication_pair(std::string_view name,std::string_view pair,std::string_view left,std::string_view right,std::uint64_t retirement_ns)
         {return communication_setting(name,[&](auto& settings){return settings.pair_workers(pair,left,right,retirement_ns);});}
+        error communication_isolated(std::string_view name,std::string_view group,std::string_view worker,std::uint64_t retirement_ns)
+        {return communication_setting(name,[&](auto& settings){return settings.isolated_worker(group,worker,retirement_ns);});}
         /** @brief Configure a local readiness binding without granting its sources or starting a worker. */
         error communication_event(std::string_view name,std::string_view alias,std::string_view domain,communication::profile profile,std::array<std::uint64_t,7> const& values)
         {

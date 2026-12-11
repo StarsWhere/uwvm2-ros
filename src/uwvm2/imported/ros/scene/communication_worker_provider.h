@@ -36,6 +36,7 @@
 #include "communication_worker_topic.h"
 #include "communication_worker_service.h"
 #include "communication_worker_action.h"
+#include "communication_sros_audit.h"
 namespace uwvm2::imported::ros::scene::communication_worker
 {
 #if defined(__linux__)
@@ -134,6 +135,41 @@ namespace uwvm2::imported::ros::scene::communication_worker
         };
         struct participant
         {
+            struct audit_state
+            {
+                sros_audit::channel channel;
+                configuration::specification const* definition{};
+                std::string_view topic,action;
+                std::array<char,65> digest{};
+                static bool stage(void* opaque,communication_worker_protocol::operation operation,std::uint64_t binding,wire::bytes body)noexcept
+                {
+                    auto& self=*static_cast<audit_state*>(opaque);self.topic={};self.action={};self.digest={};
+                    if(!self.definition||!binding||binding>self.definition->definitions.size())return false;
+                    auto const& selected=self.definition->definitions[binding-1];
+                    if(selected.kind!=communication_configuration::family::topic)return true;
+                    auto const& plan=std::get<communication::topic_plan>(selected.policy);
+                    if(operation==communication_worker_protocol::operation::topic_open&&plan.direction==communication::role::subscription)
+                    {if(!body.empty())return false;self.topic=plan.resolved_name;self.action="subscribe";return true;}
+                    if(operation!=communication_worker_protocol::operation::topic_publish)return true;
+                    if(plan.direction!=communication::role::publisher)return false;
+                    auto type=configuration::find(*self.definition,communication_configuration::family::type,plan.type);
+                    if(!type)return false;wire::reader input{body};wire::bytes payload;std::uint64_t deadline{};
+                    if(!input.blob(payload)||!input.u64(deadline)||!deadline||!input.done()||
+                       !sros_audit::payload(std::get<communication::type_plan>(type->policy).type_identity,payload,self.digest))return false;
+                    self.topic=plan.resolved_name;self.action="publish";return true;
+                }
+                static bool complete(void* opaque,std::uint64_t generation,std::uint64_t sequence,communication::error status,
+                                     communication::effect effect,wire::bytes body)noexcept
+                {
+                    auto& self=*static_cast<audit_state*>(opaque);if(self.action.empty()||status!=communication::error::ok)return true;
+                    if(self.action=="subscribe")
+                    {wire::reader input{body};std::uint64_t native{};if(effect==communication::effect::unknown||!input.u64(native)||!native||!input.done())return false;
+                     return self.channel.emit(generation,sequence,self.action,self.topic,nullptr);}
+                    communication::native_result result{status,effect,0,generation,false};communication::handle native{};
+                    return effect==communication::effect::locally_accepted&&mutation_evidence(body,result,native)&&
+                        self.channel.emit(generation,sequence,self.action,self.topic,self.digest.data());
+                }
+            } audit;
             // Destroyed after every queue that can invoke these contexts.
             std::shared_ptr<void> topic_authority_owner,service_authority_owner,action_authority_owner;
             node_stage stage;
@@ -172,7 +208,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
         };
         // Retained activation callback outlives all participant startup/drain work.
         std::shared_ptr<void> activation_authority_owner;
-        std::array<::uwvm2::utils::container::std_unique_ptr<participant>,2> peers;
+        ::uwvm2::utils::container::std_vector<::uwvm2::utils::container::std_unique_ptr<participant>> peers;
         communication_transport::private_link link;
         communication::admit_pair admission{};void* admission_context{};
         std::uint64_t retirement_ns{};
@@ -265,11 +301,11 @@ namespace uwvm2::imported::ros::scene::communication_worker
             if(stopping.load())return error::cancelled;
             if(!link_prepared)
             {
-                if(peers[0]->stage.inspect().phase!=stage_phase::ready||peers[1]->stage.inspect().phase!=stage_phase::ready)return error::again;
-                if(!link.prepare({peers[0]->definition.network,peers[1]->definition.network},
+                for(auto const& peer:peers)if(peer->stage.inspect().phase!=stage_phase::ready)return error::again;
+                if(peers.size()==2&&!link.prepare({peers[0]->definition.network,peers[1]->definition.network},
                     {peers[0]->stage.retained_process(),peers[1]->stage.retained_process()},{peers[0]->profile,peers[1]->profile}))return failed(error::io);
                 link_prepared=true;
-                for(std::size_t i{};i<2;++i)
+                for(std::size_t i{};i<peers.size();++i)
                 {
                     auto status=peers[i]->stage.attach();if(status!=error::ok&&status!=error::again)return failed(status);
                 }
@@ -286,7 +322,9 @@ namespace uwvm2::imported::ros::scene::communication_worker
                     auto child=peer->stage.retained_process();auto capacity=peer->capacity;auto used=peer->stage.inspect().diagnostic_bytes;
                     if(used>capacity.stderr_bytes)return failed(error::too_large);
                     capacity.stderr_bytes-=used;
-                    auto status=peer->rpc.prepare({child->input_fd(),child->output_fd(),child->stderr_fd(),child->process_fd(),child->session_until(),child->stop_flag()},capacity,peer->definition.network.generation);
+                    communication_worker_async::audit_hooks hooks;
+                    if(peers.size()==1)hooks={&peer->audit,participant::audit_state::stage,participant::audit_state::complete};
+                    auto status=peer->rpc.prepare({child->input_fd(),child->output_fd(),child->stderr_fd(),child->process_fd(),child->session_until(),child->stop_flag()},capacity,peer->definition.network.generation,hooks);
                     if(status!=error::ok)return failed(status);
                     peer->channel_ready=true;
                 }
@@ -295,12 +333,15 @@ namespace uwvm2::imported::ros::scene::communication_worker
         }
         error activate(std::unique_lock<std::mutex>& serialized)noexcept
         {
-            if(!peers[0]->committed||!peers[1]->committed)return error::ok;
+            for(auto const& peer:peers)if(!peer->committed)return error::ok;
             if(link_active)return error::ok;
-            if(!admission||stopping.load()||!peers[0]->context->live()||!peers[1]->context->live()||
-                peers[0]->node.expired()||peers[1]->node.expired())return failed(error::denied);
-            std::array<communication::activation_origin,2> origins;
-            for(std::size_t i{};i<2;++i)origins[i]={&peers[i]->node_plan,&peers[i]->context_plan,&peers[i]->attempt};
+            if(!admission||stopping.load())return failed(error::denied);
+            std::array<communication::activation_origin,2> origins{};
+            for(std::size_t i{};i<peers.size();++i)
+            {
+                if(!peers[i]->context->live()||peers[i]->node.expired())return failed(error::denied);
+                origins[i]={&peers[i]->node_plan,&peers[i]->context_plan,&peers[i]->attempt};
+            }
             // Frozen participants outlive this call. Do not retain a node here:
             // closing its final registry reference must still cancel activation.
             // No factory lock may precede acquisition of an authority lease.
@@ -308,13 +349,17 @@ namespace uwvm2::imported::ros::scene::communication_worker
             communication::activation_guard held;
             auto status=admission(admission_context,origins,held);
             serialized.lock(); // Fixed order: bilateral authority -> factory.
-            if(status!=error::ok||!held)return failed(status==error::ok?error::denied:status);
-            if(stopping.load()||!peers[0]->context->live()||!peers[1]->context->live()||peers[0]->node.expired()||peers[1]->node.expired()||
-                peers[0]->stage.inspect().phase!=stage_phase::committed||peers[1]->stage.inspect().phase!=stage_phase::committed||!link.activate())return failed(error::cancelled);
+            if(status!=error::ok||!held.valid_for(peers.size()))return failed(status==error::ok?error::denied:status);
+            if(stopping.load())return failed(error::cancelled);
+            for(auto const& peer:peers)if(!peer->context->live()||peer->node.expired()||peer->stage.inspect().phase!=stage_phase::committed)return failed(error::cancelled);
+            if(peers.size()==2){if(!link.activate())return failed(error::cancelled);}
+            else if(peers[0]->stage.retained_process()->enable_sros()!=scene::error::success)return failed(error::cancelled);
             link_active=true;return error::ok;
         }
     public:
         paired_factory()=default;~paired_factory()override{retire();}
+        sros_audit::channel* scenario_audit()noexcept
+        {return same_process()&&configured.load()&&peers.size()==1?&peers[0]->audit.channel:nullptr;}
         /** @brief Freeze two exact same-environment manifests and a mandatory authority callback.
          * @details No worker is started. Profiles decoded from hash-verified
          * manifest bytes must exactly match both trusted node/context plans.
@@ -322,16 +367,18 @@ namespace uwvm2::imported::ros::scene::communication_worker
          * partial provider, and callers may not concurrently configure/retire.
          */
         error configure(std::array<peer_configuration,2> const& selected,communication::admit_pair admit,void* user,
-                        std::uint64_t retirement_wait_ns,std::shared_ptr<void> authority_owner={})noexcept
+                        std::uint64_t retirement_wait_ns,std::shared_ptr<void> authority_owner={},bool isolated_single=false)noexcept
         {
             if(!same_process()||configured.load()||stopping.load())return error::denied;
             if(!admit||!retirement_wait_ns||retirement_wait_ns>60000000000ull)return error::invalid;
             if(authority_owner&&authority_owner.get()!=user)return error::invalid;
             try
             {
-                std::array<::uwvm2::utils::container::std_unique_ptr<participant>,2> pending;
+                ::uwvm2::utils::container::std_vector<::uwvm2::utils::container::std_unique_ptr<participant>> pending;
+                std::size_t count=isolated_single?1:2;pending.resize(count);
                 auto environment=selected[0].node.authority.environment;if(!environment)return error::denied;
-                for(std::size_t i{};i<2;++i)
+                if(isolated_single&&selected[0].context.network!=communication::transport::sros2_isolated)return error::denied;
+                for(std::size_t i{};i<count;++i)
                 {
                     auto const& input=selected[i];
                     if((input.topic_authority_owner&&input.topic_authority_owner.get()!=input.topic_authority)||
@@ -434,10 +481,19 @@ namespace uwvm2::imported::ros::scene::communication_worker
                     }
                     else if(input.action_bytes||input.action_carrier_bytes||input.admit_action||input.charge_action||input.action_authority||input.action_authority_owner)return error::invalid;
                     status=value->stage.configure(*input.attachment,input.node);if(status!=error::ok)return status;
+                    if(isolated_single)
+                    {
+                        std::array<char,33> session{};constexpr char alphabet[]="0123456789abcdef";
+                        for(std::size_t word{};word<2;++word)for(unsigned byte{};byte<8;++byte)
+                        {auto v=static_cast<std::uint8_t>(input.attachment->endpoints().identity.session[word]>>(byte*8));
+                         session[word*16+byte*2]=alphabet[v>>4];session[word*16+byte*2+1]=alphabet[v&15];}
+                        value->audit.definition=&value->definition;
+                        if(!value->audit.channel.configure(value->stage.retained_process()->audit_fd(),{session.data(),32}))return error::denied;
+                    }
                     pending[i]=std::move(value);
                 }
-                if(same(pending[0]->node_plan,pending[1]->node_plan)||same(pending[0]->context_plan,pending[1]->context_plan)||
-                    pending[0]->stage.retained_process()->overlaps(*pending[1]->stage.retained_process()))return error::invalid;
+                if(count==2&&(same(pending[0]->node_plan,pending[1]->node_plan)||same(pending[0]->context_plan,pending[1]->context_plan)||
+                    pending[0]->stage.retained_process()->overlaps(*pending[1]->stage.retained_process())))return error::invalid;
                 peers=std::move(pending);admission=admit;admission_context=user;retirement_ns=retirement_wait_ns;
                 activation_authority_owner=std::move(authority_owner);
                 configured.store(true,std::memory_order_release);return error::ok;
@@ -589,7 +645,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
                     auto endpoint=::uwvm2::utils::container::make_shared<topic_endpoint>();
                     communication_jobs::plan queue{policy.authority,communication::operation_family::topic,host_resource,work.binding->worker_binding,
                         work.binding->provider_generation,1,request_bytes,reply_bytes,policy.max_deadline_ns,needed};
-                    status=endpoint->configure(policy,schema,std::move(node),queue,native,{request_bytes,reply_bytes,needed},revalidate,charge,context,&account.preparation,std::move(authority_owner));
+                    status=endpoint->configure(policy,schema,std::move(node),queue,native,{request_bytes,reply_bytes,needed},revalidate,charge,context,&account.preparation,std::move(authority_owner),peers.size()==1?&peer->audit.channel:nullptr);
                     if(status!=error::ok)return status;
                     if(stopping.load())return error::cancelled;
                     peer->topics[index]=endpoint;account.resource=host_resource;output=std::move(endpoint);return error::ok;
@@ -1070,7 +1126,8 @@ namespace uwvm2::imported::ros::scene::communication_worker
             // Relay failure applies even when no graph capability exists. The
             // relay has already fenced both shared RPC sessions; now retire
             // the pair's ledgers through the ordinary supervisor path.
-            if(link.inspect().fenced)return failed(error::cancelled);
+            if(peers.size()==2&&link.inspect().fenced)return failed(error::cancelled);
+            if(peers.size()==1&&peers[0]->audit.channel.failed())return failed(error::io);
             bool progressed{};
             for(auto& peer:peers)for(std::size_t i{};i<peer->graphs.size();++i)
             {
@@ -1134,7 +1191,7 @@ namespace uwvm2::imported::ros::scene::communication_worker
         {
             if(!same_process())return {};
             std::lock_guard lock{mutex};provider_snapshot result{configured.load(),stopping.load(),drained.load(),confirmed.load(),{},link.inspect()};
-            if(result.configured)for(std::size_t i{};i<2;++i)result.stages[i]=peers[i]->stage.inspect();
+            if(result.configured)for(std::size_t i{};i<peers.size();++i)result.stages[i]=peers[i]->stage.inspect();
             return result;
         }
     };

@@ -176,8 +176,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_communication_binding),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_event_stream),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_communication_pair),
+            ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_communication_isolated),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_communication_worker_limit),
             ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_communication_channel),
+            ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_communication_time_namespace),
+            ::std::addressof(::uwvm2::uwvm::cmdline::params::ros_scene_communication_audit),
 #endif
 
             // wasm

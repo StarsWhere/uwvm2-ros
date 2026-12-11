@@ -16,7 +16,7 @@ namespace uwvm2::uwvm::cmdline::params::scene_details
 {
     namespace scene=::uwvm2::imported::ros::scene;
     using result=::uwvm2::utils::cmdline::parameter_return_type;
-    enum class operation{call_audit,driver_budget,driver_kernel_channel,driver_channel,driver_schema,module_call_budget,module_call,module_call_clear_input,module_buffer_journal,module_buffer_capture,child,create,bind,expose,grant,limit,input_budget,input,output_budget,output,publication_budget,publication,managed_lifecycle,buffer_budget,buffer,model_budget,model,model_capacity,model_kernel_channel,model_channel,transform_budget,transform_profile,transform_limit,transform_definition,transform_definition_hex,recording_budget,recording_profile,recording_limit,recording_definition,recording_definition_hex,replay,log_diagnostic_budget,log_limit,log_logger,log_loss,diagnostic_limit,diagnostic_source,device_budget,device_endpoints,device_profile,device_limit,device_definition,device_definition_hex,control_profile,control_limit,control_definition,control_definition_hex,bridge_budget,bridge_profile,bridge_limit,bridge_definition,bridge_definition_hex,media_budget,media_profile,media_limit,media_definition,media_definition_hex,sensor_budget,sensor_profile,sensor_limit,sensor_descriptor,sensor_definition,sensor_definition_hex,proposal_budget,proposal_profile,proposal_limit,proposal_definition,proposal_definition_hex,proposal_arbiter,communication_budget,communication_worker,communication_binding,communication_event,communication_pair,communication_worker_limit,communication_channel,parameter_budget,parameter_profile,parameter_limit,parameter_definition,parameter_definition_hex,check,dump_effective_policy};
+    enum class operation{call_audit,driver_budget,driver_kernel_channel,driver_channel,driver_schema,module_call_budget,module_call,module_call_clear_input,module_buffer_journal,module_buffer_capture,child,create,bind,expose,grant,limit,input_budget,input,output_budget,output,publication_budget,publication,managed_lifecycle,buffer_budget,buffer,model_budget,model,model_capacity,model_kernel_channel,model_channel,transform_budget,transform_profile,transform_limit,transform_definition,transform_definition_hex,recording_budget,recording_profile,recording_limit,recording_definition,recording_definition_hex,replay,log_diagnostic_budget,log_limit,log_logger,log_loss,diagnostic_limit,diagnostic_source,device_budget,device_endpoints,device_profile,device_limit,device_definition,device_definition_hex,control_profile,control_limit,control_definition,control_definition_hex,bridge_budget,bridge_profile,bridge_limit,bridge_definition,bridge_definition_hex,media_budget,media_profile,media_limit,media_definition,media_definition_hex,sensor_budget,sensor_profile,sensor_limit,sensor_descriptor,sensor_definition,sensor_definition_hex,proposal_budget,proposal_profile,proposal_limit,proposal_definition,proposal_definition_hex,proposal_arbiter,communication_budget,communication_worker,communication_binding,communication_event,communication_pair,communication_isolated,communication_worker_limit,communication_channel,communication_time_namespace,communication_audit,parameter_budget,parameter_profile,parameter_limit,parameter_definition,parameter_definition_hex,check,dump_effective_policy};
     inline scene::deployment& command_configuration(::uwvm2::utils::cmdline::parameter_parsing_results* end);
     template<operation Action,std::size_t Count>
     inline result configure([[maybe_unused]] ::uwvm2::utils::cmdline::parameter_parsing_results* begin,
@@ -560,6 +560,11 @@ namespace uwvm2::uwvm::cmdline::params::scene_details
                 std::uint64_t deadline{};if(args[4]=="unlimited"||!scene::parse_unsigned(args[4],deadline))return failure("communication retirement requires a finite deadline");
                 status=config.communication_pair(args[0],args[1],args[2],args[3],deadline);
             }
+            if constexpr(Action==operation::communication_isolated)
+            {
+                std::uint64_t deadline{};if(args[3]=="unlimited"||!scene::parse_unsigned(args[3],deadline))return failure("communication retirement requires a finite deadline");
+                status=config.communication_isolated(args[0],args[1],args[2],deadline);
+            }
             if constexpr(Action==operation::communication_channel)
             {
                 scene::communication_attachment::registration registration;
@@ -590,6 +595,16 @@ namespace uwvm2::uwvm::cmdline::params::scene_details
                 if(!hex(args[18],registration.identity.contract))return failure("communication contract requires lowercase SHA256");
                 registration.startup_ns=numbers[11];registration.session_until=numbers[12];registration.stderr_bytes=numbers[13];
                 status=config.communication_channel(args[0],args[1],registration);
+            }
+            if constexpr(Action==operation::communication_time_namespace)
+            {
+                std::uint64_t fd{};if(!scene::parse_unsigned(args[2],fd)||fd<3||fd>INT32_MAX)return failure("time namespace requires an inherited descriptor");
+                status=config.communication_channel_time_namespace(args[0],args[1],static_cast<int>(fd));
+            }
+            if constexpr(Action==operation::communication_audit)
+            {
+                std::uint64_t fd{};if(!scene::parse_unsigned(args[2],fd)||fd<3||fd>INT32_MAX)return failure("communication audit requires an inherited descriptor");
+                status=config.communication_channel_audit(args[0],args[1],static_cast<int>(fd));
             }
             if constexpr(Action==operation::dump_effective_policy)
             {
@@ -646,8 +661,11 @@ namespace uwvm2::uwvm::cmdline::params
     UWVM_SCENE_PARAMETER(ros_scene_communication_binding,"--ros-scene-communication-bind","Select one exact worker profile for an existing native-communication grant.","<environment:str> <alias:str> <worker:str> <profile:str>",communication_binding,4)
     UWVM_SCENE_PARAMETER(ros_scene_event_stream,"--ros-scene-event-stream","Bind a bounded host-local readiness stream; its source capabilities remain independently granted.","<environment:str> <alias:str> <domain:str> <profile:str> <sha256:str> <streams:u64> <sources:u64> <events:u64> <bytes:u64> <workspace:u64> <deadline_ns:u64> <fields:u64>",communication_event,12)
     UWVM_SCENE_PARAMETER(ros_scene_communication_pair,"--ros-scene-communication-pair","Bind two isolated workers to one explicit transport and cleanup failure domain.","<environment:str> <pair:str> <left-worker:str> <right-worker:str> <retirement-ns:u64>",communication_pair,5)
+    UWVM_SCENE_PARAMETER(ros_scene_communication_isolated,"--ros-scene-communication-isolated","Bind a single authenticated SROS worker; no raw network relay is enabled.","<environment:str> <group:str> <worker:str> <retirement-ns:u64>",communication_isolated,4)
     UWVM_SCENE_PARAMETER(ros_scene_communication_worker_limit,"--ros-scene-communication-worker-limit","Set a mandatory local RPC or adapter reservation; explicit zero never becomes unlimited.","<environment:str> <worker:str> <name:str> <value:u64>",communication_worker_limit,4)
     UWVM_SCENE_PARAMETER(ros_scene_communication_channel,"--ros-scene-communication-channel","Attach a deployment-owned ROS provider through authenticated control and seven directional pipes; no native lifecycle control.","<environment:str> <worker:str> <control-fd:u32> <peer-pid:u32> <peer-uid:u32> <peer-gid:u32> <request-write:u32> <response-read:u32> <diagnostic-read:u32> <discovery-write:u32> <discovery-read:u32> <user-write:u32> <user-read:u32> <deployment:hex128> <vm:hex128> <scope:hex128> <provider:hex128> <session:hex128> <contract:sha256> <startup-ns:u64> <session-until-ns:u64> <stderr-bytes:u64>",communication_channel,22)
+    UWVM_SCENE_PARAMETER(ros_scene_communication_time_namespace,"--ros-scene-communication-time-namespace","Check an inherited peer time-namespace descriptor after communication channel registration.","<environment:str> <worker:str> <fd:u32>",communication_time_namespace,3)
+    UWVM_SCENE_PARAMETER(ros_scene_communication_audit,"--ros-scene-communication-audit","Attach the private supervisor-owned scenario audit channel.","<environment:str> <worker:str> <fd:u32>",communication_audit,3)
     UWVM_SCENE_PARAMETER(ros_scene_create,"--ros-scene-create","Create an empty independent environment; grants no interfaces or resources.","<environment:str>",create,1)
     UWVM_SCENE_PARAMETER(ros_scene_bind,"--ros-scene-bind","Bind one exact module; no fallback to any other host policy.","<environment:str> <module:str>",bind,2)
     UWVM_SCENE_PARAMETER(ros_scene_interface,"--ros-scene-interface","Configure an exact uwvm_ros_v2 function; exposure and resource authority are independent.","<environment:str> <function:str> <hidden|deny|allow>",expose,3)

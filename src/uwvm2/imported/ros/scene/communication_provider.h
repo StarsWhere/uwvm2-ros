@@ -40,8 +40,10 @@ namespace uwvm2::imported::ros::scene::communication
     struct activation_guard
     {
         std::array<group_lease,2> participants;
+        bool valid_for(std::size_t count)const noexcept
+        {return participants[0].size()>=2&&(count==1||(count==2&&participants[1].size()>=2));}
         explicit operator bool()const noexcept
-        {return participants[0].size()>=2&&participants[1].size()>=2;}
+        {return valid_for(2);}
     };
     using admit_pair=error(*)(void*,std::array<activation_origin,2> const&,activation_guard&)noexcept;
 }

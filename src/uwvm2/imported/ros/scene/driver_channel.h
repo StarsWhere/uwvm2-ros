@@ -107,6 +107,13 @@ namespace uwvm2::imported::ros::scene::drivers
             if(peer_lifetime_>=0){int old=std::exchange(peer_lifetime_,-1);::close(old);}
 #endif
         }
+        /** Fence this exclusive local channel without waiting for its peer. */
+        void shutdown_peer()noexcept
+        {
+#if defined(__linux__)
+            if(same_process()&&fd_>=0)(void)::shutdown(fd_,SHUT_RDWR);
+#endif
+        }
         bool same_endpoint(channel const& other)const noexcept
         {return fd_>=0&&other.fd_>=0&&socket_device_==other.socket_device_&&socket_inode_==other.socket_inode_;}
         /** @brief Cached kernel identity for trusted cross-environment alias rejection. */

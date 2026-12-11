@@ -33,7 +33,7 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
         struct row{std::array<communication::owner,4> owners;std::shared_ptr<worker::paired_factory> factory;};
         vector<row> routes;
         worker::paired_factory* find(communication::owner actual)const noexcept
-        {for(auto const& route:routes)for(auto const& owner:route.owners)if(owner==actual)return route.factory.get();return nullptr;}
+        {if(!actual)return nullptr;for(auto const& route:routes)for(auto const& owner:route.owners)if(owner==actual)return route.factory.get();return nullptr;}
     public:
         void add(std::array<worker::peer_configuration,2> const& peers,std::shared_ptr<worker::paired_factory> factory)
         {routes.push_back({{peers[0].context.authority,peers[0].node.authority,peers[1].context.authority,peers[1].node.authority},std::move(factory)});}
@@ -165,9 +165,10 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
                 std::array<worker::peer_configuration,2> peers;
                 std::array<vector<communication_creation::plan>,2> topics,services,actions;
                 std::array<std::string_view,2> names{pair.left,pair.right};
-                std::array<std::shared_ptr<communication_dispatch>,2> dispatchers{host.dispatcher(names[0]),host.dispatcher(names[1])};
-                if(!dispatchers[0]||!dispatchers[1])return error::denied;
-                for(std::size_t i{};i<2;++i)
+                bool single=pair.right.empty();
+                std::array<std::shared_ptr<communication_dispatch>,2> dispatchers{host.dispatcher(names[0]),single?nullptr:host.dispatcher(names[1])};
+                if(!dispatchers[0]||(!single&&!dispatchers[1]))return error::denied;
+                for(std::size_t i{};i<(single?1u:2u);++i)
                 {
                     auto dispatcher=dispatchers[i];auto admission=::uwvm2::utils::container::make_shared<worker::dispatch_admission>(dispatcher);
                     auto action_dispatcher=host.action_dispatcher(names[i]);
@@ -229,8 +230,9 @@ namespace uwvm2::imported::ros::scene::communication_deployment_provider
                     }
                 }
                 auto activation=::uwvm2::utils::container::make_shared<worker::activation_admission>(dispatchers);
-                auto status=communication_dispatch::convert(factory->configure(peers,worker::activation_admission::admit,activation.get(),pair.retirement_ns,activation));
+                auto status=communication_dispatch::convert(factory->configure(peers,single?worker::activation_admission::admit_single:worker::activation_admission::admit,activation.get(),pair.retirement_ns,activation,single));
                 if(status!=error::success)return status;
+                if(single){status=dispatchers[0]->set_scenario_audit(factory->scenario_audit(),factory);if(status!=error::success)return status;}
                 routing->add(peers,factory);next.supervisors.emplace(name,std::move(owner));
             }
             auto status=host.prepare(routing,observation);if(status!=error::success)return status;
