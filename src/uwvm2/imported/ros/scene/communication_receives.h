@@ -191,6 +191,16 @@ namespace uwvm2::imported::ros::scene::communication_worker
             if(!configured||stopping.load()||poisoned)return error::cancelled;
             if(!valid(origin,topic()?permission::topic_reserve:permission::service_reserve))return error::denied;
             if(current==phase::settling)return error::busy;
+            // An expired guest poll can return timeout in the registry before this
+            // adapter consumes the worker's empty reply. Finish that request before
+            // accepting a fresh deadline. A retained record keeps its old deadline.
+            if(current==phase::reserving && until!=deadline && communication::now()>=deadline)
+            {
+                auto status=harvest();
+                if(current!=phase::idle)
+                    return current==phase::borrowed ? error::stale : status;
+                if(status!=error::again && status!=error::timeout)return status;
+            }
             if(current!=phase::idle&&until!=deadline)return error::stale;
             if(current==phase::reserving)
             {auto status=harvest();if(status!=error::ok)return status;}

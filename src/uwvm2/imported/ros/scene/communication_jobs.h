@@ -320,7 +320,7 @@ namespace uwvm2::imported::ros::scene::communication_jobs
                 finish(*value,admitted==error::ok?error::cancelled:admitted,sent?effect::unknown:effect::none,0,sent);return error::ok;
             }
             auto status=transport.send(value->wire,held);auto snapshot=transport.inspect();held.release();
-            if(snapshot.state==async::phase::failed)return retain_reply(*value,transport);
+            if(snapshot.state==async::phase::failed||snapshot.state==async::phase::ready)return retain_reply(*value,transport);
             value->result.phase=snapshot.state==async::phase::header||snapshot.state==async::phase::body?state::waiting:state::sending;
             return status;
         }

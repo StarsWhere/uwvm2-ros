@@ -35,6 +35,7 @@ struct receive_fixture:fixture
     receive_pipes pipes;worker::receives receiver;worker::receive_direction direction;
     c::operation_token origin;receive::reference reference;std::uint64_t deadline=c::now()+5000000000ULL,consumer{},native_sequence{};
     std::uint64_t deliveries{};bool failed_decode{},reentrant{};
+    std::chrono::steady_clock::time_point admit_after{};
     explicit receive_fixture(worker::receive_direction chosen=worker::receive_direction::topic,std::optional<std::uint64_t> calls={}):
         fixture(true,true,{},false,false,false,false,chosen==worker::receive_direction::service_request?c::service_role::server:c::service_role::client,calls),direction(chosen)
     {
@@ -44,7 +45,11 @@ struct receive_fixture:fixture
         s::communication_jobs::plan plan{origin.authority,origin.family,origin.resource,1,71,1,128,512,10000000000,1664};
         worker::receive_schema schema{10001,71,64,direction,direction==worker::receive_direction::service_response?"test/Response":"test/Request","scene-canonical",valid_body};
         auto validate=[](void* object,c::operation_token const& value,s::group_lease& held)noexcept
-        {return static_cast<c::error>(static_cast<receive_fixture*>(object)->dispatch.revalidate(value,held));};
+        {
+            auto& self=*static_cast<receive_fixture*>(object);
+            if(self.admit_after!=std::chrono::steady_clock::time_point{})std::this_thread::sleep_until(self.admit_after);
+            return static_cast<c::error>(self.dispatch.revalidate(value,held));
+        };
         auto charge=[](void* object,c::operation_token const& value,std::uint64_t bytes,s::group_lease& held)noexcept
         {
             auto& self=*static_cast<receive_fixture*>(object);
@@ -166,6 +171,54 @@ static void unknown_and_current_caller()
     assert(unsent.receiver.pump(unsent.pipes.transport)==c::error::ok&&unsent.pipes.empty());
     assert(unsent.receiver.reconcile()==c::error::bad_handle&&!unsent.receiver.occupied());
 }
+static void renew_after_empty_receive(bool reply_already_collected)
+{
+    receive_fixture f;
+    auto expiry=std::chrono::steady_clock::now()+std::chrono::milliseconds{100};
+    f.deadline=std::chrono::duration_cast<std::chrono::nanoseconds>(expiry.time_since_epoch()).count();
+    assert(f.reserve()==c::error::again);
+    f.send_reserve();
+    f.pipes.reply(c::error::again,c::effect::none,{});
+    if(reply_already_collected)assert(f.receiver.pump(f.pipes.transport)==c::error::ok);
+    // The worker's empty reply may be in the pipe or the queue when the poll expires.
+    std::this_thread::sleep_until(expiry);
+    if(!reply_already_collected)assert(f.receiver.pump(f.pipes.transport)==c::error::ok);
+    f.deadline=c::now()+5000000000ULL;
+    assert(f.reserve()==c::error::again);
+    f.send_reserve();
+    f.reserve_reply();
+    assert(f.reserve()==c::error::ok&&f.deliveries==1);
+    c::receipt receipt;
+    assert(f.settle(true,1,receipt)==c::error::again);
+    f.send_settle(true,1);
+    f.settle_reply();
+    assert(f.settle(true,1,receipt)==c::error::ok&&!f.receiver.occupied());
+}
+static void retain_data_when_poll_expires()
+{
+    receive_fixture f;
+    auto expiry=std::chrono::steady_clock::now()+std::chrono::milliseconds{100};
+    f.deadline=std::chrono::duration_cast<std::chrono::nanoseconds>(expiry.time_since_epoch()).count();
+    assert(f.reserve()==c::error::again);
+    f.send_reserve();
+    f.reserve_reply();
+    std::this_thread::sleep_until(expiry);
+    f.deadline=c::now()+5000000000ULL;
+    assert(f.reserve()==c::error::stale&&f.deliveries==0&&f.receiver.occupied());
+}
+static void unsent_reservation_does_not_consume_sequence()
+{
+    receive_fixture f{worker::receive_direction::service_request};
+    f.admit_after=std::chrono::steady_clock::now()+std::chrono::milliseconds{100};
+    f.deadline=std::chrono::duration_cast<std::chrono::nanoseconds>(f.admit_after.time_since_epoch()).count();
+    assert(f.reserve()==c::error::again);
+    assert(f.receiver.pump(f.pipes.transport)==c::error::ok&&f.pipes.empty());
+    assert(f.receiver.reconcile()==c::error::timeout&&!f.receiver.occupied());
+    f.admit_after={};
+    f.deadline=c::now()+5000000000ULL;
+    f.borrowed();
+    assert(f.pipes.sequence==1&&f.deliveries==1);
+}
 static void concurrency_and_fork()
 {
     receive_fixture f;std::array<c::error,8> result;std::array<std::thread,8> threads;std::barrier start{8};
@@ -196,6 +249,10 @@ static void cleanup_claim_boundaries()
 }
 int main()
 {
+    renew_after_empty_receive(true);
+    renew_after_empty_receive(false);
+    unsent_reservation_does_not_consume_sequence();
+    retain_data_when_poll_expires();
     decode_recovery_and_exact_receipt();cleanup_and_native_sequence();unknown_and_current_caller();concurrency_and_fork();cleanup_claim_boundaries();
     std::puts("PASS owned communication receives: complete origins, nonblocking pipes, bounded retained payload, host/native keys, exact receipts, cleanup after parent closure, exhausted traffic, unknown ACK, callers and fork");
 }

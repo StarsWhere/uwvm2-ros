@@ -38,7 +38,7 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
         channel::descriptors fds;channel::limits limits;
         ::uwvm2::utils::container::std_vector<std::uint8_t> outgoing,incoming;
         std::array<std::uint8_t,protocol::header_bytes> header{};
-        std::uint64_t generation{},sequence{},serial{},deadline{},diagnostic_bytes{};
+        std::uint64_t generation{},sequence{},serial{},deadline{},reserve_reply_until{},diagnostic_bytes{};
         std::size_t request_bytes{},sent{},header_bytes{},reply_bytes{},received{};
         phase state{};result receipt;
         std::atomic<bool> stopped{};mutable std::mutex mutex;pid_t owner{::getpid()};
@@ -56,7 +56,15 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
                (fds.session_stopped&&fds.session_stopped->load(std::memory_order_acquire)))return fail(error::cancelled);
             auto instant=communication::now();
             if(instant>=fds.session_until)return fail(error::cancelled);
-            if(instant>=deadline)return fail(error::timeout);
+            if(instant>=deadline)
+            {
+                if(reserve_reply_until&&!sent&&(state==phase::staged||state==phase::sending))
+                {
+                    // An unsent reservation cannot have pinned a sample or consumed a wire sequence.
+                    state=phase::ready;receipt={error::timeout,effect::none,0,0};wipe();return error::timeout;
+                }
+                return fail(error::timeout);
+            }
             return error::ok;
         }
         error check()noexcept
@@ -119,6 +127,10 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
             if(!protocol::request_header({outgoing.data(),protocol::header_bytes},generation,sequence+1,operation,binding,body.size()))return error::invalid;
             if(!body.empty())std::memcpy(outgoing.data()+protocol::header_bytes,body.data(),body.size());
             request_bytes=protocol::header_bytes+body.size();sent=header_bytes=reply_bytes=received=0;deadline=absolute_deadline;
+            // Never transmit or deliver a sample after its reservation expires. Once
+            // completely written, its reply can still be read within the RPC budget.
+            bool reservation=operation==protocol::operation::topic_reserve||operation==protocol::operation::service_reserve;
+            reserve_reply_until=reservation?now+std::min<std::uint64_t>(limits.deadline_ns,UINT64_MAX-now):0;
             receipt={error::again,effect::none,sequence+1,0};++serial;state=phase::staged;output={generation,serial};return error::ok;
         }
         /** @brief Write at most one nonblocking chunk under CURRENT complete authority.
@@ -147,6 +159,7 @@ namespace uwvm2::imported::ros::scene::communication_worker_async
             if(!count)return fail(error::io);
             erase_bytes({outgoing.data()+sent,static_cast<std::size_t>(count)});
             sent+=static_cast<std::size_t>(count);state=sent==request_bytes?phase::header:phase::sending;
+            if(state==phase::header&&reserve_reply_until)deadline=reserve_reply_until;
             return sent==request_bytes?error::ok:error::again;
         }
         /** @brief Advance at most four nonblocking reads outside all authority leases. */
