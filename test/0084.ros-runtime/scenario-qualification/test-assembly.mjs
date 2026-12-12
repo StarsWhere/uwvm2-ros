@@ -45,6 +45,12 @@ try {
     const fetched=JSON.parse(execFileSync(process.execPath,[fetch,'candidate-export',resolve(dir,'fetch-input'),row.candidateSha256,row.jobSha256,exported],{encoding:'utf8'}));
     assert.equal(fetched.state,'complete');assert.equal(fetched.objects,4);
     const recommendations=await readFile(resolve(dir,'recommendations.xml'),'utf8');
+    const nativeLock=await readFile(resolve(dir,'scenario.lock')),deployment=await readFile(resolve(dir,'deployment.xml'));
+    assert.equal(sha(deployment),row.deploymentSha256);
+    assert.equal(sha(nativeLock),row.nativeLockSha256);
+    assert.ok(deployment.includes(`<lockfile file="scenario.lock" sha256="${sha(nativeLock)}" size="${nativeLock.length}" security-generation="1"/>`));
+    for(const [file,bytes] of [[`objects/${sha(image)}`,image],['recommendations.xml',Buffer.from(recommendations)]])
+      assert.ok(nativeLock.includes(`<object file="${file}" size="${bytes.length}" sha256="${sha(bytes)}"/>`));
     assert.ok(recommendations.includes('<interface name="permission.report" expose="hidden"/>'));
     const manifest=JSON.parse(await readFile(resolve(dir,'manifest.json'),'utf8'));
     if(lifecycle) {

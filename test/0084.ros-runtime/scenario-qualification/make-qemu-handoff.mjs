@@ -26,6 +26,9 @@ const lifecycle=['deployment-recovery','wasm-crash-isolation'].includes(job.sele
 const candidate=ScenarioCandidateSchema.parse(await json(resolve(fixture,'candidate.json')));
 const binding=await json(resolve(fixture,'bindings.json'));
 const xml=await readFile(resolve(fixture,'deployment.xml')), recommendations=await readFile(resolve(fixture,'recommendations.xml'));
+const nativeLock=await readFile(resolve(fixture,'scenario.lock'));
+if(sha(nativeLock)!==binding.nativeLockSha256)
+  throw new Error('Native offline lock differs from the frozen deployment');
 if(binding.purpose!=='test-only-pending-owner-admission-and-review' ||
    !['deployment','permission-denial','message-surge','navigation-operation','deployment-recovery','wasm-crash-isolation'].includes(job.selection.scenarioId) ||
    Date.parse(binding.signatureNotAfter)<=Date.now() || sha(scenarioJobCanonical(job))!==binding.jobSha256 ||
@@ -35,7 +38,8 @@ if(binding.purpose!=='test-only-pending-owner-admission-and-review' ||
   throw new Error('Frozen fixture differs or its test signature expired');
 const wanted=['DEPLOYMENT','RIG','REVIEW_BINDING','EFFECTIVE_POLICY','MODULE_FACTS','DRIVER_FACTS',...(!lifecycle?['SROS_TEMPLATE','COMMUNICATION_GRANTS']:[])];
 const allLines=(await readFile(resolve(args.get('--plan')),'utf8')).replaceAll('\r','').split('\n');
-if(allLines.filter(line=>line==='P3_TEST_EXIT=0').length!==1) throw new Error('QEMU preflight did not finish successfully');
+const exits=allLines.filter(line=>line.startsWith('P3_TEST_EXIT='));
+if(exits.length!==1||exits[0]!=='P3_TEST_EXIT=0') throw new Error('QEMU preflight did not finish successfully');
 let lines=allLines;
 if(allLines.some(line=>line.startsWith('P3_SCENARIO_BEGIN='))) {
   const begin='P3_SCENARIO_BEGIN='+job.selection.scenarioId, end='P3_SCENARIO_END='+job.selection.scenarioId;
@@ -64,14 +68,14 @@ if(lifecycle && lines.some(line=>/^SCENARIO_(SROS_TEMPLATE|COMMUNICATION_GRANTS)
   throw new Error('Non-DDS plan unexpectedly emitted DDS facts');
 const dds=lifecycle?{enabled:false}:{enabled:true,domainId:parseInt(scope.attemptId.slice(0,2),16)%100+1,enclave:'/wros/application',
   keystore:'/run/wros/dds/app',policySha256:job.scenario.ddsSecurity.sha256,securityEnable:'true',strategy:'Enforce'};
-const approval=parseScenarioRigApproval({schema:'wros.scenario-rig-approval.v1',...scope,jobSha256:binding.jobSha256,
+const approval=parseScenarioRigApproval({schema:'wros.scenario-rig-approval.v2',...scope,jobSha256:binding.jobSha256,
   planSha256:job.test.permissionsSha256,closureSha256:sha(JSON.stringify(job.test)),deploymentSha256:facts.DEPLOYMENT,
   reviewBindingSha256:facts.REVIEW_BINDING,moduleSha256:modules[0].sha256,profile:'official-rig',caseId:job.selection.scenarioId,
   guestImageSha256:job.scenario.guestImage.sha256,rigSha256:facts.RIG,ddsEnvironmentSha256:sha(scenarioDdsEnvironmentCanonical(dds)),
   ...(!lifecycle?{srosTemplateSha256:facts.SROS_TEMPLATE,communicationGrantsSha256:facts.COMMUNICATION_GRANTS}:{}),
   productionPermissionsSha256:job.production.permissionsSha256,effectivePolicySha256:facts.EFFECTIVE_POLICY,
   moduleFactsSha256:facts.MODULE_FACTS,driverFactsSha256:facts.DRIVER_FACTS,modules,drivers,
-  virtualDeviceTypes:['virtio-blk','virtio-serial'],recommendationsSha256:sha(recommendations),manifestSha256:job.production.manifestSha256},sha);
+  virtualDeviceTypes:['virtio-blk','virtio-serial'],recommendationsSha256:sha(recommendations),nativeLockSha256:sha(nativeLock),manifestSha256:job.production.manifestSha256},sha);
 assertVmRigApproval(job,approval,scope,approval.virtualDeviceTypes);
 const guest=ScenarioVmGuestInputSchema.parse({schema:'wros.scenario-vm-guest-input.v1',...scope,jobSha256:binding.jobSha256,job});
 const modelPath=job.selection.scenarioId==='navigation-operation'?'apps/runner/scenarios/official/navigation-v2.sdf':'apps/runner/scenarios/official/bench-v1.sdf';
@@ -92,6 +96,7 @@ for(const asset of assets) await copyFile(resolve(hub,asset.path),resolve(input,
 const key=scenarioProfileKey(job,sha),profile=resolve(input,'profiles',key);
 await mkdir(profile,{recursive:true});
 await writeFile(resolve(profile,'deployment.xml'),xml);await writeFile(resolve(profile,'recommendations.xml'),recommendations);
+await writeFile(resolve(profile,'scenario.lock'),nativeLock);
 await writeFile(resolve(input,'job.json'),JSON.stringify(guest));
 await writeFile(resolve(output,'job.json'),JSON.stringify(job));await writeFile(resolve(output,'candidate.json'),scenarioCandidateCanonical(candidate));
 await writeFile(resolve(output,'approval.json'),JSON.stringify(approval));

@@ -8,13 +8,19 @@ import { fileURLToPath } from 'node:url';
 const [hubArg,fixtureArg,planArg]=process.argv.slice(2);
 if(!hubArg||!fixtureArg||!planArg) throw new Error('Expected hub, frozen fixture and actual successful plan');
 const hub=resolve(hubArg),fixture=resolve(fixtureArg),plan=await readFile(resolve(planArg),'utf8');
+const {selection}=JSON.parse(await readFile(resolve(fixture,'job.json'),'utf8'));
+// A multi-case serial log starts with deployment, even when testing navigation.
+const start=plan.includes('P3_SCENARIO_BEGIN=')?plan.indexOf('P3_SCENARIO_BEGIN='+selection.scenarioId):0;
+assert.ok(start>=0,'the plan must include the selected scenario');
+const replaceFact=(pattern,replacement)=>plan.slice(0,start)+plan.slice(start).replace(pattern,replacement);
 const temp=await mkdtemp(resolve(hub,'.tmp','qualification-handoff-test-'));
 const script=fileURLToPath(new URL('./make-qemu-handoff.mjs',import.meta.url));
 try {
   const cases=[
-    ['foreign-rig',plan.replace(/(SCENARIO_RIG_SHA256=)[a-f0-9]{64}/,'$1'+'0'.repeat(64)),/Observed plan does not match/],
-    ['duplicate-rig',plan.replace(/(SCENARIO_RIG_SHA256=[a-f0-9]{64})/,'$1\n$1'),/Missing or ambiguous real plan fact/],
+    ['foreign-rig',replaceFact(/(SCENARIO_RIG_SHA256=)[a-f0-9]{64}/,'$1'+'0'.repeat(64)),/Observed plan does not match/],
+    ['duplicate-rig',replaceFact(/(SCENARIO_RIG_SHA256=[a-f0-9]{64})/,'$1\n$1'),/Missing or ambiguous real plan fact/],
     ['failed-vm',plan.replace('P3_TEST_EXIT=0','P3_TEST_EXIT=1'),/QEMU preflight did not finish successfully/],
+    ['conflicting-vm-exit',plan+'\nP3_TEST_EXIT=1\n',/QEMU preflight did not finish successfully/],
   ];
   if(plan.includes('P3_SCENARIO_BEGIN=')) cases.push(['foreign-runtime',
     plan.replace(/(P3_PLAN_RUNTIME_SHA256=)[a-f0-9]{64}/,'$1'+'0'.repeat(64)),/QEMU plan executable differs: RUNTIME/]);

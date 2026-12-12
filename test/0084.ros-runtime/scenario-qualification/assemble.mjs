@@ -16,7 +16,7 @@ const hub=resolve(args.get('--hub')), signed=resolve(args.get('--signed')), outp
 const load=path=>import(pathToFileURL(resolve(hub,'packages/contracts/dist/domains',path)).href);
 const {canonicalJson,canonicalReleaseJson,canonicalTargetProfileJson,ReleaseMaterialInputSchema,validatePermissionPlan}=await load('release.js');
 const {ScenarioCatalogSchema,buildScenarioJob,scenarioJobCanonical,scenarioCatalogCanonical,verifyOfficialScenario,verifyScenarioJob}=await load('scenario-job.js');
-const {buildScenarioCandidate,scenarioCandidateCanonical,scenarioCommunicationGrants,scenarioCommunicationGrantsCanonical,scenarioSrosTemplateCanonical}=await load('scenario-candidate.js');
+const {buildScenarioCandidate,scenarioCandidateCanonical,scenarioCommunicationGrants,scenarioCommunicationGrantsCanonical,scenarioSrosTemplateCanonical,singleModuleScenarioLock}=await load('scenario-candidate.js');
 const digest=value=>createHash('sha256').update(value).digest('hex');
 const canonical=value=>Buffer.from(canonicalJson(value));
 const catalog=ScenarioCatalogSchema.parse(JSON.parse(await readFile(resolve(args.get('--catalog')),'utf8')));
@@ -106,12 +106,17 @@ for(const name of names) {
     ...(name==='permission-denial'?['  <communication-resource type="topic" alias="forbidden-challenge" operation="topic.open" access="deny"/>']:[]),
     '</recommendations>',''].join('\n');
   const engine=name==='wasm-crash-isolation'?'aot':'interpreter';
-  const deployment=`<deployment id="scenario"><vm id="app" module-id="scenario.main" module="objects/${digest(image)}" sha256="${digest(image)}" policy="primary.policy" vm-policy="vm.policy" recommendations="recommendations.xml" engine="${engine}" uid="10001" gid="10001" memory-bytes="536870912" pids="16"/></deployment>\n`;
+  // The native offline transaction locks the actual files seen by the deployer.
+  // Its XML is distinct from the Hub's release lock.json.
+  const moduleSha=digest(image);
+  const {xml:nativeLock,pin}=singleModuleScenarioLock(job.production.modules[0],release.security_generation,digest,xml);
+  const deployment=`<deployment id="scenario">${pin}<vm id="app" module-id="scenario.main" module="objects/${moduleSha}" sha256="${moduleSha}" policy="primary.policy" vm-policy="vm.policy" recommendations="recommendations.xml" engine="${engine}" uid="10001" gid="10001" memory-bytes="536870912" pids="16"/></deployment>\n`;
   const candidateText=scenarioCandidateCanonical(candidate), jobText=scenarioJobCanonical(job);
   const summary={purpose:'test-only-pending-owner-admission-and-review',scenario:name,revision:scenario.revision,
     jobSha256:digest(jobText),candidateSha256:digest(candidateText),catalogSha256:digest(scenarioCatalogCanonical(catalog)),
     ...(!lifecycle?{templateSha256:digest(scenarioSrosTemplateCanonical(name)),communicationGrantsSha256:digest(scenarioCommunicationGrantsCanonical(job))}:{}),
-    deploymentSha256:digest(deployment),recommendationsSha256:digest(xml),signerSpkiSha256:signature.signerSpkiSha256,signatureNotAfter:signature.notAfter};
+    deploymentSha256:digest(deployment),recommendationsSha256:digest(xml),nativeLockSha256:digest(nativeLock),
+    signerSpkiSha256:signature.signerSpkiSha256,signatureNotAfter:signature.notAfter};
   const dir=resolve(output,name);await mkdir(resolve(dir,'objects'),{recursive:true});
   for(const entry of entries) await writeFile(resolve(dir,'objects',entry.id),entry.bytes);
   await writeFile(resolve(dir,'objects',digest(image)),image);
@@ -121,7 +126,7 @@ for(const name of names) {
   const files={'snapshot.json':canonical(snapshot),'material.json':canonical(material),'manifest.json':canonicalReleaseJson(release),
     'lock.json':canonicalReleaseJson(lock),'target-profile.json':target,'job.json':jobText,'candidate.json':candidateText,
     ...(!lifecycle?{'scenario-template.json':scenarioSrosTemplateCanonical(name),'communication-grants.json':scenarioCommunicationGrantsCanonical(job)}:{}),
-    'recommendations.xml':xml,'deployment.xml':deployment,'bindings.json':canonical(summary)};
+    'recommendations.xml':xml,'deployment.xml':deployment,'scenario.lock':nativeLock,'bindings.json':canonical(summary)};
   for(const [file,content] of Object.entries(files))await writeFile(resolve(dir,file),content);
   scenarioRows.push(summary);
 }
