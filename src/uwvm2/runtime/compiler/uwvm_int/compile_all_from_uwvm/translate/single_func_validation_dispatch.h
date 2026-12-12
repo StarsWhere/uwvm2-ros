@@ -1515,6 +1515,12 @@ auto const resolve_global_access{[&](wasm_u32 global_index) constexpr UWVM_THROW
 
 using wasm1_code = ::uwvm2::runtime::compiler::uwvm_int::optable::wasm1_code;
 
+// Local writes and control-flow changes invalidate the tracked MTE status
+// even when opcode combining is disabled.
+[[maybe_unused]] wasm_u32 mte_status_eqz_local{UINT32_MAX};
+[[maybe_unused]] wasm_u32 mte_status_eqz_mem{UINT32_MAX};
+[[maybe_unused]] ::std::size_t mte_status_eqz_cf_depth{SIZE_MAX};
+
 #ifdef UWVM_ENABLE_UWVM_INT_COMBINE_OPS
 // `br_if` fusion state records a compare/eqz site that may be patched only if the immediately next
 // opcode is `br_if`. This keeps speculative branch fusion local and prevents stale comparisons from
@@ -1826,9 +1832,6 @@ struct br_if_fuse_state_t
 
 br_if_fuse_state_t br_if_fuse{};
 conbine_pending_t conbine_pending{};
-[[maybe_unused]] wasm_u32 mte_status_eqz_local{UINT32_MAX};
-[[maybe_unused]] wasm_u32 mte_status_eqz_mem{UINT32_MAX};
-[[maybe_unused]] ::std::size_t mte_status_eqz_cf_depth{SIZE_MAX};
 
 auto const runtime_log_conbine_kind_name{[]([[maybe_unused]] conbine_pending_kind k) constexpr noexcept -> ::uwvm2::utils::container::u8string_view
                                          {
