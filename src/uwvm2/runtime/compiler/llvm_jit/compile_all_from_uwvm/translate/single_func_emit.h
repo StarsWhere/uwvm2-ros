@@ -255,6 +255,7 @@ public:
 {
     if(pointer_type == nullptr) [[unlikely]] { return nullptr; }
     threaded_host_emission_scope::observe_absolute_pointer();
+    ::uwvm2::runtime::compiler::shared::strict_float_jit::record_unrelocatable_symbol();
 
     auto& llvm_context{pointer_type->getContext()};
     auto llvm_intptr_type{::llvm::Type::getIntNTy(llvm_context, static_cast<unsigned>(sizeof(::std::uintptr_t) * 8u))};
@@ -284,6 +285,7 @@ template <typename FunctionPtr>
     auto const function_address{get_llvm_runtime_bridge_function_address(function_pointer)};
     if(function_address == 0u) [[unlikely]] { return nullptr; }
     threaded_host_emission_scope::observe_absolute_pointer();
+    ::uwvm2::runtime::compiler::shared::strict_float_jit::record_unrelocatable_symbol();
     auto llvm_intptr_type{::llvm::Type::getIntNTy(llvm_context, static_cast<unsigned>(sizeof(::std::uintptr_t) * 8u))};
     auto llvm_address{::llvm::ConstantInt::get(llvm_intptr_type, function_address)};
     return ::llvm::ConstantExpr::getIntToPtr(llvm_address, get_llvm_pointer_type(function_type));
@@ -299,6 +301,7 @@ template <typename FunctionPtr>
     get_llvm_jit_host_address_value(::llvm::IRBuilder<>& ir_builder, ::std::uintptr_t host_address, ::llvm::StringRef name_prefix) noexcept
 {
     if(host_address == 0u) [[unlikely]] { return nullptr; }
+    ::uwvm2::runtime::compiler::shared::strict_float_jit::record_unrelocatable_symbol();
 
     // The helper must attach the address carrier to the same LLVM module that owns the insertion point; otherwise MCJIT
     // may materialize a relocation against a different object image than the one containing the generated code.
@@ -465,6 +468,7 @@ template <auto Function>
         case threaded_host_emission_scope::selection::ordinary: break;
     }
     ::llvm::sys::DynamicLibrary::AddSymbol(symbol_name_ref, reinterpret_cast<void*>(function_address));
+    ::uwvm2::runtime::compiler::shared::strict_float_jit::record_dynamic_symbol(symbol_name_ref, reinterpret_cast<void*>(function_address));
 #if defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64)
     // The nearby pointer carrier uses R_RISCV_64 to rebind a far bridge on
     // every materialization. No current-process address enters the object.
@@ -618,6 +622,7 @@ template<auto Ordinary, auto Managed>
         // before touching LLVM's process-global symbol map so the fail-closed path has no externally visible side effect.
         if(existing == nullptr || existing->getValueType() != object_type || !existing->isDeclaration()) [[unlikely]] { return nullptr; }
         ::llvm::sys::DynamicLibrary::AddSymbol(symbol_name_ref, reinterpret_cast<void*>(host_address));
+        ::uwvm2::runtime::compiler::shared::strict_float_jit::record_dynamic_symbol(symbol_name_ref, reinterpret_cast<void*>(host_address));
 #if defined(__i386__) || defined(_M_IX86) || defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64) || \
     (defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64))
         return get_llvm_relocatable_host_symbol_pointer(ir_builder, existing);
@@ -631,6 +636,7 @@ template<auto Ordinary, auto Managed>
     global->setLinkage(::llvm::GlobalValue::ExternalLinkage);
     global->setInitializer(nullptr);
     ::llvm::sys::DynamicLibrary::AddSymbol(symbol_name_ref, reinterpret_cast<void*>(host_address));
+    ::uwvm2::runtime::compiler::shared::strict_float_jit::record_dynamic_symbol(symbol_name_ref, reinterpret_cast<void*>(host_address));
 #if defined(__i386__) || defined(_M_IX86) || defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64) || \
     (defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64))
     // The target only addresses nearby JIT storage. Its pointer initializer

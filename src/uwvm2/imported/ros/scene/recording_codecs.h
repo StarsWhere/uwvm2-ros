@@ -16,11 +16,19 @@
  */
 #pragma once
 #include "recording_configuration.h"
+#include <bit>
+#include <cstring>
 
 namespace uwvm2::imported::ros::scene::recording::codecs
 {
     inline std::uint32_t length(wire::bytes input,bool little)noexcept
     {
+        if constexpr(std::endian::native==std::endian::little)
+        {
+            std::uint32_t value{};
+            std::memcpy(&value,input.data(),4u);
+            return little?value:std::byteswap(value);
+        }
         std::uint32_t value{};
         for(unsigned i{};i<4;++i)value|=static_cast<std::uint32_t>(input[i])<<(8*(little?i:3-i));
         return value;
@@ -38,7 +46,15 @@ namespace uwvm2::imported::ros::scene::recording::codecs
     {return value.size()>=9&&encapsulation(value)&&length(value.subspan(4),value[1]!=0)==value.size()-8&&!value.back()&&
         !std::memchr(value.data()+8,0,value.size()-9);}
     inline std::uint64_t u64_at(wire::bytes input,std::size_t off,bool little)noexcept
-    {std::uint64_t v{};for(unsigned i{};i<8;++i)v|=static_cast<std::uint64_t>(input[off+i])<<(8*(little?i:7-i));return v;}
+    {
+        if constexpr(std::endian::native==std::endian::little)
+        {
+            std::uint64_t v{};
+            std::memcpy(&v,input.data()+off,8u);
+            return little?v:std::byteswap(v);
+        }
+        std::uint64_t v{};for(unsigned i{};i<8;++i)v|=static_cast<std::uint64_t>(input[off+i])<<(8*(little?i:7-i));return v;
+    }
     inline bool finite_f64_span(wire::bytes input,std::size_t off,std::size_t count,bool little)noexcept
     {
         if(off>input.size()||count>(input.size()-off)/8)return false;

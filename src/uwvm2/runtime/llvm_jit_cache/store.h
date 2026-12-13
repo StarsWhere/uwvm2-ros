@@ -257,20 +257,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
 #endif
         }
 
-        [[nodiscard]] inline constexpr bool ed25519_identity_verify(cache_context const& ctx,
-                                                                    ::uwvm2::utils::container::vector<::std::byte> const& header,
-                                                                    ::std::byte const* isa_metadata,
-                                                                    ::std::size_t isa_metadata_size,
-                                                                    ::std::byte const* context_metadata,
-                                                                    ::std::size_t context_metadata_size,
-                                                                    ::std::byte const* signature,
-                                                                    ::std::byte const* payload,
-                                                                    ::std::size_t payload_size) noexcept
+        [[nodiscard]] inline bool ed25519_identity_verify_contiguous(cache_context const& ctx,
+                                                                         ::std::byte const* signature,
+                                                                         ::std::byte const* message_data,
+                                                                         ::std::size_t message_size) noexcept
         {
 #if defined(UWVM_RUNTIME_LLVM_JIT_CACHE_USE_OPENSSL_ED25519)
-            if(!ctx.has_signature_seed || signature == nullptr) { return false; }
-            auto const message{
-                ed25519_signature_message_parts(header, isa_metadata, isa_metadata_size, context_metadata, context_metadata_size, payload, payload_size)};
+            if(!ctx.has_signature_seed || signature == nullptr || (message_size != 0uz && message_data == nullptr)) { return false; }
             // Persistent callers reconstruct from the actual keyring-origin seed, never from public metadata alone.
             auto const seed{reinterpret_cast<unsigned char const*>(ctx.signature_seed.data())};
             auto private_key{::EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed, cache_ed25519_seed_size)};
@@ -299,11 +292,31 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
                           ::EVP_DigestVerify(md_ctx,
                                              reinterpret_cast<unsigned char const*>(signature),
                                              cache_ed25519_signature_size,
-                                             reinterpret_cast<unsigned char const*>(message.data()),
-                                             message.size()) == 1};
+                                             reinterpret_cast<unsigned char const*>(message_data),
+                                             message_size) == 1};
             ::EVP_MD_CTX_free(md_ctx);
             ::EVP_PKEY_free(verify_key);
             return ok;
+#else
+# error "LLVM JIT cache Ed25519 signatures require OpenSSL."
+#endif
+        }
+
+        [[nodiscard]] inline constexpr bool ed25519_identity_verify(cache_context const& ctx,
+                                                                    ::uwvm2::utils::container::vector<::std::byte> const& header,
+                                                                    ::std::byte const* isa_metadata,
+                                                                    ::std::size_t isa_metadata_size,
+                                                                    ::std::byte const* context_metadata,
+                                                                    ::std::size_t context_metadata_size,
+                                                                    ::std::byte const* signature,
+                                                                    ::std::byte const* payload,
+                                                                    ::std::size_t payload_size) noexcept
+        {
+#if defined(UWVM_RUNTIME_LLVM_JIT_CACHE_USE_OPENSSL_ED25519)
+            if(!ctx.has_signature_seed || signature == nullptr) { return false; }
+            auto const message{
+                ed25519_signature_message_parts(header, isa_metadata, isa_metadata_size, context_metadata, context_metadata_size, payload, payload_size)};
+            return ed25519_identity_verify_contiguous(ctx, signature, message.data(), message.size());
 #else
 # error "LLVM JIT cache Ed25519 signatures require OpenSSL."
 #endif
@@ -1400,15 +1413,57 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
                 auto const payload_size{static_cast<::std::size_t>(view.header.payload_size)};
 
                 // Verify before decompression so malformed compressed data is not processed unless it is signed for this context.
-                if(!details::ed25519_identity_verify(authenticated.value,
-                                                     header_bytes,
-                                                     view.isa_metadata,
-                                                     isa_size,
-                                                     view.context_metadata,
-                                                     context_size,
-                                                     view.signature,
-                                                     view.payload,
-                                                     payload_size))
+                bool verified{};
+                bool used_in_place{};
+#if defined(__linux__)
+                if(header_bytes.size() == cache_fixed_header_size &&
+                   isa_size <= (::std::numeric_limits<::std::size_t>::max)() - cache_fixed_header_size &&
+                   context_size <= (::std::numeric_limits<::std::size_t>::max)() - (cache_fixed_header_size + isa_size) &&
+                   payload_size <= (::std::numeric_limits<::std::size_t>::max)() - (cache_fixed_header_size + isa_size + context_size))
+                {
+                    auto const hdr_meta_size{cache_fixed_header_size + isa_size + context_size};
+                    if(view.signature == first + hdr_meta_size &&
+                       view.payload == first + hdr_meta_size + cache_ed25519_signature_size &&
+                       first + hdr_meta_size + cache_ed25519_signature_size + payload_size == last)
+                    {
+                        auto* const mutable_first{file.bytes.get()};
+                        ::std::byte saved_hdr[cache_fixed_header_size]{};
+                        ::std::byte sig_copy[cache_ed25519_signature_size]{};
+                        ::std::memcpy(saved_hdr, mutable_first, cache_fixed_header_size);
+                        ::std::memcpy(sig_copy, mutable_first + hdr_meta_size, cache_ed25519_signature_size);
+                        // Slide [isa || context] right by +64B across the signature slot and place header_bytes at +64B
+                        // so [mutable_first + 64 .. last) holds [header_bytes || isa || context || payload] without copying payload.
+                        ::std::memmove(mutable_first + cache_fixed_header_size + cache_ed25519_signature_size,
+                                       mutable_first + cache_fixed_header_size,
+                                       isa_size + context_size);
+                        ::std::memcpy(mutable_first + cache_ed25519_signature_size, header_bytes.data(), cache_fixed_header_size);
+                        verified = details::ed25519_identity_verify_contiguous(
+                            authenticated.value,
+                            sig_copy,
+                            mutable_first + cache_ed25519_signature_size,
+                            hdr_meta_size + payload_size);
+                        ::std::memmove(mutable_first + cache_fixed_header_size,
+                                       mutable_first + cache_fixed_header_size + cache_ed25519_signature_size,
+                                       isa_size + context_size);
+                        ::std::memcpy(mutable_first, saved_hdr, cache_fixed_header_size);
+                        ::std::memcpy(mutable_first + hdr_meta_size, sig_copy, cache_ed25519_signature_size);
+                        used_in_place = true;
+                    }
+                }
+#endif
+                if(!used_in_place)
+                {
+                    verified = details::ed25519_identity_verify(authenticated.value,
+                                                                header_bytes,
+                                                                view.isa_metadata,
+                                                                isa_size,
+                                                                view.context_metadata,
+                                                                context_size,
+                                                                view.signature,
+                                                                view.payload,
+                                                                payload_size);
+                }
+                if(!verified)
                 {
                     result.status = cache_status::signature_mismatch;
                     return result;

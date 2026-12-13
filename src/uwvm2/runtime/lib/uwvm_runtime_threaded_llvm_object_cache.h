@@ -117,7 +117,7 @@
             if(memories_.size()!=1u || memories_[0]->memtag_shadow.ignored_bits()!=16u ||
                world_->shared_memories_.size()!=1u || module_->imported_memory_vec_storage.size()!=1u ||
                !module_->local_defined_memory_vec_storage.empty() ||
-               mt::deferred_asynchronous_requested() || mt::hardware_checked_access_requested() || mt::logging_requested())return false;
+               mt::deferred_asynchronous_requested() || mt::asymmetric_requested() || mt::hardware_checked_access_requested() || mt::logging_requested())return false;
             auto const* record=world_->shared_memories_[0];
             auto const* memory=memories_[0];
             auto const& imported=st::runtime_memory_type(*module_,0u);
@@ -159,6 +159,10 @@
             runtime_llvm_jit_full_pipeline_kind pipeline{};
             ::llvm::CodeGenOptLevel level{};
             bool scalar_lowering{},check_tags{};
+            ::uwvm2::extension::memtag::fault_delivery fault_delivery{::uwvm2::extension::memtag::fault_delivery::synchronous};
+            bool store_only{},asymmetric{},logging{},memtag_loop{},strict_fp{},bmi2{};
+            ::std::uint64_t capability_word{};
+            unsigned dczid_bytes{};
             adm16_object_owner adm16{};
             bool operator==(object_scope const&) const = default;
         };
@@ -234,6 +238,11 @@
             word(key.tell());
             string(target.getTargetCPU());
             string(target.getTargetFeatureString());
+            auto const target_id{::uwvm2::runtime::llvm_jit_cache::target_machine_identity(target)};
+            string(::llvm::StringRef{reinterpret_cast<char const*>(target_id.data()),target_id.size()});
+            word(static_cast<::std::uint64_t>(::uwvm2::extension::memtag::selected_fault_delivery.load(::std::memory_order_relaxed)));
+            word(threaded_memtag_capability_word());
+            word(static_cast<::std::uint64_t>(::uwvm2::extension::memtag::hardware_mte::dczid_block_bytes()));
             word(externals_.size());
             for(auto const& binding:externals_)
             {

@@ -5,6 +5,7 @@
 # include <cstdint>
 # include <uwvm2/extension/memtag/instruction.h>
 # include <llvm/Config/llvm-config.h>
+# include <llvm/IR/Constants.h>
 # include <llvm/IR/IRBuilder.h>
 # include <llvm/IR/Instructions.h>
 # include <llvm/IR/Module.h>
@@ -98,6 +99,152 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_fro
             checked_pointer->getType(),"memory.hardware.tagged");
     }
 
+    struct llvm_jit_phi_opaque_low4_bits
+    {
+        ::std::uint8_t zero{};
+        ::std::uint8_t one{};
+    };
+
+    [[nodiscard]] constexpr llvm_jit_phi_opaque_low4_bits llvm_jit_phi_opaque_add_low4(
+        llvm_jit_phi_opaque_low4_bits a, llvm_jit_phi_opaque_low4_bits b, bool carry_in_one) noexcept
+    {
+        llvm_jit_phi_opaque_low4_bits res{};
+        bool cz{!carry_in_one}, co{carry_in_one};
+        for(unsigned bit{}; bit < 4u; ++bit)
+        {
+            bool const lz{((a.zero >> bit) & 1u) != 0u};
+            bool const lo{((a.one >> bit) & 1u) != 0u};
+            bool const rz{((b.zero >> bit) & 1u) != 0u};
+            bool const ro{((b.one >> bit) & 1u) != 0u};
+            bool s0{}, s1{}, nc0{}, nc1{};
+            for(unsigned l{}; l < 2u; ++l)
+            {
+                if((l == 0u && lo) || (l == 1u && lz)) { continue; }
+                for(unsigned r{}; r < 2u; ++r)
+                {
+                    if((r == 0u && ro) || (r == 1u && rz)) { continue; }
+                    for(unsigned c{}; c < 2u; ++c)
+                    {
+                        if((c == 0u && co) || (c == 1u && cz)) { continue; }
+                        unsigned const sum{l + r + c};
+                        if((sum & 1u) != 0u) { s1 = true; } else { s0 = true; }
+                        if((sum >> 1u) != 0u) { nc1 = true; } else { nc0 = true; }
+                    }
+                }
+            }
+            if(!s1) { res.zero = static_cast<::std::uint8_t>(res.zero | (1u << bit)); }
+            if(!s0) { res.one = static_cast<::std::uint8_t>(res.one | (1u << bit)); }
+            cz = !nc1;
+            co = !nc0;
+        }
+        return res;
+    }
+
+    // Sound 4-bit low-offset analysis that treats every PHINode as opaque so
+    // backedges with yet-unpopulated incoming values never under-approximate.
+    [[nodiscard]] inline llvm_jit_phi_opaque_low4_bits llvm_jit_phi_opaque_known_low_bits(
+        ::llvm::Value const* value, unsigned budget = 32u) noexcept
+    {
+        if(value == nullptr || budget == 0u || !value->getType()->isIntegerTy()) { return {}; }
+        unsigned const bw{value->getType()->getIntegerBitWidth()};
+        if(bw == 0u || ::llvm::isa<::llvm::PHINode>(value)) { return {}; }
+        if(auto const* const ci{::llvm::dyn_cast<::llvm::ConstantInt>(value)})
+        {
+            auto const v{static_cast<::std::uint8_t>(ci->getZExtValue() & 0xfu)};
+            if(bw >= 4u) { return {static_cast<::std::uint8_t>((~v) & 0xfu), v}; }
+            auto const m{static_cast<::std::uint8_t>((1u << bw) - 1u)};
+            return {static_cast<::std::uint8_t>((~v) & m), static_cast<::std::uint8_t>(v & m)};
+        }
+        if(auto const* const zext{::llvm::dyn_cast<::llvm::ZExtInst>(value)})
+        {
+            auto const sbw{zext->getSrcTy()->getIntegerBitWidth()};
+            auto const sub{llvm_jit_phi_opaque_known_low_bits(zext->getOperand(0u), budget - 1u)};
+            if(sbw >= 4u) { return sub; }
+            auto const m{static_cast<::std::uint8_t>((1u << sbw) - 1u)};
+            return {static_cast<::std::uint8_t>((sub.zero & m) | ((~m) & 0xfu)), static_cast<::std::uint8_t>(sub.one & m)};
+        }
+        if(auto const* const sext{::llvm::dyn_cast<::llvm::SExtInst>(value)})
+        {
+            if(sext->getSrcTy()->getIntegerBitWidth() >= 4u)
+            { return llvm_jit_phi_opaque_known_low_bits(sext->getOperand(0u), budget - 1u); }
+            return {};
+        }
+        if(auto const* const trunc{::llvm::dyn_cast<::llvm::TruncInst>(value)})
+        {
+            if(bw >= 4u) { return llvm_jit_phi_opaque_known_low_bits(trunc->getOperand(0u), budget - 1u); }
+            return {};
+        }
+        if(auto const* const sel{::llvm::dyn_cast<::llvm::SelectInst>(value)})
+        {
+            auto const t{llvm_jit_phi_opaque_known_low_bits(sel->getTrueValue(), budget - 1u)};
+            auto const f{llvm_jit_phi_opaque_known_low_bits(sel->getFalseValue(), budget - 1u)};
+            return {static_cast<::std::uint8_t>(t.zero & f.zero), static_cast<::std::uint8_t>(t.one & f.one)};
+        }
+        auto const* const bin{::llvm::dyn_cast<::llvm::BinaryOperator>(value)};
+        if(bin == nullptr || bw < 4u) { return {}; }
+        auto const lhs{llvm_jit_phi_opaque_known_low_bits(bin->getOperand(0u), budget - 1u)};
+        switch(bin->getOpcode())
+        {
+            case ::llvm::Instruction::And:
+            {
+                auto const rhs{llvm_jit_phi_opaque_known_low_bits(bin->getOperand(1u), budget - 1u)};
+                return {static_cast<::std::uint8_t>((lhs.zero | rhs.zero) & 0xfu),
+                        static_cast<::std::uint8_t>(lhs.one & rhs.one)};
+            }
+            case ::llvm::Instruction::Or:
+            {
+                auto const rhs{llvm_jit_phi_opaque_known_low_bits(bin->getOperand(1u), budget - 1u)};
+                return {static_cast<::std::uint8_t>(lhs.zero & rhs.zero),
+                        static_cast<::std::uint8_t>((lhs.one | rhs.one) & 0xfu)};
+            }
+            case ::llvm::Instruction::Xor:
+            {
+                auto const rhs{llvm_jit_phi_opaque_known_low_bits(bin->getOperand(1u), budget - 1u)};
+                return {static_cast<::std::uint8_t>(((lhs.zero & rhs.zero) | (lhs.one & rhs.one)) & 0xfu),
+                        static_cast<::std::uint8_t>(((lhs.zero & rhs.one) | (lhs.one & rhs.zero)) & 0xfu)};
+            }
+            case ::llvm::Instruction::Shl:
+            {
+                auto const* const sh{::llvm::dyn_cast<::llvm::ConstantInt>(bin->getOperand(1u))};
+                if(sh == nullptr || sh->getZExtValue() >= bw) { return {}; }
+                auto const s{static_cast<unsigned>(sh->getZExtValue())};
+                if(s >= 4u) { return {0xfu, 0u}; }
+                auto const fill{static_cast<::std::uint8_t>((1u << s) - 1u)};
+                return {static_cast<::std::uint8_t>(((lhs.zero << s) | fill) & 0xfu),
+                        static_cast<::std::uint8_t>((lhs.one << s) & 0xfu)};
+            }
+            case ::llvm::Instruction::Add:
+                return llvm_jit_phi_opaque_add_low4(lhs, llvm_jit_phi_opaque_known_low_bits(bin->getOperand(1u), budget - 1u), false);
+            case ::llvm::Instruction::Sub:
+            {
+                auto const rhs{llvm_jit_phi_opaque_known_low_bits(bin->getOperand(1u), budget - 1u)};
+                return llvm_jit_phi_opaque_add_low4(lhs, {rhs.one, rhs.zero}, true);
+            }
+            case ::llvm::Instruction::Mul:
+            {
+                auto const rhs{llvm_jit_phi_opaque_known_low_bits(bin->getOperand(1u), budget - 1u)};
+                auto const low_tz{[](llvm_jit_phi_opaque_low4_bits x) constexpr noexcept -> unsigned
+                {
+                    unsigned tz{};
+                    while(tz < 4u && ((x.zero >> tz) & 1u) != 0u) { ++tz; }
+                    return tz;
+                }};
+                unsigned const tz{low_tz(lhs) + low_tz(rhs)};
+                auto const z{tz >= 4u ? static_cast<::std::uint8_t>(0xfu) : static_cast<::std::uint8_t>((1u << tz) - 1u)};
+                return {z, static_cast<::std::uint8_t>((lhs.one & rhs.one) & 1u)};
+            }
+            default:
+                return {};
+        }
+    }
+
+    [[nodiscard]] inline ::std::uint64_t llvm_jit_phi_opaque_max_low_granule_offset(
+        ::llvm::Value const* value, unsigned budget = 32u) noexcept
+    {
+        auto const known{llvm_jit_phi_opaque_known_low_bits(value, budget)};
+        return static_cast<::std::uint64_t>((~known.zero) & 0xfu);
+    }
+
     // One byte per16-byte granule. A <=16-byte access touches at most two
     // granules; check both BEFORE any data load/store, including unaligned SIMD.
     // offset is a nonwrapping u64, within the SAME stable native owner as tags.
@@ -184,6 +331,10 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::compiler::llvm_jit::compile_all_fro
             {
                 auto const known{::llvm::computeKnownBits(offset, b.GetInsertBlock()->getModule()->getDataLayout())};
                 needs_two_granules=(known.getMaxValue().getZExtValue() & (granule-1u)) + bytes > granule;
+            }
+            else
+            {
+                needs_two_granules = llvm_jit_phi_opaque_max_low_granule_offset(offset) + bytes > granule;
             }
         }
         if(!deferred_fault && needs_two_granules)

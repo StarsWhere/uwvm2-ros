@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -477,12 +478,23 @@ namespace uwvm2::imported::ros::ipc
 
     inline ::std::uint64_t custom_read_bits(::std::uint8_t const* bytes, unsigned width) noexcept
     {
+        if constexpr(::std::endian::native == ::std::endian::little)
+        {
+            if(width == 4u || width == 8u || width == 2u || width == 1u)
+            { ::std::uint64_t bits{}; ::std::memcpy(&bits, bytes, width); return bits; }
+        }
         ::std::uint64_t bits{};
         for(unsigned i{}; i != width; ++i) { bits |= ::std::uint64_t{bytes[i]} << (8u * i); }
         return bits;
     }
     inline void custom_write_bits(::std::uint8_t* bytes, ::std::uint64_t bits, unsigned width) noexcept
-    { for(unsigned i{}; i != width; ++i) { bytes[i] = static_cast<::std::uint8_t>(bits >> (8u * i)); } }
+    {
+        if constexpr(::std::endian::native == ::std::endian::little)
+        {
+            if(width <= 8u) { ::std::memcpy(bytes, &bits, width); return; }
+        }
+        for(unsigned i{}; i != width; ++i) { bytes[i] = static_cast<::std::uint8_t>(bits >> (8u * i)); }
+    }
 
     inline bool validate_custom_topic(custom_topic_descriptor const& descriptor, ::std::uint8_t const* bytes,
                                       ::std::size_t size) noexcept
@@ -495,24 +507,38 @@ namespace uwvm2::imported::ros::ipc
         ::std::size_t offset{};
         for(::std::size_t i{}; i != descriptor.layout_count; ++i)
         {
-            auto const& field{descriptor.layout[i]};auto width{custom_scalar_width(field.kind)};
-            for(::std::uint32_t cell{}; cell != field.count; ++cell)
+            auto const& field{descriptor.layout[i]};auto const width{custom_scalar_width(field.kind)};
+            auto const cnt{static_cast<::std::size_t>(field.count)};
+            if(field.kind == custom_scalar_kind::boolean)
             {
-                if(field.kind == custom_scalar_kind::boolean && bytes[offset] > 1) { return false; }
-                if(field.kind == custom_scalar_kind::f32)
+                ::std::size_t p{};
+                while(p + 8u <= cnt)
+                {
+                    ::std::uint64_t w{}; ::std::memcpy(&w, bytes + offset + p, 8u);
+                    if((w & 0xfefefefefefefefeULL) != 0ULL) { return false; }
+                    p += 8u;
+                }
+                while(p < cnt) { if(bytes[offset + p++] > 1u) { return false; } }
+            }
+            else if(field.kind == custom_scalar_kind::f32)
+            {
+                for(::std::size_t cell{}; cell != cnt; ++cell)
                 {
                     // Inspect exponent bits directly, so even signaling NaNs
                     // are refused without a floating operation or FP trap.
-                    auto bits{static_cast<::std::uint32_t>(custom_read_bits(bytes + offset, 4))};
+                    auto bits{static_cast<::std::uint32_t>(custom_read_bits(bytes + offset + cell * 4u, 4u))};
                     if((bits & 0x7f800000U) == 0x7f800000U) { return false; }
                 }
-                else if(field.kind == custom_scalar_kind::f64)
+            }
+            else if(field.kind == custom_scalar_kind::f64)
+            {
+                for(::std::size_t cell{}; cell != cnt; ++cell)
                 {
-                    auto bits{custom_read_bits(bytes + offset, 8)};
+                    auto bits{custom_read_bits(bytes + offset + cell * 8u, 8u)};
                     if((bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL) { return false; }
                 }
-                offset += width;
             }
+            offset += cnt * width;
         }
         return offset == size;
     }

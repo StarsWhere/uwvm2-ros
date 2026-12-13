@@ -54,6 +54,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::global
     inline ::fast_io::unix_timestamp wasm_end_time{};
     inline bool wasm_start_time_available{};
     inline bool wasm_end_time_available{};
+    inline ::fast_io::unix_timestamp process_start_time{};
+    inline bool process_start_time_available{};
+    inline bool process_time_reported{};
 
     [[nodiscard]] UWVM_GNU_COLD inline constexpr bool try_get_monotonic_raw_time(::fast_io::unix_timestamp & timestamp) noexcept
     {
@@ -104,6 +107,13 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::global
         wasm_end_time_available = try_get_monotonic_raw_time(wasm_end_time);
     }
 
+    UWVM_GNU_COLD inline constexpr void record_total_wasm_time_end_if_unset() noexcept
+    {
+        wasm_time_guard guard{};
+        if(!wasm_start_time_available || wasm_end_time_available) [[unlikely]] { return; }
+        wasm_end_time_available = try_get_monotonic_raw_time(wasm_end_time);
+    }
+
     UWVM_GNU_COLD inline constexpr void discard_total_wasm_time_record() noexcept
     {
         wasm_time_guard guard{};
@@ -135,13 +145,52 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::global
                             ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL));
     }
 
+    UWVM_GNU_COLD inline constexpr void report_process_time_once() noexcept
+    {
+        if(!::uwvm2::uwvm::io::show_verbose) [[likely]] { return; }
+
+        ::fast_io::unix_timestamp end_time{};
+        if(!try_get_monotonic_raw_time(end_time)) [[unlikely]] { return; }
+
+        ::fast_io::unix_timestamp duration{};
+        ::fast_io::unix_timestamp pre_exec_duration{};
+        ::fast_io::unix_timestamp total_duration{};
+        bool available{};
+        {
+            wasm_time_guard guard{};
+            if(!process_start_time_available || process_time_reported) [[unlikely]] { return; }
+            process_time_reported = true;
+            total_duration = end_time - process_start_time;
+            available = wasm_start_time_available;
+            if(available)
+            {
+                pre_exec_duration = wasm_start_time - process_start_time;
+                duration = (wasm_end_time_available ? wasm_end_time : end_time) - wasm_start_time;
+            }
+        }
+        if(available)
+        {
+            print_verbose_total_time(u8"Total pre-execution time", pre_exec_duration);
+            print_verbose_total_time(u8"Total WASM execution time", duration);
+        }
+
+        print_verbose_total_time(u8"Total process time", total_duration);
+    }
+
     /// @brief      Record the process runtime and emit it in verbose logging at scope exit.
     struct process_time
     {
         ::fast_io::unix_timestamp start_time{};
         bool start_time_available{};
 
-        UWVM_GNU_COLD inline constexpr process_time() noexcept { start_time_available = try_get_monotonic_raw_time(start_time); }
+        UWVM_GNU_COLD inline constexpr process_time() noexcept
+        {
+            start_time_available = try_get_monotonic_raw_time(start_time);
+            wasm_time_guard guard{};
+            process_start_time = start_time;
+            process_start_time_available = start_time_available;
+            process_time_reported = false;
+        }
 
         inline constexpr process_time(process_time const&) noexcept = delete;
         inline constexpr process_time(process_time&&) noexcept = delete;
@@ -151,23 +200,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::global
         UWVM_GNU_COLD inline constexpr ~process_time()
         {
             if(!start_time_available) [[unlikely]] { return; }
-            if(::uwvm2::uwvm::io::show_verbose) [[unlikely]]
-            {
-                ::fast_io::unix_timestamp end_time{};
-
-                if(!try_get_monotonic_raw_time(end_time)) [[unlikely]] { return; }
-
-                ::fast_io::unix_timestamp duration{};
-                bool available{};
-                {
-                    wasm_time_guard guard{};
-                    available = wasm_start_time_available;
-                    if(available) { duration = (wasm_end_time_available ? wasm_end_time : end_time) - wasm_start_time; }
-                }
-                if(available) { print_verbose_total_time(u8"Total WASM execution time", duration); }
-
-                print_verbose_total_time(u8"Total process time", end_time - start_time);
-            }
+            report_process_time_once();
         }
     };
 }  // namespace uwvm2::uwvm::global

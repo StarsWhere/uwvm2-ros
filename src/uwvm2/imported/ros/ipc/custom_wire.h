@@ -121,6 +121,16 @@ namespace uwvm2::imported::ros::ipc
      * assumptions. This is canonical decoding, never native ROS deserialization. */
     inline ::std::uint64_t custom_wire_bits(::std::uint8_t const* bytes,unsigned width) noexcept
     {
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        switch(width)
+        {
+            case 1u:return ::std::uint64_t{bytes[0]};
+            case 2u:{ ::std::uint16_t v{};__builtin_memcpy(&v,bytes,2u);return ::std::uint64_t{v}; }
+            case 4u:{ ::std::uint32_t v{};__builtin_memcpy(&v,bytes,4u);return ::std::uint64_t{v}; }
+            case 8u:{ ::std::uint64_t v{};__builtin_memcpy(&v,bytes,8u);return v; }
+            default:break;
+        }
+#endif
         ::std::uint64_t value{};
         for(unsigned i{};i!=width;++i) { value|=::std::uint64_t{bytes[i]}<<(8u*i); }
         return value;
@@ -132,6 +142,15 @@ namespace uwvm2::imported::ros::ipc
     {
         if(size&&!bytes) { return false; }
         ::std::size_t at{};
+#if defined(__clang__) || defined(__GNUC__)
+        while(size-at>=8u)
+        {
+            ::std::uint64_t w{};
+            __builtin_memcpy(&w,bytes+at,8u);
+            if(((w|~(((w&0x7f7f7f7f7f7f7f7fULL)+0x7f7f7f7f7f7f7f7fULL)|w))&0x8080808080808080ULL)!=0ULL) { break; }
+            at+=8u;
+        }
+#endif
         while(at!=size)
         {
             auto first{bytes[at++]};if(!first) { return false; }
@@ -142,8 +161,8 @@ namespace uwvm2::imported::ros::ipc
             else if(first>=0xf0&&first<=0xf4) { count=3;value=first&7;minimum=0x10000; }
             else { return false; }
             if(count>size-at) { return false; }
-            while(count--)
-            { auto byte{bytes[at++]};if((byte&0xc0)!=0x80) { return false; }value=(value<<6)|(byte&0x3f); }
+            while(count)
+            { --count;auto byte{bytes[at++]};if((byte&0xc0)!=0x80) { return false; }value=(value<<6)|(byte&0x3f); }
             if(value<minimum||value>0x10ffff||(value>=0xd800&&value<=0xdfff)) { return false; }
         }
         return true;
@@ -155,7 +174,7 @@ namespace uwvm2::imported::ros::ipc
     inline bool custom_wire_consume(custom_wire_node const& node,::std::uint8_t const* bytes,
         ::std::size_t size,::std::size_t& offset,unsigned& work,unsigned depth=1) noexcept
     {
-        if(depth>16||!work||offset>size) { return false; }--work;
+        if(depth>16||!work||offset>size||(size&&!bytes)) { return false; }--work;
         auto width{custom_wire_width(node.kind)};
         if(width)
         {
@@ -180,6 +199,7 @@ namespace uwvm2::imported::ros::ipc
         }
         if(node.kind==custom_wire_kind::record||node.kind==custom_wire_kind::bounded_record)
         {
+            if(node.child_count&&!node.children) { return false; }
             auto const start{offset};
             for(::std::size_t i{};i!=node.child_count;++i)
             {
@@ -191,10 +211,49 @@ namespace uwvm2::imported::ros::ipc
         ::std::uint64_t count{node.bound};
         if(node.kind==custom_wire_kind::sequence)
         {
+            if(node.child_count!=1||!node.children) { return false; }
             if(size-offset<4) { return false; }count=custom_wire_bits(bytes+offset,4);offset+=4;
             if(count>node.bound) { return false; }
         }
-        else if(node.kind!=custom_wire_kind::array) { return false; }
+        else if(node.kind!=custom_wire_kind::array||node.child_count!=1||!node.children) { return false; }
+        if(count&&depth<16)
+        {
+            auto const& child{*node.children};
+            if(!child.bound&&!child.children&&!child.child_count)
+            {
+                if(child.kind>=custom_wire_kind::u8&&child.kind<=custom_wire_kind::i64)
+                {
+                    unsigned const ew{custom_wire_width(child.kind)};
+                    if(count<=work&&count<=(size-offset)/ew)
+                    {
+                        work-=static_cast<unsigned>(count);
+                        offset+=static_cast<::std::size_t>(count)*ew;
+                        return true;
+                    }
+                }
+                else if(child.kind==custom_wire_kind::boolean&&count<=work&&count<=size-offset)
+                {
+                    ::std::size_t k{};::std::size_t const n{static_cast<::std::size_t>(count)};
+                    bool ok_bools{true};
+#if defined(__clang__) || defined(__GNUC__)
+                    while(n-k>=8u)
+                    {
+                        ::std::uint64_t w{};
+                        __builtin_memcpy(&w,bytes+offset+k,8u);
+                        if((w&~0x0101010101010101ULL)!=0ULL) { ok_bools=false;break; }
+                        k+=8u;
+                    }
+#endif
+                    if(ok_bools) { while(k<n) { if(bytes[offset+k]>1u) { ok_bools=false;break; }++k; } }
+                    if(ok_bools)
+                    {
+                        work-=static_cast<unsigned>(n);
+                        offset+=n;
+                        return true;
+                    }
+                }
+            }
+        }
         for(::std::uint64_t i{};i!=count;++i)
         { if(!custom_wire_consume(*node.children,bytes,size,offset,work,depth+1)) { return false; } }
         return true;

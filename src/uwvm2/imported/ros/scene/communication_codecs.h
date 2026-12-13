@@ -39,9 +39,9 @@ namespace uwvm2::imported::ros::scene::communication::codecs
         }
     };
     inline bool finite_f64_n(wire::reader& in,unsigned count) noexcept
-    {for(unsigned i{};i<count;++i){double v{};if(!in.f64(v)||!std::isfinite(v))return false;}return true;}
+    {return in.f64_finite_n(count);}
     inline bool any_f64_n(wire::reader& in,unsigned count) noexcept
-    {for(unsigned i{};i<count;++i){double v{};if(!in.f64(v))return false;}return true;}
+    {return in.skip_u64_n(count);}
     struct empty_record {static bool validate(wire::bytes bytes) noexcept{return bytes.empty();}};
     struct scalar_i32 {static bool validate(wire::bytes bytes) noexcept{wire::reader in{bytes};std::int64_t v{};return in.i64(v)&&v>=INT32_MIN&&v<=INT32_MAX&&in.done();}};
     struct scalar_i64 {static bool validate(wire::bytes bytes) noexcept{wire::reader in{bytes};std::int64_t v{};return in.i64(v)&&in.done();}};
@@ -125,8 +125,7 @@ namespace uwvm2::imported::ros::scene::communication::codecs
         static bool validate(wire::bytes bytes) noexcept
         {
             wire::reader in{bytes};std::uint64_t n{};if(!in.u64(n)||n>1024)return false;
-            for(std::uint64_t i{};i<n;++i){std::int64_t v{};if(!in.i64(v))return false;}
-            return in.done();
+            return in.skip_u64_n(n)&&in.done();
         }
     };
     struct fibonacci_goal:scalar_i32{};
@@ -225,7 +224,37 @@ namespace uwvm2::imported::ros::scene::communication::codecs
         action_descriptor{"actionlib_tutorials/Fibonacci","ros1-fibonacci-goal","ros1-fibonacci-feedback","ros1-fibonacci-result",fibonacci_goal::validate,fibonacci_feedback::validate,fibonacci_result::validate},
         action_descriptor{"control_msgs/action/FollowJointTrajectory","follow-joint-trajectory-goal","follow-joint-trajectory-feedback","follow-joint-trajectory-result",trajectory_goal::validate,trajectory_feedback::validate,trajectory_result::validate}};
     inline descriptor const* find(std::string_view name) noexcept
-    {for(auto const& value:descriptors)if(value.codec==name)return &value;return nullptr;}
+    {
+        auto check=[&](std::initializer_list<std::size_t> idxs) noexcept -> descriptor const* {
+            for(auto i:idxs)if(descriptors[i].codec==name)return &descriptors[i];
+            return nullptr;
+        };
+        switch(name.size())
+        {
+        case 8: return check({1});
+        case 9: return check({2,3,4});
+        case 10: return check({0,5,6,8,21});
+        case 11: return check({7,26});
+        case 12: return check({9,25});
+        case 13: return check({15});
+        case 14: return check({11,13,17,41});
+        case 15: return check({30});
+        case 16: return check({10,12,28,31,43});
+        case 17: return check({23,27,29,32});
+        case 18: return check({22,33,42});
+        case 19: return check({14,44});
+        case 20: return check({24,34});
+        case 21: return check({16,35,36,38,46});
+        case 22: return check({18,37});
+        case 23: return check({20,40,45});
+        case 25: return check({39});
+        case 26: return check({19});
+        case 28: return check({47});
+        case 30: return check({49});
+        case 32: return check({48});
+        default: return nullptr;
+        }
+    }
     inline service_descriptor const* find_service(std::string_view name) noexcept
     {for(auto const& value:service_descriptors)if(value.service_type==name)return &value;return nullptr;}
     inline action_descriptor const* find_action(std::string_view name) noexcept

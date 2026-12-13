@@ -37,14 +37,22 @@ struct mmap_reservation_plan
 }
 
 [[nodiscard]] inline constexpr reservation::bytes_type const* local_mmap_data_cap(
-    configured_runtime_memory_limits_t const* config, ::std::size_t index) noexcept
+    configured_runtime_memory_limits_t const* config, ::std::size_t index,
+    ::uwvm2::utils::container::u8string_view module_name = {},
+    ::std::size_t memory_index = (::std::numeric_limits<::std::size_t>::max)(),
+    ::std::uint_least64_t const* module_default_reservation = nullptr) noexcept
 {
+    if(memory_index != (::std::numeric_limits<::std::size_t>::max)())
+    {
+        if(auto const* per_memory{::uwvm2::uwvm::wasm::storage::module_policy::resolve_memory_reservation(module_name, memory_index)})
+        { return per_memory; }
+    }
     if(config)
     {
         auto const it{config->local_defined_mmap_reservations.find(index)};
         if(it != config->local_defined_mmap_reservations.end()) { return ::std::addressof(it->second); }
     }
-    return nullptr;
+    return module_default_reservation;
 }
 
 [[nodiscard]] inline constexpr reservation::owner_range mmap_owner_range(
@@ -94,7 +102,8 @@ template <typename Visit>
     constexpr bool mmap{::uwvm2::object::memory::linear::native_memory_t::can_mmap};
     if constexpr(!mmap)
     {
-        if(mmap_reservation_pool_specified || full || pool != default_mmap_reservation_pool_bytes || mmap_reservation_participants)
+        if(mmap_reservation_pool_specified || full || pool != default_mmap_reservation_pool_bytes || mmap_reservation_participants ||
+           !::uwvm2::uwvm::wasm::storage::module_policy::memory_reservations.empty())
         {
             ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] initializer: mmap reservation settings require the mmap backend.");
             return false;
@@ -121,8 +130,17 @@ template <typename Visit>
         restore_generation_budget(state.remaining, result.live_predecessor) : state.remaining};
     reservation::census census{budget};
     auto const collect = [&](auto const& name, auto const& memories, configured_runtime_memory_limits_t const* config,
-                             auto const& owner_pages)
+                             auto const& owner_pages, ::std::size_t imported_memories_count = 0uz,
+                             ::std::uint_least64_t const* module_default_reservation = nullptr)
     {
+        if constexpr(!mmap)
+        {
+            if(module_default_reservation != nullptr)
+            {
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] initializer: mmap reservation settings require the mmap backend.");
+                return false;
+            }
+        }
         if(config)
         {
             for(auto const& [index, value]: config->local_defined_mmap_reservations)
@@ -141,7 +159,7 @@ template <typename Visit>
             for(::std::size_t i{}; i != memories.size(); ++i)
             {
                 auto const& type{memories.index_unchecked(i)};
-                auto const* manual{local_mmap_data_cap(config, i)};
+                auto const* manual{local_mmap_data_cap(config, i, name, imported_memories_count + i, module_default_reservation)};
                 auto const* pages{owner_pages(i)};
                 auto const range{mmap_owner_range(type, pages, manual, result)};
                 if(!range)
@@ -246,6 +264,16 @@ template <initialization_purpose Purpose>
             return false;
         }
     }
+    for(auto const& [name, reservations] : ::uwvm2::uwvm::wasm::storage::module_policy::memory_reservations)
+    {
+        if(reservations.empty()) { continue; }
+        auto const it{declarations.find(::uwvm2::utils::container::u8string_view{name.data(), name.size()})};
+        if(it == declarations.end() || (it->second.type != kind::exec_wasm && it->second.type != kind::preloaded_wasm))
+        {
+            ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] initializer: unknown local mmap reservation module: ", name);
+            return false;
+        }
+    }
     return plan_mmap_reservations([&](auto const& collect)
     {
         for(auto const& [name, definition]: declarations)
@@ -257,21 +285,27 @@ template <initialization_purpose Purpose>
             auto const& modules{world.modules()};
             auto const it{modules.find(name)};
             if(it == modules.end() || it->second.local_defined_memory_vec_storage.size() != memories.size()) { return false; }
+            auto const* module_default_res{file->wasm_parameter.memory_reservation_bytes ?
+                ::std::addressof(*file->wasm_parameter.memory_reservation_bytes) : nullptr};
             if(!collect(name, memories, world.find_memory_limit(name), [&](::std::size_t i) noexcept
-                { return ::std::addressof(it->second.local_defined_memory_vec_storage.index_unchecked(i).effective_limits); })) { return false; }
+                { return ::std::addressof(it->second.local_defined_memory_vec_storage.index_unchecked(i).effective_limits); },
+                it->second.imported_memory_vec_storage.size(), module_default_res)) { return false; }
         }
         return true;
     }, result);
 }
 
 inline constexpr void configure_mmap_owner(auto& owner, configured_runtime_memory_limits_t const* config,
-                                           ::std::size_t index, mmap_reservation_plan const& plan) noexcept
+                                           ::std::size_t index, mmap_reservation_plan const& plan,
+                                           ::uwvm2::utils::container::u8string_view module_name = {},
+                                           ::std::size_t memory_index = (::std::numeric_limits<::std::size_t>::max)(),
+                                           ::std::uint_least64_t const* module_default_reservation = nullptr) noexcept
 {
     auto& memory{owner.memory};
     if constexpr(::std::remove_cvref_t<decltype(memory)>::can_mmap)
     {
         auto const& type{*owner.memory_type_ptr};
-        auto const* manual{local_mmap_data_cap(config, index)};
+        auto const* manual{local_mmap_data_cap(config, index, module_name, memory_index, module_default_reservation)};
         auto const range{mmap_owner_range(type, ::std::addressof(owner.effective_limits), manual, plan)};
         if(manual && *manual > range.maximum_data)
         {

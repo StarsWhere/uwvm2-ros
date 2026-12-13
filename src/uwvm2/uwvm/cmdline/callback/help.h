@@ -269,6 +269,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
             output_category_hint(u8"<debug>", u8"debug");
             output_category_hint(u8"<update>", u8"update");
             output_category_hint(u8"<wasm>", u8"wasm");
+            output_category_hint(u8"<policy>", u8"policy");
             output_category_hint(u8"<secure>", u8"secure");
             output_category_hint(u8"<runtime>", u8"runtime");
             output_category_hint(u8"<wasithread>", u8"wasithread");
@@ -386,6 +387,57 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
             help_output_singal_cate(u8log_output_ul, ::uwvm2::utils::cmdline::categorization::wasm);
             // help_output_singal_cate comes with UWVM_COLOR_U8_RST_ALL
             ::fast_io::io::perrln(u8log_output_ul);
+        }
+        else if(currp1_str == u8"policy")
+        {
+            ::fast_io::io::perr(
+                u8log_output_ul,
+                ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL_AND_SET_WHITE),
+                u8"Module Policy Scopes & Precedence:\n",
+                ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL),
+                u8"  built-in defaults -> --wasm-policy-global -> --wasm-policy-group (+ --wasm-policy-group-add-module) -> --wasm-policy-single -> --wasm-policy-memory / --wasm-policy-memory-backend\n"
+                u8"  --wasm-policy-global-add-module <module> pins a module exclusively to global scope (conflicts with group and single).\n\n"
+                u8"Parser Keys (parser.*):\n"
+                u8"  parser.baseline                        mvp | wasm1p1 | wasm2 | wasm3\n"
+                u8"  parser.<feature>                       on | off  (multi-value, reference-types, table-instructions, multiple-tables,\n"
+                u8"                                                   bulk-memory, sign-extension, nontrapping-float-to-int, simd,\n"
+                u8"                                                   extended-const, table-initializer, relaxed-simd, multi-memory,\n"
+                u8"                                                   threads, tail-call, memory64, custom-page-sizes, table64,\n"
+                u8"                                                   function-references, gc, exceptions, adm, memtag)\n"
+                u8"  parser.limit.<quota>                   non-negative size_t ('-' and '_' interchangeable):\n"
+                u8"                                         input-bytes, type-metadata-bytes, function-body-bytes, module-code-bytes,\n"
+                u8"                                         section_storage_bytes, custom_sections, codesec_codes, code_locals,\n"
+                u8"                                         const_expr_opcodes, datacountsec_count, datasec_entries, tagsec_count,\n"
+                u8"                                         elemsec_expr, elemsec_funcidx, elemsec_elems, exportsec_exports,\n"
+                u8"                                         globalsec_globals, importsec_imports, memorysec_memories, tablesec_tables,\n"
+                u8"                                         typesec_types, custom_name_funcnames, custom_name_codelocal_funcs,\n"
+                u8"                                         custom_name_codelocal_name_per_funcs, custom_name_local_names, custom_name_diagnostics\n\n"
+                u8"Initializer Keys (init.*):\n"
+                u8"  init.imported-<field>                  functions | tables | memories | globals | tags  (<count:size_t>)\n"
+                u8"  init.local-defined-<field>             functions | codes | tables | memories | globals | tags | elements | datas (<count:size_t>)\n"
+                u8"  init.element-expressions               <count:size_t>\n"
+                u8"  init.allocation-bytes                  <bytes:size_t> (per local memory/table, <= ptrdiff_t max)\n\n"
+                u8"Runtime Module Keys (runtime.*):\n"
+                u8"  runtime.llvm.policy                    default | debug | fast-compile | balanced | max\n"
+                u8"  runtime.llvm.full-policy               auto | debug | legacy-light | pb-o1 | pb-o2 | pb-o3\n"
+                u8"  runtime.llvm.cache                     on | off\n"
+                u8"  runtime.compile-threads                default | aggressive | max-<K> | <count:ssize_t>\n"
+                u8"  runtime.scheduling-policy              func_count:<N> | code_size:<bytes> ('-' and '_' interchangeable, > 0)\n"
+                u8"  runtime.interpreter.loop-unwind        on | off\n"
+                u8"  runtime.interpreter.loop-unwind-max-size <bytes:size_t>\n"
+                u8"  runtime.interpreter.opcode-combine     disable | soft | heavy | extra\n"
+                u8"  runtime.interpreter.delay-local        on | off\n"
+                u8"  runtime.interpreter.instruction-reorder on | off\n"
+                u8"  runtime.memory-pages                   <min>[:<max>] (size_t Wasm pages, max >= min)\n"
+                u8"  runtime.memory-reservation-bytes       <bytes:u64> (> 0, <= host mmap hard limit)\n"
+                u8"  runtime.memtag                         checked | unchecked | no\n"
+                u8"  runtime.memtag-backend                 auto | software | arm-mte | x86-mtt\n\n"
+                u8"Per-Memory Keys (--wasm-policy-memory <module> <memory-index> <key> <value>):\n"
+                u8"  (<memory-index> covers Wasm index space: imports 0..M_imp-1, then local definitions M_imp..)\n"
+                u8"  runtime.memtag                         checked | unchecked | no (any WasmMTE memory; resolved owner must agree on 'no')\n"
+                u8"  runtime.memtag-backend                 auto | software | arm-mte | x86-mtt (locally defined WasmMTE memory)\n"
+                u8"  runtime.memory-pages                   <min>[:<max>] (locally defined memory)\n"
+                u8"  runtime.memory-reservation-bytes       <bytes:u64> (locally defined memory)\n\n");
         }
         else if(currp1_str == u8"runtime")
         {
