@@ -1,6 +1,5 @@
 # Preserve the verified release-source bytes on Windows/autocrlf checkouts.
 third-parties/llvm/** -text
-third-parties/llvm-runtimes/upstream/** text=auto eol=lf
 releases/* -text
 
 # Unified diffs retain a context marker on otherwise blank source lines.
@@ -8,3 +7,5 @@ third-parties/llvm-runtimes/*.patch -text whitespace=-blank-at-eol,-blank-at-eof
 
 # This upstream header uses CRLF. Keep checking spaces before the terminator.
 third-parties/fast_io/include/fast_io_legacy_impl/c/impl.h -text whitespace=trailing-space,space-before-tab,cr-at-eol
+
+third-parties/llvm-runtimes/upstream/** text=auto eol=lf
