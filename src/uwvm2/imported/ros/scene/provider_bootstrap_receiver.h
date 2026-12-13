@@ -97,7 +97,7 @@ namespace uwvm2::imported::ros::scene::provider_bootstrap
         retained lifetime{static_cast<int>(::syscall(SYS_pidfd_open,static_cast<::pid_t>(provisioner.pid),0))};
         if(lifetime.fd<0)return receive_status::denied;
         auto live=[&]() noexcept{::pollfd p{lifetime.fd,POLLIN,0};return ::poll(&p,1,0)==0;};
-        constexpr std::string_view ready="WROS-READY",delivered="WROS-FDS";
+        constexpr std::string_view ready="WROS-READY",delivered="WROS-FDS",confirmed="WROS-FD2",ack="WROS-ACK";
         bool sent{};
         for(;;)
         {
@@ -147,11 +147,29 @@ namespace uwvm2::imported::ros::scene::provider_bootstrap
                         else bad=true;
                     }
                     record value;
-                    if(bad||identities!=1||rights!=1||count!=4||n!=static_cast<ssize_t>(delivered.size())||
-                       !std::equal(delivered.begin(),delivered.end(),bytes.begin())||!live()||
+                    bool confirmation=n==static_cast<ssize_t>(confirmed.size())&&std::equal(confirmed.begin(),confirmed.end(),bytes.begin());
+                    bool legacy=n==static_cast<ssize_t>(delivered.size())&&std::equal(delivered.begin(),delivered.end(),bytes.begin());
+                    if(bad||identities!=1||rights!=1||count!=4||(!confirmation&&!legacy)||!live()||
                        !load(candidate.manifest(),candidate.carrier(),candidate.identity(),candidate.clock(),value))return receive_status::denied;
                     now=monotonic();if(!now)return receive_status::unavailable;
                     if(now>=until)return receive_status::expired;
+                    // The simulation supervisor requests a post-validation acknowledgement.
+                    // It proves this pinned peer accepted the bootstrap, not a TLS handshake.
+                    if(confirmation)
+                    {
+                        for(;;)
+                        {
+                            auto written=::send(endpoint.fd,ack.data(),ack.size(),MSG_DONTWAIT|MSG_NOSIGNAL);
+                            if(written==static_cast<ssize_t>(ack.size()))break;
+                            if(written>=0||(errno!=EAGAIN&&errno!=EINTR))return receive_status::denied;
+                            now=monotonic();if(!now)return receive_status::unavailable;
+                            if(now>=until)return receive_status::expired;
+                            if(!live())return receive_status::denied;
+                            ::pollfd waiters[2]{{lifetime.fd,POLLIN,0},{endpoint.fd,POLLOUT,0}};
+                            auto result=::poll(waiters,2,static_cast<int>(std::min<std::uint64_t>((until-now+999999)/1000000,5)));
+                            if(result<0&&errno!=EINTR)return receive_status::unavailable;
+                        }
+                    }
                     output.values_.swap(candidate.values_);configuration=value;return receive_status::success;
                 }
                 if(errno!=EAGAIN&&errno!=EINTR)return receive_status::denied;

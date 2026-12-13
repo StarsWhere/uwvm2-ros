@@ -61,7 +61,7 @@ static void check(std::string_view mode)
   if(mode=="invalid-pid")expected.pid=0;
   auto timeout=mode=="zero-timeout"?0:mode=="large-timeout"?UINT64_C(5000000001):mode=="timeout"?UINT64_C(10000000):UINT64_C(2000000000);
   auto result=p::receive(channel.value,expected,timeout,objects,record);
-  if(mode=="success")
+  if(mode=="success"||mode=="confirmed")
   {
    assert(result==p::receive_status::success&&!objects.empty()&&record.local.pid==static_cast<std::uint64_t>(::getpid()));
    for(int value:{objects.carrier(),objects.identity(),objects.clock(),objects.manifest()})assert(::fcntl(value,F_GETFD)&FD_CLOEXEC);
@@ -83,19 +83,25 @@ static void check(std::string_view mode)
   else
   {
    int application[2];pair(application);fd a{application[0]},b{application[1]};
-   std::array<std::uint8_t,64> identity{};fd key{sealed(identity)},clock{::open("/proc/self/ns/time",O_RDONLY|O_CLOEXEC)};
+   int clockfd=::open("/proc/self/ns/time",O_RDONLY|O_CLOEXEC);
+#if defined(WROS_TEST_ALTERNATE_CLOCK_OBJECT)
+   // This parser test only needs a stable inode; full-kernel tests require the real time namespace.
+   if(clockfd<0)clockfd=::open("/proc/self/ns/pid",O_RDONLY|O_CLOEXEC);
+#endif
+   std::array<std::uint8_t,64> identity{};fd key{sealed(identity)},clock{clockfd};
    struct stat channel{},time{};assert(!::fstat(a.value,&channel)&&!::fstat(clock.value,&time));
    std::array<std::uint8_t,256> data{};s::wire::writer out{data};
    for(auto word:std::array<std::uint64_t,32>{p::magic,256,1,1,static_cast<std::uint64_t>(child),::getuid(),::getgid(),
        static_cast<std::uint64_t>(parent),::getuid(),::getgid(),1,0,2,0,3,0,4,0,5,0,1,2,3,4,32,32,1000,
        mode=="expired-record"?1:now()+UINT64_C(2000000000),channel.st_dev,channel.st_ino,time.st_dev,time.st_ino})out.u64(word);
-   if(mode=="malformed-record")data[0]^=0x80;
+   if(mode=="malformed-record"||mode=="confirmed-malformed")data[0]^=0x80;
    fd record{sealed(data,mode!="unsealed-record")};
    std::array<int,253> files;files.fill(key.value);files[0]=a.value;files[1]=key.value;files[2]=clock.value;files[3]=record.value;
    if(mode=="substituted-carrier")files[0]=b.value;
    if(mode=="substituted-clock")files[2]=key.value;
    auto size=mode=="extra-descriptors"?253:mode=="missing-descriptors"?3:4;
-   auto label=mode=="bad-label"?"BAD-TAGS":mode=="oversized-packet"?"WROS-FDSXXXXXXXXXXXXXXXXXXXXXXXX":"WROS-FDS";
+   auto label=mode=="bad-label"?"BAD-TAGS":mode=="oversized-packet"?"WROS-FDSXXXXXXXXXXXXXXXXXXXXXXXX":
+       mode=="confirmed"||mode=="confirmed-malformed"?"WROS-FD2":"WROS-FDS";
    if(mode=="wrong-sender")
    {
     auto sender=::fork();assert(sender>=0);
@@ -103,6 +109,13 @@ static void check(std::string_view mode)
     int status{};assert(::waitpid(sender,&status,0)==sender&&status==0);
    }
    else send(courier.value,std::span{files}.first(size),label);
+   if(mode=="confirmed"||mode=="confirmed-malformed")
+   {
+    pollfd wait{courier.value,POLLIN,0};assert(::poll(&wait,1,2000)>0);
+    std::array<char,16> reply{};auto n=::recv(courier.value,reply.data(),reply.size(),0);
+    if(mode=="confirmed")assert(n==8&&std::string_view(reply.data(),8)=="WROS-ACK");
+    else assert(n<=0||std::string_view(reply.data(),static_cast<std::size_t>(n))!="WROS-ACK");
+   }
   }
  }
  int status{};assert(::waitpid(child,&status,0)==child&&status==0);std::printf("CASE %.*s PASS\n",static_cast<int>(mode.size()),mode.data());
@@ -110,7 +123,7 @@ static void check(std::string_view mode)
 int main()
 {
  ::alarm(30);
- for(auto mode:{"success","wrong-credentials","wrong-sender","extra-descriptors","missing-descriptors","unsealed-record",
+ for(auto mode:{"success","confirmed","confirmed-malformed","wrong-credentials","wrong-sender","extra-descriptors","missing-descriptors","unsealed-record",
      "malformed-record","substituted-carrier","substituted-clock","expired-record","bad-label","oversized-packet",
      "timeout","closed-courier","no-credentials","stream","zero-timeout","large-timeout","invalid-pid"})check(mode);
 }
