@@ -80,8 +80,9 @@ class OperationDesign(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    if Path('/proc/self/cgroup').read_text().strip() != '0::/' + str(check.GROUP.relative_to('/sys/fs/cgroup')):
+    group = check.active_64gib_cgroup()
+    if Path('/proc/self/cgroup').read_text().strip() != '0::/' + str(group.relative_to('/sys/fs/cgroup')):
         raise SystemExit('must use existing 64 GiB cgroup')
-    if (check.GROUP/'memory.max').read_text().strip() != '68719476736' or (check.GROUP/'memory.swap.max').read_text().strip() != '0':
+    if (group/'memory.max').read_text().strip() != '68719476736' or (group/'memory.swap.max').read_text().strip() != '0':
         raise SystemExit('test gate changed')
     unittest.main()
