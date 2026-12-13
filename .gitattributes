@@ -1,5 +1,6 @@
 # Preserve the verified release-source bytes on Windows/autocrlf checkouts.
 third-parties/llvm/** -text
+third-parties/llvm-runtimes/upstream/** text=auto eol=lf
 releases/* -text
 
 # Unified diffs retain a context marker on otherwise blank source lines.
