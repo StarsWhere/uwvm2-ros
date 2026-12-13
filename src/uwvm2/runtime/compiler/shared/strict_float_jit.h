@@ -7,8 +7,13 @@
 #include <uwvm2/utils/container/standard.h>
 
 #include "strict_float_bits.h"
+#include <atomic>
+#include <cstdint>
 #include <exception>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Intrinsics.h>
@@ -18,13 +23,71 @@
 
 namespace uwvm2::runtime::compiler::shared::strict_float_jit
 {
+    struct dynamic_symbol_observer
+    {
+        ::std::mutex mutex{};
+        ::std::unordered_map<::std::string, ::std::uintptr_t> entries{};
+        bool conflict{};
+
+        inline void record(::llvm::StringRef name, ::std::uintptr_t address) noexcept
+        {
+            if(name.empty() || address == 0u)
+            {
+                ::std::lock_guard<::std::mutex> lock{mutex};
+                conflict = true;
+                return;
+            }
+            ::std::lock_guard<::std::mutex> lock{mutex};
+            auto [it, inserted] = entries.try_emplace(::std::string{name.data(), name.size()}, address);
+            if(!inserted && it->second != address) { conflict = true; }
+        }
+
+        inline void mark_conflict() noexcept
+        {
+            ::std::lock_guard<::std::mutex> lock{mutex};
+            conflict = true;
+        }
+    };
+
+    inline ::std::atomic<dynamic_symbol_observer*> active_dynamic_symbol_observer{};
+
+    struct dynamic_symbol_observer_scope
+    {
+        dynamic_symbol_observer* previous{};
+        explicit dynamic_symbol_observer_scope(dynamic_symbol_observer* next) noexcept
+            : previous{active_dynamic_symbol_observer.exchange(next, ::std::memory_order_acq_rel)} {}
+        dynamic_symbol_observer_scope(dynamic_symbol_observer_scope const&) = delete;
+        dynamic_symbol_observer_scope& operator=(dynamic_symbol_observer_scope const&) = delete;
+        ~dynamic_symbol_observer_scope() { active_dynamic_symbol_observer.store(previous, ::std::memory_order_release); }
+    };
+
+    inline void record_dynamic_symbol(::llvm::StringRef name, void const* address) noexcept
+    {
+        if(auto* const obs{active_dynamic_symbol_observer.load(::std::memory_order_acquire)}; obs != nullptr) [[unlikely]]
+        {
+            obs->record(name, reinterpret_cast<::std::uintptr_t>(address));
+        }
+    }
+
+    inline void record_unrelocatable_symbol() noexcept
+    {
+        if(auto* const obs{active_dynamic_symbol_observer.load(::std::memory_order_acquire)}; obs != nullptr) [[unlikely]]
+        {
+            obs->mark_conflict();
+        }
+    }
+
     // This bridge is part of the generated-object ABI. Cache hits must rebind its
     // symbol in the current process, just like new objects; persisting a native
     // function address or reusing an older FP-return object is not compatible.
     inline constexpr char symbol_name[]{"uwvm_strict_float_bits_v1"};
     inline void register_symbols(bool enabled = needs_lowering) noexcept
     {
-        if(enabled) { ::llvm::sys::DynamicLibrary::AddSymbol(symbol_name, reinterpret_cast<void*>(&bridge)); }
+        if(enabled)
+        {
+            ::llvm::sys::DynamicLibrary::AddSymbol(symbol_name, reinterpret_cast<void*>(&bridge));
+            record_dynamic_symbol(symbol_name, reinterpret_cast<void*>(&bridge));
+        }
     }
 
     // Software-only i386 has no libgcc comparison helpers in a normal hard-float

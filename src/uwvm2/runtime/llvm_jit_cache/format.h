@@ -273,6 +273,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
 
         inline constexpr void append_bytes(::uwvm2::utils::container::vector<::std::byte>& out, ::std::byte const* first, ::std::byte const* last) noexcept
         {
+            if(first == last) { return; }
+            if !consteval
+            {
+                auto const count{static_cast<::std::size_t>(last - first)};
+                auto const old_size{out.size()};
+                out.resize(old_size + count);
+                ::std::memcpy(out.data() + old_size, first, count);
+                return;
+            }
             for(; first != last; ++first) { out.push_back(*first); }
         }
 

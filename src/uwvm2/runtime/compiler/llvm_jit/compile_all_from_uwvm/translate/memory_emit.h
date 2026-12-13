@@ -630,7 +630,7 @@ template<typename MaskedAddress>
     auto const* local{state.local_func_storage_ptr};
     // On 32-bit hosts, bound IR block expansion aggressively to preserve LLVM
     // address space; on 64-bit hosts, keep medium shared loops inline.
-    constexpr ::std::size_t inline_body_limit{sizeof(::std::uintptr_t) == 4u ? (8uz << 10u) : (128uz << 10u)};
+    constexpr ::std::size_t inline_body_limit{sizeof(::std::uintptr_t) == 4u ? (8uz << 10u) : (32uz << 10u)};
     return !state.emit_debug_safe_points && state.checkpoint_plan == nullptr && local != nullptr &&
            local->code_begin != nullptr && local->code_end != nullptr &&
            static_cast<::std::size_t>(local->code_end - local->code_begin) > inline_body_limit;
@@ -886,6 +886,10 @@ template<typename MaskedAddress>
                     {
                         auto const known{::llvm::computeKnownBits(effective, b.GetInsertBlock()->getModule()->getDataLayout())};
                         needs_two = (known.getMaxValue().getZExtValue() & (granule - 1u)) + access_size > granule;
+                    }
+                    else
+                    {
+                        needs_two = details::llvm_jit_phi_opaque_max_low_granule_offset(effective) + access_size > granule;
                     }
                 }
                 auto const tstart{shadow.tag_start_bit() ? shadow.tag_start_bit() :
@@ -1417,6 +1421,10 @@ enum class llvm_jit_shared_memtag_effect : unsigned char { data_access, load_tag
             {
                 auto const known{::llvm::computeKnownBits(offset, origin->getModule()->getDataLayout())};
                 needs_second = (known.getMaxValue().getZExtValue() & (granule - 1u)) + bytes > granule;
+            }
+            else
+            {
+                needs_second = details::llvm_jit_phi_opaque_max_low_granule_offset(offset) + bytes > granule;
             }
         }
         if(reader)

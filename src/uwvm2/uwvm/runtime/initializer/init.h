@@ -1524,14 +1524,24 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
 
         [[nodiscard]] inline constexpr auto resolve_configured_local_defined_memory_limit(configured_runtime_memory_limits_t const* override_limits,
                                                                                           ::std::size_t local_memory_index,
-                                                                                          ::std::optional<runtime_memory_limits_t> const& module_pages = {}) noexcept
+                                                                                          ::std::optional<runtime_memory_limits_t> const& module_pages = {},
+                                                                                          ::uwvm2::utils::container::u8string_view module_name = {},
+                                                                                          ::std::size_t module_memory_index = (::std::numeric_limits<::std::size_t>::max)()) noexcept
             -> resolved_configured_local_defined_memory_limit_t
         {
             if(override_limits)
             {
-                auto const* pages{::uwvm2::uwvm::wasm::storage::find_configured_local_defined_memory_limit(*override_limits, local_memory_index)};
-                if(pages) { return {pages, pages == ::std::addressof(override_limits->all_limits)}; }
+                auto const it{override_limits->local_defined_memory_limits.find(local_memory_index)};
+                if(it != override_limits->local_defined_memory_limits.cend()) [[likely]]
+                { return {::std::addressof(it->second), false}; }
             }
+            if(module_memory_index != (::std::numeric_limits<::std::size_t>::max)())
+            {
+                if(auto const* mem_pages{::uwvm2::uwvm::wasm::storage::module_policy::resolve_memory_pages(module_name, module_memory_index)})
+                { return {mem_pages, false}; }
+            }
+            if(override_limits && override_limits->apply_to_all_memories) [[likely]]
+            { return {::std::addressof(override_limits->all_limits), true}; }
             return {module_pages ? ::std::addressof(*module_pages) : nullptr, true};
         }
 
@@ -5903,10 +5913,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 if(reservation_plan == nullptr)
                 {
                     auto const* config{world.find_memory_limit(world.current_module())};
+                    auto const imported_mem_count{importsec.importdesc.index_unchecked(importdesc_memory_index).size()};
+                    auto const* module_default_res{out.memory_reservation_bytes ?
+                        ::std::addressof(*out.memory_reservation_bytes) : nullptr};
                     auto const visit = [&](auto const& collect)
                     {
                         return collect(world.current_module(), memorysec.memories, config, [&](::std::size_t index) noexcept
-                        { return resolve_configured_local_defined_memory_limit(config, index, module_pages).limits; });
+                        {
+                            return resolve_configured_local_defined_memory_limit(
+                                config, index, module_pages, world.current_module(), imported_mem_count + index).limits;
+                        }, imported_mem_count, module_default_res);
                     };
                     if(!plan_mmap_reservations(visit, single_module_plan)) { exit_invalid_runtime_configuration(); }
                     reservation_plan = ::std::addressof(single_module_plan);
@@ -6903,7 +6919,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 ::std::size_t memory_idx{};
                 for(auto const& memory_type: memorysec.memories)
                 {
-                    auto const local_defined_memory_limit_override{resolve_configured_local_defined_memory_limit(module_memory_limit_override, memory_idx, module_pages)};
+                    auto const module_mem_idx{out.imported_memory_vec_storage.size() + memory_idx};
+                    auto const local_defined_memory_limit_override{resolve_configured_local_defined_memory_limit(
+                        module_memory_limit_override, memory_idx, module_pages, world.current_module(), module_mem_idx)};
                     // A private reconstruction inherits the accepted parent owner, including indexed overrides.
                     auto const* source_record{source_owners ?
                         ::std::addressof(source_owners->local_defined_memory_vec_storage.index_unchecked(memory_idx)) : nullptr};
@@ -6952,7 +6970,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                         rec.skip_tag_checks = source_record ? source_record->skip_tag_checks :
                             (!rec.maintain_tags || rec.requested_mode != mt::runtime_tag_mode::checked);
                         rec.backend = source_record ? source_record->backend :
-                            policy::resolve_backend(world.current_module(), memory_idx, out.memory_policy.backend);
+                            policy::resolve_owner_backend(world.current_module(), memory_idx, module_mem_idx, out.memory_policy.backend);
                     }
 
                     auto const runtime_page_size_bytes{linear_memory_page_size_bytes_from_log2(rec.memory.custom_page_size_log2)};
@@ -6973,7 +6991,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     { world.prepare_memory(rec,memory_idx); }
                     else if(!reservation_plan->defer_owner_mapping)
                     {
-                        configure_mmap_owner(rec, module_memory_limit_override, memory_idx, *reservation_plan);
+                        configure_mmap_owner(rec, module_memory_limit_override, memory_idx, *reservation_plan,
+                            world.current_module(), module_mem_idx,
+                            out.memory_reservation_bytes ? ::std::addressof(*out.memory_reservation_bytes) : nullptr);
                         if constexpr(Purpose == initialization_purpose::ordinary)
                         {
                             initialize_native_memory(rec.memory, rec.effective_limits, out.imported_memory_vec_storage.size() + memory_idx,
@@ -8535,6 +8555,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                     { wsea_require_import_capabilities(world, wf.wasm_module_storage.wasm_binfmt_ver1_storage, wf.authorized_capabilities()); }
                     out.memory_policy = wf.wasm_parameter.memory_policy;
                     out.translation = wf.wasm_parameter.translation;
+                    out.memory_reservation_bytes = wf.wasm_parameter.memory_reservation_bytes;
                     initialize_from_binfmt_ver1_module_storage_in_context(world, wf.wasm_module_storage.wasm_binfmt_ver1_storage,
                         wf.wasm_parameter.binfmt1_para, out, reservation_plan, wf.wasm_parameter.initializer_limits, wf.wasm_parameter.memory_pages, source_owners);
                     break;

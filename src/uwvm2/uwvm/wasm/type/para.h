@@ -83,6 +83,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::type
         bool resolve_module_policy{};
         // Resolved module default for each locally defined memory. Indexed overrides belong to the owner.
         ::std::optional<module_memory_limit_t> memory_pages{};
+        // Resolved module/group/global default mmap data reservation in bytes for locally defined memories.
+        ::std::optional<::std::uint_least64_t> memory_reservation_bytes{};
         static_assert(::std::is_trivially_copyable_v<decltype(binfmt1_para)> && ::std::is_trivially_destructible_v<decltype(binfmt1_para)>);
     };
 

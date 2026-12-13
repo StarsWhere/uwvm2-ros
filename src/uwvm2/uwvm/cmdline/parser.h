@@ -397,6 +397,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
         }
 #endif
 
+        // Apply side-effect-free log-color toggles before early policy/limit validation
+        // so early diagnostics respect `--log-color` in either option order.
+        for(auto current{pr.begin() + 1u}; current != end_pos; ++current)
+        {
+            if(current->para != ::std::addressof(params::log_color)) { continue; }
+            if(current->para->handle(pr.begin(), current, end_pos) != ::uwvm2::utils::cmdline::parameter_return_type::def)
+            { return parsing_return_val::returnm1; }
+        }
+
         // Final host policy applies to all explicit preloads, in either CLI order.
         // end_pos excludes --run and the guest argument tail.
         auto before_preload = [](auto const* parameter) constexpr noexcept
@@ -544,9 +553,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline
             {
                 auto const cp{curr_pr->para};
 
-                if(cp == nullptr || before_preload(cp))
+                if(cp == nullptr || before_preload(cp) || cp == ::std::addressof(params::log_color))
                 {
-                    // nonparametric
+                    // nonparametric or already handled
                     continue;
                 }
 

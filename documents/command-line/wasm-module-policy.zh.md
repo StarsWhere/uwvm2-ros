@@ -2,7 +2,7 @@
 
 [English](wasm-module-policy.md)
 
-在 `--run` 前指定宿主选项。主模块和预加载模块在解析声明前应用全局默认值，再应用所属组或单模块的覆盖设置。验证、初始化和重新编译都使用该模块已解析的配置。
+在 `--run` 前指定宿主选项（可运行 `--help policy` 查看命令行速查）。模块级键按“内置默认值 → 全局（`global`）→ 组（`group`）→ 单模块（`single`）”逐层覆盖；`--wasm-policy-global-add-module` 将模块显式绑定到全局作用域，不可再同时加入组或配置单模块设置。`--wasm-policy-memory` 针对指定 Wasm 内存索引覆盖该内存的运行时策略。主模块和预加载模块在解析声明前完成策略求解，参数在命令行中的顺序不影响结果。验证、初始化和重新编译均使用模块最终解析得到的配置。
 
 | 命令 | 参数 |
 | --- | --- |
@@ -11,18 +11,18 @@
 | `--wasm-policy-group` | `组 键 值` |
 | `--wasm-policy-group-add-module` | `组 模块` |
 | `--wasm-policy-single` | `模块 键 值` |
+| `--wasm-policy-memory` | `模块 内存索引 键 值` |
 | `--wasm-policy-memory-backend` | `模块 本地定义索引 后端` |
-| `--wasm-policy-memory` | `模块 内存索引 runtime.memtag 模式` |
 
-模块名使用最终注册名，优先取启动时显式指定的主模块或预加载别名，再取 Wasm 名称节，最后使用传入的文件名。每组须有设置且至少有一个已加载成员。一个模块可显式绑定到全局作用域、一个组或单模块作用域。未知模块、空组、重复绑定和同一层的重复键会报错。
+模块名和组名须为合法 UTF-8 文本，模块名采用最终注册名（优先取启动时显式指定的主模块或预加载别名，其次取 Wasm 名称节，最后回退为传入文件名）。每组须至少有一项设置和至少一个已加载成员。每个模块最多加入一个组，且不可与 `--wasm-policy-global-add-module` 混用。未知模块、空组、非法 UTF-8 名称、重复绑定和同一作用域内的重复键均会报错。
 
 ## 解析器
 
 `parser.baseline` 支持 `mvp`、`wasm1p1`、`wasm2`、`wasm3`。产品默认启用 Core 3.0、threads、WasmADM 和 WasmMTE，自定义页大小默认关闭。基线提供 Core 特性和线程的默认值，显式特性设置优先于基线。
 
-`parser.特性 on|off` 的特性名包括 `adm`、`memtag`、`custom-page-sizes`、`multi-value`、`reference-types`、`table-instructions`、`multiple-tables`、`bulk-memory`、`sign-extension`、`nontrapping-float-to-int`、`simd`、`extended-const`、`table-initializer`、`relaxed-simd`、`multi-memory`、`threads`、`tail-call`、`memory64`、`table64`、`function-references`、`gc`、`exceptions`。MTE 内存必须声明 ADM，且至少忽略四位。其声明、指令和全局元数据均要求同时开启 ADM 与 MTE。
+`parser.特性 on|off` 的特性名包括 `adm`、`memtag`、`custom-page-sizes`、`multi-value`、`reference-types`、`table-instructions`、`multiple-tables`、`bulk-memory`、`sign-extension`、`nontrapping-float-to-int`（同时兼容别名 `NonTrapping-float-to-int`）、`simd`、`extended-const`、`table-initializer`、`relaxed-simd`、`multi-memory`、`threads`、`tail-call`、`memory64`、`table64`、`function-references`、`gc`、`exceptions`。MTE 内存必须声明 ADM，且至少忽略四位。其声明、指令和全局元数据均要求同时开启 ADM 与 MTE。
 
-`parser.limit.类型` 接受宿主 `size_t` 可表示的非负十进制计数。
+`parser.limit.类型` 接受宿主 `size_t` 可表示的非负十进制计数（`类型` 名中的 `-` 与 `_` 等价）。
 
 | 类型 | 计数对象 |
 | --- | --- |
@@ -60,14 +60,18 @@ DEV 函数替换、签名更新和检查点恢复按每个模块最终生效的�
 | `init.local-defined-字段` | 非负十进制计数，字段为 `functions`、`codes`、`tables`、`memories`、`globals`、`tags`、`elements`、`datas`。 |
 | `init.element-expressions` | 一个模块所有元素段中的表达式项总数。进程默认上限为 1,048,576；索引形式使用解析器已持有的存储。 |
 | `init.allocation-bytes` | 每个本地定义的内存或表允许申请的初始字节数，受进程 `initializer allocation-bytes` 上限约束。定义模块的策略也适用于恢复时重建的长度。 |
-| `runtime.memory-pages` | `MIN` 或 `MIN:MAX`，单位为该内存定义的 Wasm 页。页数为宿主 `size_t` 可表示的非负十进制整数，且 `MAX >= MIN`。 |
-| `runtime.memtag` | `checked` 启用标签比较，`unchecked` 保留标签存储和显式标签操作，`no` 关闭标签存储和比较。默认为 `checked`。 |
-| `runtime.memtag-backend` | `auto`（默认）、`software`、`arm-mte`、`x86-mtt`，用于该模块定义的带标签内存。 |
+| `runtime.memory-pages` | `MIN` 或 `MIN:MAX`，单位为该内存定义的 Wasm 页（支持模块作用域及 `--wasm-policy-memory`）。页数为宿主 `size_t` 可表示的非负十进制整数，且 `MAX >= MIN`。 |
+| `runtime.memory-reservation-bytes` | 宿主 `uint_least64_t` 可表示的非负十进制字节配额，用于本地线性内存的虚拟地址预留（支持模块作用域及 `--wasm-policy-memory`）。同一本地内存不得与 `--runtime-memory-reservation memory` 冲突重复指定。 |
+| `runtime.memtag` | `checked`（默认）维护并检查标签。`unchecked` 维护标签，跳过本模块的访存标签比较。`no` 针对该模块或通过 `--wasm-policy-memory` 指定的已求解线性内存停用标签操作与存储，保留 ADM、边界检查与清零；共享同一已求解线性内存的链接模块在是否停用标签（`no`）与启用（`checked`/`unchecked`）之间必须一致。 |
+| `runtime.memtag-backend` | `auto`（默认）、`software`、`arm-mte`、`x86-mtt`，用于该模块定义的带标签内存（支持模块作用域及 `--wasm-policy-memory`）。 |
+| `runtime.compile-threads` | `default`、`aggressive`、`max-<K>`（`K >= 0`）或有符号 `ssize_t` 整数（支持负偏移量，如 `-1` 表示宿主并发度减 1，最小夹紧为 1），设置模块运行时编译线程策略。 |
+| `runtime.scheduling-policy` | `func_count:<N>` 或 `code_size:<BYTES>`（正 `size_t`；前缀中的 `-` 与 `_` 等价，如 `func-count` / `code-size`）。该设置计入 LLVM JIT 持久化缓存键。 |
 | `runtime.interpreter.loop-unwind`、`runtime.interpreter.delay-local`、`runtime.interpreter.instruction-reorder` | 用 `on` 或 `off` 控制已编入解释器的对应优化。 |
 | `runtime.interpreter.loop-unwind-max-size` | 允许展开的循环体最大 Wasm 字节数，非负十进制整数。 |
 | `runtime.interpreter.opcode-combine` | `disable`、`soft`、`heavy`、`extra`，上限取决于编入的级别。 |
 | `runtime.llvm.policy` | LLVM 整模块翻译预设，可选 `default`、`debug`、`fast-compile`、`balanced`、`max`。 |
 | `runtime.llvm.full-policy` | `auto`、`debug`、`legacy-light`、`pb-o1`、`pb-o2`、`pb-o3`。显式指定优化流水线时优先于 LLVM 预设。 |
+| `runtime.llvm.cache` | `on`（默认）或 `off`，控制该模块是否启用 LLVM JIT 持久缓存读写，不影响同进程其他模块。 |
 
 初始化模块时取模块计数和进程硬上限中的较小值。只有实际编入的翻译后端和优化才接受对应配置。`delay-local` 键要求编入指令合并以及 `soft` 或 `heavy` 延迟局部变量优化，其开关控制已编入的级别。优化还需满足该模块的地址和类型条件。
 
@@ -77,15 +81,13 @@ uwvm2-ros \
   --wasm-policy-group sensors parser.custom-page-sizes on \
   --wasm-policy-group sensors init.local-defined-memories 2 \
   --wasm-policy-group-add-module sensors camera \
-  --wasm-policy-memory camera 0 runtime.memtag unchecked \
+  --wasm-policy-single camera runtime.memtag unchecked \
   --wasm-policy-memory-backend camera 0 software \
   --wasm-preload-library camera.wasm camera \
   --run app.wasm
 ```
 
-后端选项使用本地定义索引，模式选项使用模块内存索引，导入排在本地定义之前。上例中，如果 `camera` 没有导入内存，两个索引零指向同一内存。导入别名共用所有者的后端、标签位域与分配状态。`camera` 跳过普通访问的标签比较，仍执行地址掩码、边界检查、显式标签操作和清零。其他模块访问同一内存时可以开启比较。
-
-单内存模式优先于模块的解析结果。初始化器将导入与重导出解析到定义内存。关闭标签存储时，指向该定义的每个内存引用都须选择 `no`。软件标签存储可以同时服务于 `checked` 与 `unchecked` 的访问方。
+上例要求 `camera` 在本地定义索引零处声明 MTE 内存。`--wasm-policy-memory-backend` 的索引仅计本地定义并排除导入；而 `--wasm-policy-memory` 使用模块完整的 Wasm 内存索引空间（`0..imports-1` 为导入别名，`imports..` 为本地定义；其中所有者键 `runtime.memtag-backend`、`runtime.memory-pages`、`runtime.memory-reservation-bytes` 要求本地定义索引，而 `runtime.memtag` 对导入别名与本地定义均适用）。单内存设置优先于模块作用域默认值，所有导入别名共用该所有者的后端、标签位域与分配状态。`camera` 跳过普通访问的标签比较，仍执行地址掩码、边界检查、显式标签操作和清零。其他模块访问同一内存时可以开启比较。
 
 WasmMTE 至少需要四位 ADM。新建软件内存的标签占指针最高四位。完整快照记录客体标签位置，恢复时，软件和 Arm 硬件均保留 ADM 忽略区内原有的连续四位。例如，memory64 忽略 16 位时，保存的标签起点可以是第 48 至 60 位。
 
@@ -99,6 +101,7 @@ WasmMTE 至少需要四位 ADM。新建软件内存的标签占指针最高四�
 uwvm2-ros \
   --wasm-policy-global runtime.memory-pages 1:4 \
   --wasm-policy-group sensors runtime.memory-pages 2:8 \
+  --wasm-policy-group-add-module sensors camera \
   --wasm-policy-group-add-module sensors lidar \
   --wasm-policy-single camera runtime.memory-pages 3:6 \
   --wasm-set-memory-limit camera 1 4 5 \
@@ -126,10 +129,10 @@ uwvm2-ros \
 | 命令或配置 | 作用范围 |
 | --- | --- |
 | `--runtime-memory-reservation pool`、`participants` | 整个进程共享一个虚拟地址预留池。同一命令的 `memory 模块 索引 字节数` 子命令设置单个本地所有者的数据配额。 |
-| `--wasm-process-initializer-limit TYPE COUNT` | 对进程中所有模块设置初始化硬上限。`runtime_modules` 约束整个链接图，其他类型用下划线拼写，例如 `local_defined_memories`。 |
+| `--wasm-process-initializer-limit TYPE COUNT` | 对进程中所有模块设置初始化硬上限。`runtime_modules` 约束整个链接图；`TYPE` 中的 `-` 与 `_` 等价，例如 `local_defined_memories` 或 `local-defined-memories`。 |
 | `--wasm-set-resource-limit`、`--wasm-depend-recursion-limit`、`--wasm-memory-grow-strict` | 分别控制宿主分配记账、整个链接图的遍历深度，以及内存增长遇到可恢复宿主分配失败时的进程处理方式。 |
 | `--runtime-memtag-mode`、`--runtime-memtag-action` | 执行线程、信号交付和专用报告输出由进程管理。 |
-| 执行后端、编译线程、调度、LLVM 异常 ABI 和持久缓存目录 | 进程统一选择执行引擎，管理编译资源、异常传播和对象缓存。 |
+| 执行后端、`--runtime-compile-threads`（支持 `default`、`aggressive`、`max-<K>` 或有符号计数）、调度、LLVM 异常 ABI 和持久缓存目录 | 进程默认执行引擎、编译资源、异常传播和对象缓存配置（其中编译线程、调度策略及缓存开关可通过 `--wasm-policy-*` 按模块覆盖）。 |
 | `--wasm-set-preload-module-attribute` | 例如 `--wasm-set-preload-module-attribute driver copy 0` 授权名为 `driver` 的原生预加载模块通过复制接口访问调用方的内存索引 0。此授权独立于 Wasm 内存定义者的逻辑页数和策略组成员关系。 |
 | WASI、ROS 和 WASI Threads 权限 | 每个宿主接口独立绑定模块和权限，Wasm 策略组不授予宿主权限。 |
 

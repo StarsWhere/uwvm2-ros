@@ -280,7 +280,7 @@
                 }
                 adm16_object_owner adm16{};
                 bool const relocatable=supports_group_object_cache && module_index==0u &&
-                    cache && cache->limit && lowering && !observing && !instruction_control &&
+                    cache && cache->limit && bodies <= cache->limit / 4u && lowering && !observing && !instruction_control &&
                     !data->world_->admission().initial_worker_only() && !module.module_name.empty() &&
                     (data->qualify_adm16_object_owner(adm16) || !has_tagged_memory);
                 if(relocatable)lowering->relocated=true;
@@ -304,7 +304,17 @@
                 if(!module.has_uniform_tagged_memory_checks(module_uniform_checks))return {{},status::unsupported_shape};
                 object_scope const scope{&data->world_->admission(),file,data->world_->source_module_id(),
                     ir_limits.instructions,ir_limits.blocks,llvm_limits.relocations,policy.pipeline,policy.codegen_opt_level,
-                    lowering && lowering->allow_shared_scalars,module_uniform_checks,adm16};
+                    lowering && lowering->allow_shared_scalars,module_uniform_checks,
+                    ::uwvm2::extension::memtag::selected_fault_delivery.load(::std::memory_order_relaxed),
+                    ::uwvm2::extension::memtag::store_only_requested(),
+                    ::uwvm2::extension::memtag::asymmetric_requested(),
+                    ::uwvm2::extension::memtag::logging_requested(),
+                    ::uwvm_study::memtag_loop::requested(),
+                    ::uwvm2::runtime::compiler::shared::strict_float::needs_extended_rounding,
+                    ::uwvm2::extension::memtag::software_x86::host_features.bmi2_popcnt,
+                    ThreadedLlvmChild::threaded_memtag_capability_word(),
+                    ::uwvm2::extension::memtag::hardware_mte::dczid_block_bytes(),
+                    adm16};
                 prepared_object const* hit{};
                 ::uwvm2::utils::container::std_unique_ptr<prepared_object> fresh;
                 compile::llvm_jit_module_storage_t ir{};

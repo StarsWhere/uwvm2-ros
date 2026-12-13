@@ -167,6 +167,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::input
             { input_name key{entry.first.cbegin(), entry.first.size()}; if(equals(name, key)) { return key; } }
             for(auto const& entry : input_options::membership)
             { input_name key{entry.first.cbegin(), entry.first.size()}; if(equals(name, key)) { return key; } }
+            for(auto const& entry : input_options::global_modules)
+            { input_name key{entry.first.cbegin(), entry.first.size()}; if(equals(name, key)) { return key; } }
             // A valid unknown name selects only the global layer.
             return input_name{};
         }

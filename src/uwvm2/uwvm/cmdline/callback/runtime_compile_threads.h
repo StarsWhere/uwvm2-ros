@@ -122,13 +122,36 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         if(err == ::fast_io::parse_code::ok && next == currp1_str.cend())
         {
             ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads = compile_threads;
+            ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads_max_offset = false;
             ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads_policy = runtime_compile_threads_policy_t::numeric;
             return ::uwvm2::utils::cmdline::parameter_return_type::def;
+        }
+
+        constexpr ::uwvm2::utils::container::u8string_view max_prefix{u8"max-"};
+        if(currp1_str.starts_with(max_prefix))
+        {
+            auto const suffix{currp1_str.subview(max_prefix.size())};
+            bool all_digits{!suffix.empty()};
+            for(auto const ch : suffix)
+            {
+                if(ch < u8'0' || ch > u8'9') { all_digits = false; break; }
+            }
+            ::std::uint_least64_t offset{};
+            constexpr auto max_signed{static_cast<::std::uint_least64_t>((::std::numeric_limits<runtime_compile_threads_type>::max)())};
+            auto const [suffix_next, suffix_err]{::fast_io::parse_by_scan(suffix.cbegin(), suffix.cend(), offset)};
+            if(all_digits && suffix_err == ::fast_io::parse_code::ok && suffix_next == suffix.cend() && offset <= max_signed)
+            {
+                ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads = -static_cast<runtime_compile_threads_type>(offset);
+                ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads_max_offset = true;
+                ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads_policy = runtime_compile_threads_policy_t::numeric;
+                return ::uwvm2::utils::cmdline::parameter_return_type::def;
+            }
         }
 
         if(currp1_str == u8"default")
         {
             ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads = 0;
+            ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads_max_offset = false;
             ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads_policy = runtime_compile_threads_policy_t::default_policy;
             return ::uwvm2::utils::cmdline::parameter_return_type::def;
         }
@@ -136,6 +159,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         if(currp1_str == u8"aggressive")
         {
             ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads = 0;
+            ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads_max_offset = false;
             ::uwvm2::uwvm::runtime::runtime_mode::global_runtime_compile_threads_policy = runtime_compile_threads_policy_t::aggressive;
             return ::uwvm2::utils::cmdline::parameter_return_type::def;
         }

@@ -3180,9 +3180,9 @@ inline constexpr full_function_symbol_t compile_all_from_uwvm(::uwvm2::uwvm::run
                     total_code_bytes += unit;
                 }
                 auto const worker_count{extra_compile_threads + 1uz};
-                auto const target_fragments{worker_count * 3uz};
-                auto const target_bytes{::std::max<::std::size_t>(64uz << 10u, total_code_bytes / target_fragments)};
-                constexpr ::std::size_t max_funcs_per_fragment{512uz};
+                auto const target_fragments{worker_count * 2uz};
+                auto const target_bytes{::std::max<::std::size_t>(128uz << 10u, total_code_bytes / target_fragments)};
+                constexpr ::std::size_t max_funcs_per_fragment{1024uz};
                 ::uwvm2::utils::container::vector<details::local_function_task_group> fragment_groups{};
                 fragment_groups.reserve(target_fragments + 8uz);
                 for(::std::size_t begin{}; begin != local_func_count;)
@@ -3477,5 +3477,123 @@ inline constexpr full_function_symbol_t compile_all_from_uwvm_single_func(::uwvm
                                                                             err,
                                                                             emit_llvm_jit_active ? ::std::addressof(storage.llvm_jit_module) : nullptr));
     static_cast<void>(details::finalize_runtime_llvm_jit_module_storage(storage.llvm_jit_module, options.verify_llvm_jit_ir));
+    return storage;
+}
+
+inline ::uwvm2::utils::thread::scheduled_task
+    make_validate_pre_ir_cached_range_task(::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& curr_module,
+                                           details::validation_module_storage_t const& validation_module,
+                                           compile_option const& options,
+                                           full_function_symbol_t& storage,
+                                           details::parallel_compile_failure_state& failure_state,
+                                           ::std::size_t begin_index,
+                                           ::std::size_t end_index) noexcept
+{
+#ifdef UWVM_CPP_EXCEPTIONS
+    if(failure_state.failed.load(::std::memory_order_acquire)) { co_return; }
+#endif
+    ::uwvm2::validation::error::code_validation_error_impl local_err{};
+#ifdef UWVM_CPP_EXCEPTIONS
+    try
+#endif
+    {
+        for(::std::size_t idx{begin_index}; idx != end_index; ++idx)
+        {
+#ifdef UWVM_CPP_EXCEPTIONS
+            if(failure_state.failed.load(::std::memory_order_acquire)) { co_return; }
+#endif
+            auto entry{details::get_runtime_local_func_storage(curr_module, idx, local_err)};
+            entry.module_id = options.curr_wasm_id;
+            details::validate_runtime_local_func_with_code_version_strategy(
+                validation_module, entry, local_err, options.validator_feature_parameter);
+            storage.local_funcs.index_unchecked(idx) = entry;
+        }
+    }
+#ifdef UWVM_CPP_EXCEPTIONS
+    catch(::fast_io::error const&)
+    {
+        details::publish_parallel_compile_failure(failure_state, local_err, ::std::current_exception(), true);
+    }
+    catch(...)
+    {
+        details::publish_parallel_compile_failure(failure_state, local_err, ::std::current_exception(), false);
+    }
+#endif
+    co_return;
+}
+
+[[nodiscard]] inline full_function_symbol_t
+    validate_and_prepare_pre_ir_cached_module(::uwvm2::uwvm::runtime::storage::wasm_module_storage_t const& curr_module,
+                                              compile_option const& options,
+                                              ::uwvm2::validation::error::code_validation_error_impl& err,
+                                              ::std::size_t extra_compile_threads = 0uz) UWVM_THROWS
+{
+    if(options.compiler_registry != nullptr)
+    {
+        bool member{};
+        for(auto const& entry : *options.compiler_registry)
+        {
+            if(::std::addressof(entry.second) == ::std::addressof(curr_module)) { member = true; break; }
+        }
+        if(!member) { details::runtime_storage_bug(); }
+    }
+
+    auto const validation_module{details::build_runtime_validation_module(curr_module)};
+    details::parser_feature_parameter_t const default_validator_feature_parameter{};
+    auto const& effective_validator_feature_parameter{
+        options.validator_feature_parameter == nullptr ? default_validator_feature_parameter : *options.validator_feature_parameter};
+    details::require_runtime_module_declaration_policy(curr_module, effective_validator_feature_parameter, err);
+
+    full_function_symbol_t storage{};
+    auto const local_func_count{curr_module.local_defined_function_vec_storage.size()};
+    storage.local_funcs.resize(local_func_count);
+
+    if(!details::try_prepare_runtime_llvm_jit_module_storage(
+           curr_module, storage.llvm_jit_module, options.emit_unwind_call_stack_frames, options.native_exception_target_machine))
+    {
+        storage.llvm_jit_module.emitted = false;
+        return storage;
+    }
+
+    auto const effective_workers{::uwvm2::utils::thread::clamp_extra_worker_count(local_func_count, extra_compile_threads)};
+    if(effective_workers == 0uz || local_func_count < 64uz)
+    {
+        for(::std::size_t idx{}; idx != local_func_count; ++idx)
+        {
+            auto entry{details::get_runtime_local_func_storage(curr_module, idx, err)};
+            entry.module_id = options.curr_wasm_id;
+            details::validate_runtime_local_func_with_code_version_strategy(
+                validation_module, entry, err, options.validator_feature_parameter);
+            storage.local_funcs.index_unchecked(idx) = entry;
+        }
+    }
+    else
+    {
+        auto const total_workers{effective_workers + 1uz};
+        auto const chunk_count{::std::min<::std::size_t>(local_func_count, total_workers * 8uz)};
+        ::uwvm2::utils::thread::scheduled_task_batch task_batch{chunk_count};
+        details::parallel_compile_failure_state failure_state{};
+        for(::std::size_t chunk_index{}; chunk_index != chunk_count; ++chunk_index)
+        {
+            auto const begin_idx{(local_func_count * chunk_index) / chunk_count};
+            auto const end_idx{(local_func_count * (chunk_index + 1uz)) / chunk_count};
+            auto task{make_validate_pre_ir_cached_range_task(
+                curr_module, validation_module, options, storage, failure_state, begin_idx, end_idx)};
+            ::std::construct_at(task_batch.handles.buffer + task_batch.handle_count, task.release());
+            ++task_batch.handle_count;
+        }
+        ::uwvm2::utils::thread::native_thread_pool thread_pool{};
+        thread_pool.run(task_batch, effective_workers);
+#ifdef UWVM_CPP_EXCEPTIONS
+        if(failure_state.failed.load(::std::memory_order_acquire))
+        {
+            if(failure_state.has_err) { err = failure_state.err; }
+            if(failure_state.exception) { ::std::rethrow_exception(failure_state.exception); }
+            ::fast_io::fast_terminate();
+        }
+#endif
+    }
+
+    storage.llvm_jit_module.emitted = true;
     return storage;
 }

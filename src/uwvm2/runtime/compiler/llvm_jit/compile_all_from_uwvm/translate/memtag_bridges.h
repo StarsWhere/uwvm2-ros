@@ -83,9 +83,15 @@ template<::uwvm2::extension::memtag::opcode Operation,typename Address>
 
 // Keep standard host C calling convention so tiny leaf claim/release bridges
 // never spill 11–13 registers in prologue/epilogue (unlike PreserveMost).
-#define UWVM_LLVM_JIT_MEMTAG_FAST_CC
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(_WIN32)
+# define UWVM_LLVM_JIT_MEMTAG_FAST_CC [[clang::preserve_most]]
+inline constexpr ::llvm::CallingConv::ID llvm_jit_memtag_fast_calling_conv{::llvm::CallingConv::PreserveMost};
+# define UWVM_LLVM_JIT_MEMTAG_COLD_SLOW_ATTR [[clang::preserve_most]]
+#else
+# define UWVM_LLVM_JIT_MEMTAG_FAST_CC
 inline constexpr ::llvm::CallingConv::ID llvm_jit_memtag_fast_calling_conv{get_llvm_jit_host_calling_conv()};
-#define UWVM_LLVM_JIT_MEMTAG_COLD_SLOW_ATTR
+# define UWVM_LLVM_JIT_MEMTAG_COLD_SLOW_ATTR
+#endif
 
 template<::uwvm2::extension::memtag::opcode Operation, bool UseBmi2 = false, unsigned TagStart = 60u>
 UWVM_LLVM_JIT_MEMTAG_COLD_SLOW_ATTR [[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_slow(
@@ -114,7 +120,7 @@ UWVM_LLVM_JIT_MEMTAG_COLD_SLOW_ATTR [[nodiscard,gnu::noinline,gnu::cold]] inline
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_bridge_bmi2(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_bridge_bmi2(
     ::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length,::std::size_t minimum) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -127,7 +133,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_granule_bridge_bmi2(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_granule_bridge_bmi2(
     ::std::uintptr_t owner,::std::uint64_t input,::std::size_t minimum) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -140,7 +146,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_bridge_generic(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_bridge_generic(
     ::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length,::std::size_t minimum) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -152,7 +158,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_granule_bridge_generic(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_granule_bridge_generic(
     ::std::uintptr_t owner,::std::uint64_t input,::std::size_t minimum) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -253,7 +259,7 @@ UWVM_LLVM_JIT_MEMTAG_COLD_SLOW_ATTR [[nodiscard,gnu::noinline,gnu::cold]] inline
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_ros_bridge_bmi2(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_ros_bridge_bmi2(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length,::std::size_t minimum) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -266,7 +272,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_granule_ros_bridge_bmi2(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_granule_ros_bridge_bmi2(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input,::std::size_t minimum) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -279,7 +285,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_ros_bridge_generic(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_allocation_ros_bridge_generic(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length,::std::size_t minimum) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -291,7 +297,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_granule_ros_bridge_generic(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_private_granule_ros_bridge_generic(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input,::std::size_t minimum) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -541,7 +547,7 @@ template<::uwvm2::extension::memtag::opcode Operation,typename Address,bool Shar
 // try-lock CAS(0->3) + 1-cycle release store(0)); contended/edge cases fall
 // back to the full blocking llvm_jit_memtag_operation_bridge.
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_slow(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_slow(
     ::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length) noexcept
 {
     return llvm_jit_memtag_operation_bridge<Operation,::std::uint64_t,true>(owner,input,length,0u,0u);
@@ -549,7 +555,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_ros_slow(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_ros_slow(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length) noexcept
 {
     ::uwvm2::runtime::lib::llvm_jit_publish_ros_provenance(token);
@@ -559,7 +565,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GNUC__) && __STDC_HOSTED__
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_granule_bridge_bmi2(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_granule_bridge_bmi2(
     ::std::uintptr_t owner,::std::uint64_t input) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -571,7 +577,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_bridge_bmi2(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_bridge_bmi2(
     ::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -584,7 +590,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_granule_ros_bridge_bmi2(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_granule_ros_bridge_bmi2(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -596,7 +602,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_ros_bridge_bmi2(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::target("bmi2,popcnt"),gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_ros_bridge_bmi2(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -610,7 +616,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 #endif
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_granule_bridge(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_granule_bridge(
     ::std::uintptr_t owner,::std::uint64_t input) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -622,7 +628,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_bridge(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_bridge(
     ::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -635,7 +641,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_granule_ros_bridge(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_granule_ros_bridge(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -647,7 +653,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 }
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_ros_bridge(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline]] inline ::std::uint64_t llvm_jit_adm16_shared_allocation_ros_bridge(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length) noexcept
 {
     auto const* memory{reinterpret_cast<runtime_native_memory_t const*>(owner)};
@@ -660,7 +666,7 @@ template<::uwvm2::extension::memtag::opcode Operation>
 #endif
 
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_raw_store_slow(::std::uintptr_t owner,
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_raw_store_slow(::std::uintptr_t owner,
     ::std::uint64_t input,::std::uint64_t length) noexcept
 {
     return llvm_jit_memtag_operation_bridge<Operation,::std::uint64_t,false>(owner,input,length,0u,0u);
@@ -693,7 +699,7 @@ UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard]] inline ::std::uint64_t llvm_jit_adm16
 
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
 template<::uwvm2::extension::memtag::opcode Operation>
-[[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_raw_store_ros_slow(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_raw_store_ros_slow(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input,::std::uint64_t length) noexcept
 {
     ::uwvm2::runtime::lib::llvm_jit_publish_ros_provenance(token);
@@ -726,7 +732,7 @@ UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard]] inline ::std::uint64_t llvm_jit_adm16
 }
 #endif
 
-[[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_random_slow(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_random_slow(
     ::std::uintptr_t owner,::std::uint64_t input) noexcept
 {
     return llvm_jit_memtag_operation_bridge<::uwvm2::extension::memtag::opcode::random,::std::uint64_t,false>(owner,input,0u,0u,0u);
@@ -745,7 +751,7 @@ UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard]] inline ::std::uint64_t llvm_jit_adm16
 }
 
 #if defined(UWVM_IMPORT_ROS1) || defined(UWVM_IMPORT_ROS2) || defined(UWVM_IMPORT_ROSV2)
-[[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_random_ros_slow(
+UWVM_LLVM_JIT_MEMTAG_FAST_CC [[nodiscard,gnu::noinline,gnu::cold]] inline ::std::uint64_t llvm_jit_adm16_private_random_ros_slow(
     ::std::uintptr_t token,::std::uintptr_t owner,::std::uint64_t input) noexcept
 {
     ::uwvm2::runtime::lib::llvm_jit_publish_ros_provenance(token);

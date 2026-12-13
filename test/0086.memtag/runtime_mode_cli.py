@@ -94,6 +94,12 @@ def main():
         ("software-sync-silent", ["--runtime-memtag-action","silent-log","err"],0),
         ("software-async-crash", ["--wasm-policy-global","runtime.memtag-backend","software","--runtime-memtag-mode","async"],0),
         ("software-async-silent", ["--runtime-memtag-mode","async","--runtime-memtag-action","silent-log","err"],0),
+        ("software-asymm-crash", ["--wasm-policy-global", "runtime.memtag-backend", "software", "--runtime-memtag-mode", "asymm"], 0),
+        ("software-asymm-silent", ["--runtime-memtag-mode", "asymm", "--runtime-memtag-action", "silent-log", "err"], 0),
+        ("software-store-only-crash", ["--wasm-policy-global", "runtime.memtag-backend", "software", "--runtime-memtag-mode", "store-only"], 0),
+        ("software-store-only-silent", ["--runtime-memtag-mode", "store-only", "--runtime-memtag-action", "silent-log", "err"], 0),
+        ("software-async-store-only-crash", ["--wasm-policy-global", "runtime.memtag-backend", "software", "--runtime-memtag-mode", "async-store-only"], 0),
+        ("software-async-store-only-silent", ["--runtime-memtag-mode", "async-store-only", "--runtime-memtag-action", "silent-log", "err"], 0),
         ("removed-silent",["--runtime-memtag-action","silent"],126),
         ("removed-client-typo",["--runtime-memtag-action","client"],126),
         ("removed-slient-log-typo",["--runtime-memtag-action","slient-log","err"],126),
@@ -184,8 +190,24 @@ def main():
         ("unknown-memory-index", linked + memory_mode("owner", 1, "no"), 126, peer),
         ("duplicate-owner-mode", linked + owner_no + memory_mode("owner", 0, "checked"), 126, peer),
         ("invalid-memory-mode-on", linked + memory_mode("owner", 0, "on"), 126, peer),
-        ("one-module-cannot-use-group-and-single", linked + ["--wasm-policy-group", "guests", "runtime.memtag", "checked",
-            "--wasm-policy-group-add-module", "guests", "main", "--wasm-policy-single", "main", "runtime.memtag", "unchecked"], 126, peer),
+        ("linked-no-tags-with-checked-owner", linked + no_tags + ["--wasm-policy-single", "owner", "runtime.memtag", "checked"], 127, peer),
+        ("linked-unchecked-caller-before-global-no", linked + ["--wasm-policy-single", "main", "runtime.memtag", "unchecked"] + no_tags, 127, peer),
+        ("linked-single-no-owner-checked-importer-fails", linked + ["--wasm-policy-single", "owner", "runtime.memtag", "no"], 127, peer),
+        ("linked-single-no-consistent", linked + ["--wasm-policy-single", "owner", "runtime.memtag", "no",
+            "--wasm-policy-single", "alias", "runtime.memtag", "no", "--wasm-policy-single", "main", "runtime.memtag", "no"], 0, peer),
+        ("group-without-members-fails", ["--wasm-policy-group", "guests", "runtime.memtag", "no"], 126, fixture),
+        ("global-add-module-no-tags", ["--wasm-set-main-module-name", "main"] + no_tags + ["--wasm-policy-global-add-module", "main"], 0, fixture),
+        ("global-add-module-missing-fails", ["--wasm-set-main-module-name", "main"] + no_tags + ["--wasm-policy-global-add-module", "missing"], 126, fixture),
+        ("global-add-module-conflicts-with-group", ["--wasm-set-main-module-name", "main", "--wasm-policy-global", "runtime.memtag", "checked",
+            "--wasm-policy-global-add-module", "main", "--wasm-policy-group", "guests", "runtime.memtag", "unchecked",
+            "--wasm-policy-group-add-module", "guests", "main"], 126, fixture),
+        ("global-add-module-conflicts-with-single", ["--wasm-set-main-module-name", "main", "--wasm-policy-global", "runtime.memtag", "checked",
+            "--wasm-policy-global-add-module", "main", "--wasm-policy-single", "main", "runtime.memtag", "unchecked"], 126, fixture),
+        ("memory-policy-backend-and-pages", ["--wasm-set-main-module-name", "main",
+            "--wasm-policy-memory", "main", "0", "runtime.memtag-backend", "software",
+            "--wasm-policy-memory", "main", "0", "runtime.memory-pages", "1:2"], 0, fixture),
+        ("memory-policy-duplicate-key-fails", ["--wasm-policy-memory", "main", "0", "runtime.memtag", "checked",
+            "--wasm-policy-memory", "main", "0", "runtime.memtag", "unchecked"], 126, fixture),
         ("one-module-cannot-join-two-groups", ["--wasm-policy-group-add-module", "one", "main",
             "--wasm-policy-group-add-module", "two", "main"], 126, fixture),
         ("linked-checked-owner-unchecked-importer", linked + memory_mode("main", 0, "unchecked"), 0, unchecked_peer),
@@ -240,10 +262,17 @@ def main():
     help_text=(help_result.stdout+help_result.stderr).decode(errors="replace")
     controls=set(re.findall(r"--(?:runtime-[a-z-]*memtag[a-z-]*|wasm-feature-disable-memtag-extension)",help_text))
     wanted={"--runtime-memtag-mode","--runtime-memtag-action"}
-    scopes=("--wasm-policy-global", "--wasm-policy-global-add-module", "--wasm-policy-group", "--wasm-policy-single",
-            "--wasm-policy-memory-backend", "--wasm-policy-memory")
+    scopes=("--wasm-policy-global", "--wasm-policy-global-add-module", "--wasm-policy-group",
+            "--wasm-policy-group-add-module", "--wasm-policy-single", "--wasm-policy-memory",
+            "--wasm-policy-memory-backend")
     rows.append(dict(name="memtag-help-controls",passed=help_result.returncode==0 and controls==wanted
                      and all(re.search(re.escape(scope) + r"(?![a-z-])", help_text) for scope in scopes),controls=sorted(controls)))
+    help_policy_result=subprocess.run(shlex.split(args.runner)+[str(args.vm.resolve()),"--help","policy"],capture_output=True,timeout=30)
+    help_policy_text=(help_policy_result.stdout+help_policy_result.stderr).decode(errors="replace")
+    policy_tokens=scopes + ("parser.", "init.", "runtime.compile-threads", "runtime.scheduling-policy", "runtime.memory-reservation-bytes")
+    rows.append(dict(name="policy-help-section",
+                     passed=help_policy_result.returncode==0 and all(token in help_policy_text for token in policy_tokens),
+                     exit=help_policy_result.returncode))
     report = dict(binary_sha256=hashlib.sha256(args.vm.read_bytes()).hexdigest(),
                   fixture_sha256=hashlib.sha256(fixture.read_bytes()).hexdigest(),
                   passed=sum(row["passed"] for row in rows), total=len(rows), rows=rows)

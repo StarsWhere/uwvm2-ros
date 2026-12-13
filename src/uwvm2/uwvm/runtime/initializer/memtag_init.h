@@ -250,11 +250,13 @@ catch(::std::bad_alloc const&)
     {
         auto const* config{world.find_memory_limit(name)};
         auto const imports{module.imported_memory_vec_storage.size()};
+        auto const* module_default_res{module.memory_reservation_bytes ?
+            ::std::addressof(*module.memory_reservation_bytes) : nullptr};
         ::std::size_t index{};
         for(auto& record : module.local_defined_memory_vec_storage)
         {
             auto const& declaration{*record.memory_type_ptr};
-            configure_mmap_owner(record, config, index, reservations);
+            configure_mmap_owner(record, config, index, reservations, name, imports + index, module_default_res);
             if(!initialize_native_memory<true>(record.memory, record.effective_limits, imports + index,
                                                wasm_memory_is_shared(declaration), wasm_memory_is_address64(declaration)) ||
                !configure_owner_addressing(record, name, record.checks_memory_tags()))
