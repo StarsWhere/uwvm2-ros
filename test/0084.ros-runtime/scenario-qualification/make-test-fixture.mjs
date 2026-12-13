@@ -11,15 +11,18 @@ for(let i=2;i<process.argv.length;i+=2) {
   args.set(process.argv[i],process.argv[i+1]);
 }
 for(const name of ['--hub','--catalog','--signed','--output']) if(!args.has(name)) throw new Error('Missing '+name);
-if([...args.keys()].some(name=>!['--hub','--catalog','--signed','--output','--suite'].includes(name))) throw new Error('Unexpected argument');
+if([...args.keys()].some(name=>!['--hub','--catalog','--signed','--output','--suite','--navigation-max-duration-ms'].includes(name))) throw new Error('Unexpected argument');
 const hub=resolve(args.get('--hub')), output=resolve(args.get('--output'));
 const {ScenarioCatalogSchema}=await import(pathToFileURL(resolve(hub,'packages/contracts/dist/domains/scenario-job.js')).href);
 const raw=await readFile(resolve(args.get('--catalog'))),catalog=ScenarioCatalogSchema.parse(JSON.parse(raw.toString('utf8')));
 const suite=args.get('--suite')??'communication';
 if(!['communication','lifecycle'].includes(suite)) throw new Error('Unknown fixture suite');
+const duration=args.get('--navigation-max-duration-ms');
+if(duration!==undefined && (suite!=='communication' || !/^[1-9][0-9]*$/.test(duration) || !Number.isSafeInteger(Number(duration))))
+  throw new Error('Expected a positive navigation duration in milliseconds for the communication suite');
 const names=suite==='lifecycle'?['deployment-recovery','wasm-crash-isolation']:['permission-denial','message-surge','deployment','navigation-operation'];
 const parameters={'permission-denial':[],'message-surge':[{name:'burstCount',value:3},{name:'maxDurationMs',value:30000}],
-  deployment:[{name:'maxDurationMs',value:30000}],'navigation-operation':[{name:'maxDurationMs',value:30000}],
+  deployment:[{name:'maxDurationMs',value:30000}],'navigation-operation':[{name:'maxDurationMs',value:Number(duration??30000)}],
   'deployment-recovery':[{name:'maxDurationMs',value:300000}],'wasm-crash-isolation':[]};
 const identities={purpose:'isolated-test-owners',workspaceId:randomUUID(),projectId:randomUUID(),createdAt:new Date().toISOString(),region:'CN',scenarios:{}};
 for(const name of names) {

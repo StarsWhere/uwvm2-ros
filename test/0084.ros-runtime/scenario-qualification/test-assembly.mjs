@@ -68,6 +68,16 @@ try {
       assert.ok(!JSON.parse(await readFile(resolve(dir,'communication-grants.json'),'utf8')).some(item=>item.alias==='forbidden-challenge'&&item.operation==='topic.open'));
     }
   }
+  if(!lifecycle) {
+    const fixture=fileURLToPath(new URL('./make-test-fixture.mjs',import.meta.url));
+    const generate=limit=>execFileSync(process.execPath,[fixture,'--hub',hub,'--catalog',catalogPath,'--signed',signed,
+      '--output',resolve(scratch,'navigation-'+limit),'--navigation-max-duration-ms',String(limit)],{stdio:'pipe'});
+    generate(1000);
+    const job=async name=>JSON.parse(await readFile(resolve(scratch,'navigation-1000','result',name,'job.json'),'utf8'));
+    assert.deepEqual((await job('navigation-operation')).selection.parameters,[{name:'maxDurationMs',value:1000}]);
+    assert.deepEqual((await job('deployment')).selection.parameters,[{name:'maxDurationMs',value:30000}]);
+    assert.throws(()=>generate(999),/Scenario parameter is not allowed/);
+  }
   const altered=resolve(scratch,'altered');await cp(signed,altered,{recursive:true});
   const path=resolve(altered,names[0],'bundle/main.wasm'), image=await readFile(path);image[image.length-1]^=1;await writeFile(path,image);
   const changed=args.map(value=>value===signed?altered:value===output?resolve(scratch,'rejected'):value);
