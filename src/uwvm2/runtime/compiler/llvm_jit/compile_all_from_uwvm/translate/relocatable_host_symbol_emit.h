@@ -37,7 +37,9 @@
     // Hoist immutable data-owner carrier loads (memory_begin, tag_data,
     // length, gate) once into the function entry block so AArch64/i686/RISC-V
     // loops do not re-execute volatile carrier loads on every memory access.
-    bool const hoist_to_entry{::llvm::isa<::llvm::GlobalVariable>(symbol) && !function->empty()};
+    bool const hoist_to_entry{::llvm::isa<::llvm::GlobalVariable>(symbol) &&
+                              !symbol->getName().starts_with("uwvm.threaded.object.") &&
+                              !function->empty()};
     auto& entry_block{function->getEntryBlock()};
     if(hoist_to_entry)
     {
@@ -49,10 +51,27 @@
                    (load->getMetadata("uwvm.host.bound.ptr") != nullptr || load->getName().starts_with("uwvm.host.bound.ptr")))
                 {
                     auto* ptr_op{load->getPointerOperand()};
-                    if(ptr_op == carrier) { return load; }
-                    if(auto* call{::llvm::dyn_cast<::llvm::CallInst>(ptr_op)};
-                       call && call->arg_size() == 1u && call->getArgOperand(0u) == carrier)
-                    { return load; }
+                    bool matched{ptr_op == carrier};
+                    if(!matched)
+                    {
+                        if(auto* call{::llvm::dyn_cast<::llvm::CallInst>(ptr_op)};
+                           call && call->arg_size() == 1u && call->getArgOperand(0u) == carrier)
+                        {
+                            matched = true;
+                        }
+                    }
+                    if(matched)
+                    {
+                        if(builder.GetInsertBlock() == &entry_block &&
+                           builder.GetInsertPoint() != entry_block.end() &&
+                           !load->comesBefore(&*builder.GetInsertPoint()))
+                        {
+                            auto next_it{load->getIterator()};
+                            ++next_it;
+                            builder.SetInsertPoint(&entry_block, next_it);
+                        }
+                        return load;
+                    }
                 }
             }
         }

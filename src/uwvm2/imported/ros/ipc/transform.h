@@ -41,11 +41,26 @@ namespace uwvm2::imported::ros::ipc
     }
     inline ::uwvm2::utils::container::std_vector<std::uint8_t> encode_transform(transform_data const& t)
     {
-        ::uwvm2::utils::container::std_vector<std::uint8_t> out;
-        put(out,t.sequence,4); put(out,t.seconds,4); put(out,t.nanoseconds,4);
-        put(out,t.parent.size(),4); out.insert(out.end(),t.parent.begin(),t.parent.end());
-        put(out,t.child.size(),4); out.insert(out.end(),t.child.begin(),t.child.end());
-        for(double value:t.values) { std::uint64_t bits{}; std::memcpy(&bits,&value,8); put(out,bits,8); }
+        std::size_t const prefix{20u+t.parent.size()+t.child.size()};
+        ::uwvm2::utils::container::std_vector<std::uint8_t> out(prefix+56u);
+        auto* dst{out.data()};
+        put_le(dst,t.sequence,4);
+        put_le(dst+4,t.seconds,4);
+        put_le(dst+8,t.nanoseconds,4);
+        put_le(dst+12,t.parent.size(),4);
+        std::size_t at{16};
+        if(!t.parent.empty()) { std::memcpy(dst+at,t.parent.data(),t.parent.size()); at+=t.parent.size(); }
+        put_le(dst+at,t.child.size(),4);
+        at+=4;
+        if(!t.child.empty()) { std::memcpy(dst+at,t.child.data(),t.child.size()); at+=t.child.size(); }
+        if constexpr(std::endian::native==std::endian::little && sizeof(double)==8)
+        {
+            std::memcpy(dst+at,t.values.data(),56u);
+        }
+        else
+        {
+            for(double value:t.values) { std::uint64_t bits{}; std::memcpy(&bits,&value,8); put_le(dst+at,bits,8); at+=8; }
+        }
         return out;
     }
     // The existing canonical decoder's complete extent bound: two nonempty
@@ -71,7 +86,14 @@ namespace uwvm2::imported::ros::ipc
             offset+=static_cast<std::size_t>(length); return true;
         }};
         if(!string(parsed.parent)||!string(parsed.child)||in.size()-offset!=56) { return false; }
-        for(double& value:parsed.values) { auto bits{get(in.data()+offset,8)}; std::memcpy(&value,&bits,8); offset+=8; }
+        if constexpr(std::endian::native==std::endian::little && sizeof(double)==8)
+        {
+            std::memcpy(parsed.values.data(),in.data()+offset,56u);
+        }
+        else
+        {
+            for(double& value:parsed.values) { auto bits{get(in.data()+offset,8)}; std::memcpy(&value,&bits,8); offset+=8; }
+        }
         if(!valid_transform(parsed)) { return false; }
         t=std::move(parsed); return true;
     }

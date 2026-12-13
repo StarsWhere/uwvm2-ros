@@ -20,6 +20,7 @@
 # include <utility>
 # if defined(__linux__)
 #  include <fcntl.h>
+#  include <sys/mman.h>
 #  include <sys/stat.h>
 #  include <sys/statfs.h>
 #  include <sys/sysmacros.h>
@@ -87,24 +88,70 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache::self_executable
     inline identity_state& state() noexcept;
 # endif
 
-    [[nodiscard]] inline bool anchor_is_main_image(int proc_fd, struct ::stat const& image) noexcept
+    struct image_mapping_range
+    {
+        ::std::uintptr_t begin{};
+        ::std::uintptr_t end{};
+    };
+
+    struct authenticated_image_layout
+    {
+        ::std::uintptr_t anchor{};
+        ::std::array<image_mapping_range, 32uz> ranges{};
+        ::std::size_t count{};
+
+        [[nodiscard]] constexpr bool contains(::std::uintptr_t addr) const noexcept
+        {
+            if(addr == 0u) { return false; }
+            for(::std::size_t i{}; i != count; ++i)
+            {
+                if(ranges[i].begin <= addr && addr < ranges[i].end) { return true; }
+            }
+            return false;
+        }
+    };
+
+    [[nodiscard]] inline ::std::uintptr_t anchor_address() noexcept
     {
 # if !defined(__GNUC__) && !defined(__clang__)
+        return 0u;
+# else
+        if(::uwvm2_runtime_cache_image_anchor == nullptr) { return 0u; }
+        return reinterpret_cast<::std::uintptr_t>(&::uwvm2_runtime_cache_image_anchor);
+# endif
+    }
+
+    [[nodiscard]] inline bool scan_main_image_mappings(int proc_fd,
+                                                       struct ::stat const& image,
+                                                       image_mapping_range* out_ranges,
+                                                       ::std::size_t cap,
+                                                       ::std::size_t& out_count) noexcept
+    {
+        out_count = 0uz;
+# if !defined(__GNUC__) && !defined(__clang__)
+        (void)proc_fd;
+        (void)image;
+        (void)out_ranges;
+        (void)cap;
         return false;
 # else
-        if(::uwvm2_runtime_cache_image_anchor == nullptr) { return false; }
-        auto const address{reinterpret_cast<::std::uintptr_t>(&::uwvm2_runtime_cache_image_anchor)};
+        auto const address{anchor_address()};
+        if(address == 0u) { return false; }
         owned_fd maps{::openat(proc_fd, "maps", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
         if(!maps) { return false; }
         char line[1024]{};
         ::std::size_t used{};
         ::std::size_t total{};
         char buffer[4096]{};
+        bool anchor_ok{};
+        auto const img_ino{static_cast<unsigned long long>(image.st_ino)};
+        auto const img_major{static_cast<unsigned>(::major(image.st_dev))};
+        auto const img_minor{static_cast<unsigned>(::minor(image.st_dev))};
         for(;;)
         {
             auto const count{::read(maps.value, buffer, sizeof(buffer))};
             if(count < 0) { if(errno == EINTR) { continue; } return false; }
-            if(count == 0) { return false; }
+            if(count == 0) { return anchor_ok && used == 0uz; }
             if(total > 16uz * 1024uz * 1024uz - static_cast<::std::size_t>(count)) { return false; }
             total += static_cast<::std::size_t>(count);
             for(::std::size_t i{}; i != static_cast<::std::size_t>(count); ++i)
@@ -121,16 +168,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache::self_executable
                 char perms[5]{};
                 if(::std::sscanf(line, "%llx-%llx %4s %llx %x:%x %llu", &start, &end, perms, &offset,
                                  &device_major, &device_minor, &inode) != 7) { return false; }
+                bool const same_file{inode == img_ino && device_major == img_major && device_minor == img_minor};
                 if(start <= address && address < end)
                 {
-                    return perms[2] == 'x' && inode == static_cast<unsigned long long>(image.st_ino) &&
-                           device_major == static_cast<unsigned>(::major(image.st_dev)) &&
-                           device_minor == static_cast<unsigned>(::minor(image.st_dev));
+                    if(perms[2] != 'x' || !same_file) { return false; }
+                    anchor_ok = true;
+                    if(out_ranges == nullptr || cap == 0uz) { return true; }
+                }
+                if(same_file && out_ranges != nullptr && out_count < cap && start < end)
+                {
+                    out_ranges[out_count++] = {static_cast<::std::uintptr_t>(start), static_cast<::std::uintptr_t>(end)};
                 }
                 used = 0uz;
             }
         }
 # endif
+    }
+
+    [[nodiscard]] inline bool anchor_is_main_image(int proc_fd, struct ::stat const& image) noexcept
+    {
+        ::std::size_t ignored{};
+        return scan_main_image_mappings(proc_fd, image, nullptr, 0uz, ignored);
     }
 
     class identity_state final
@@ -139,6 +197,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache::self_executable
         owned_fd image{};
         struct ::stat captured{};
         digest_type digest{};
+        ::std::array<image_mapping_range, 32uz> main_image_ranges_{};
+        ::std::size_t main_image_range_count_{};
         bool initialized{};
         ::std::atomic_bool invalidated{};
 
@@ -153,7 +213,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache::self_executable
             if(::fstatfs(proc.value, &proc_type) != 0 || proc_type.f_type != 0x9fa0 /* PROC_SUPER_MAGIC */) { return; }
             owned_fd candidate{::openat(proc.value, "exe", O_RDONLY | O_CLOEXEC)};
             if(!candidate || ::fstat(candidate.value, &captured) != 0 || !S_ISREG(captured.st_mode) || captured.st_size <= 0 ||
-               static_cast<::std::uintmax_t>(captured.st_size) > (1ull << 34u) || !anchor_is_main_image(proc.value, captured)) { return; }
+               static_cast<::std::uintmax_t>(captured.st_size) > (1ull << 34u) ||
+               !scan_main_image_mappings(proc.value, captured, main_image_ranges_.data(), main_image_ranges_.size(), main_image_range_count_)) { return; }
 
 # if defined(UWVM_RUNTIME_LLVM_JIT_CACHE_USE_OPENSSL_ED25519)
             // The signed-cache build already owns OpenSSL. Its SHA-256
@@ -167,25 +228,65 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache::self_executable
             // Standalone identity readers may be built without the signed cache.
             ::fast_io::sha256_context hash{};
 # endif
-            constexpr ::std::size_t kPreferredChunkBytes{262144uz};
-            ::std::byte fallback_bytes[4096]{};
-            ::std::unique_ptr<::std::byte[]> heap_bytes{new(::std::nothrow) ::std::byte[kPreferredChunkBytes]};
-            ::std::byte* const chunk_ptr{heap_bytes ? heap_bytes.get() : fallback_bytes};
-            ::std::size_t const chunk_cap{heap_bytes ? kPreferredChunkBytes : sizeof(fallback_bytes)};
-            ::off_t offset{};
-            while(offset != captured.st_size)
+            struct mapped_region
             {
-                auto remaining{static_cast<::std::uintmax_t>(captured.st_size - offset)};
-                auto const amount{remaining > chunk_cap ? chunk_cap : static_cast<::std::size_t>(remaining)};
-                auto const count{::pread(candidate.value, chunk_ptr, amount, offset)};
-                if(count < 0) { if(errno == EINTR) { continue; } return; }
-                if(count == 0) { return; }
-# if defined(UWVM_RUNTIME_LLVM_JIT_CACHE_USE_OPENSSL_ED25519)
-                if(::EVP_DigestUpdate(hash.get(), chunk_ptr, static_cast<::std::size_t>(count)) != 1) { return; }
-# else
-                hash.update(chunk_ptr, chunk_ptr + count);
+                void* addr{MAP_FAILED};
+                ::std::size_t size{};
+                ~mapped_region()
+                {
+                    if(addr != MAP_FAILED && size != 0uz) { ::munmap(addr, size); }
+                }
+            };
+            bool used_mmap{};
+            auto const file_size_u{static_cast<::std::uintmax_t>(captured.st_size)};
+            if(file_size_u <= static_cast<::std::uintmax_t>((::std::numeric_limits<::std::size_t>::max)()))
+            {
+                auto const map_size{static_cast<::std::size_t>(file_size_u)};
+                mapped_region region{::mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, candidate.value, 0), map_size};
+                if(region.addr != MAP_FAILED)
+                {
+# ifdef POSIX_MADV_SEQUENTIAL
+                    static_cast<void>(::posix_madvise(region.addr, map_size, POSIX_MADV_SEQUENTIAL));
 # endif
-                offset += count;
+                    auto const* const ptr{static_cast<::std::byte const*>(region.addr)};
+                    constexpr ::std::size_t kHashChunkBytes{64uz * 1024uz * 1024uz};
+                    ::std::size_t hashed{};
+                    while(hashed != map_size)
+                    {
+                        auto const remaining{map_size - hashed};
+                        auto const amount{remaining > kHashChunkBytes ? kHashChunkBytes : remaining};
+# if defined(UWVM_RUNTIME_LLVM_JIT_CACHE_USE_OPENSSL_ED25519)
+                        if(::EVP_DigestUpdate(hash.get(), ptr + hashed, amount) != 1) { return; }
+# else
+                        hash.update(ptr + hashed, ptr + hashed + amount);
+# endif
+                        hashed += amount;
+                    }
+                    used_mmap = true;
+                }
+            }
+            if(!used_mmap)
+            {
+                constexpr ::std::size_t kPreferredChunkBytes{262144uz};
+                ::std::byte fallback_bytes[4096]{};
+                ::std::unique_ptr<::std::byte[]> heap_bytes{new(::std::nothrow) ::std::byte[kPreferredChunkBytes]};
+                ::std::byte* const chunk_ptr{heap_bytes ? heap_bytes.get() : fallback_bytes};
+                ::std::size_t const chunk_cap{heap_bytes ? kPreferredChunkBytes : sizeof(fallback_bytes)};
+                ::off_t offset{};
+                while(offset != captured.st_size)
+                {
+                    auto remaining{static_cast<::std::uintmax_t>(captured.st_size - offset)};
+                    auto const amount{remaining > chunk_cap ? chunk_cap : static_cast<::std::size_t>(remaining)};
+                    auto const count{::pread(candidate.value, chunk_ptr, amount, offset)};
+                    if(count < 0) { if(errno == EINTR) { continue; } return; }
+                    if(count == 0) { return; }
+# if defined(UWVM_RUNTIME_LLVM_JIT_CACHE_USE_OPENSSL_ED25519)
+                    if(::EVP_DigestUpdate(hash.get(), chunk_ptr, static_cast<::std::size_t>(count)) != 1) { return; }
+# else
+                    hash.update(chunk_ptr, chunk_ptr + count);
+# endif
+                    offset += count;
+                }
             }
             struct ::stat after{};
             ::std::byte extra{};
@@ -226,6 +327,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache::self_executable
             out = digest;
             return true;
         }
+        [[nodiscard]] bool read_current_layout(authenticated_image_layout& out) noexcept
+        {
+            if(!current() || main_image_range_count_ == 0uz) { return false; }
+            out.anchor = anchor_address();
+            out.ranges = main_image_ranges_;
+            out.count = main_image_range_count_;
+            return out.anchor != 0u;
+        }
     };
 
 # if defined(__GNUC__) || defined(__clang__)
@@ -255,6 +364,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache::self_executable
         // A path obtained from GetModuleFileName/GetMappedFileName or a later
         // CreateFile is not proof of the currently mapped main image object.
         // No pathname/constant/version fallback on unsupported platforms.
+        (void)out;
+        return false;
+#endif
+    }
+
+    [[nodiscard]] inline bool current_layout(authenticated_image_layout& out) noexcept
+    {
+#if defined(__linux__)
+        return state().read_current_layout(out);
+#else
         (void)out;
         return false;
 #endif

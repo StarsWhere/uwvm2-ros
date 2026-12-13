@@ -40,6 +40,7 @@
 # include <uwvm2/utils/container/impl.h>  // Direct dependency, matching loader.cppm.
 # include <uwvm2/utils/debug/impl.h>
 # include <uwvm2/utils/madvise/impl.h>
+# include <uwvm2/utils/thread/impl.h>
 # include <uwvm2/parser/wasm/base/impl.h>
 # include <uwvm2/parser/wasm/concepts/impl.h>
 # include <uwvm2/parser/wasm/standard/impl.h>
@@ -206,14 +207,44 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
             namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
             namespace files = ::uwvm2::uwvm::wasm::storage;
             using file_type = ::uwvm2::uwvm::wasm::type::wasm_file_t;
-            auto find = [](policy::owned_name const& key) noexcept -> file_type const*
+            auto find_silent = [](policy::owned_name const& key) noexcept -> file_type const*
             {
                 policy::name_view const name{key.data(), key.size()};
                 if(files::active_execute_wasm().module_name == name) { return &files::active_execute_wasm(); }
                 for(auto const& file : files::active_preloaded_wasm()) { if(file.module_name == name) { return &file; } }
-                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] Unknown Wasm policy module: ", name);
                 return nullptr;
             };
+            auto find = [&](policy::owned_name const& key) noexcept -> file_type const*
+            {
+                if(auto const* file{find_silent(key)}; file != nullptr) { return file; }
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] Unknown Wasm policy module: ", key);
+                return nullptr;
+            };
+#ifdef UWVM_UTILS_HAS_FAST_IO_NATIVE_THREAD
+            ::std::size_t max_compile_threads{::uwvm2::utils::thread::hardware_concurrency()};
+            if(max_compile_threads == 0uz) [[unlikely]] { max_compile_threads = 1uz; }
+#else
+            constexpr ::std::size_t max_compile_threads{1uz};
+#endif
+            auto check_compile_threads = [&](policy::layer const& layer, policy::name_view scope_name) noexcept -> bool
+            {
+                if(!layer.translation.compile_threads_policy ||
+                   *layer.translation.compile_threads_policy != ::uwvm2::uwvm::runtime::runtime_mode::runtime_compile_threads_policy_t::numeric)
+                { return true; }
+                auto const requested{layer.translation.compile_threads_count};
+                if(requested >= 0 && !layer.translation.compile_threads_max_offset) { return true; }
+                using threads_unsigned = ::std::make_unsigned_t<::uwvm2::uwvm::runtime::runtime_mode::runtime_compile_threads_type>;
+                auto const requested_abs{static_cast<threads_unsigned>(0u) - static_cast<threads_unsigned>(requested)};
+                if(requested_abs > static_cast<threads_unsigned>(max_compile_threads))
+                {
+                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                        u8"uwvm: [error] Invalid negative runtime.compile-threads setting in ", scope_name,
+                        u8" (requested=", requested, u8", detected-max=", max_compile_threads, u8").");
+                    return false;
+                }
+                return true;
+            };
+            if(!check_compile_threads(policy::global, u8"global scope")) { return false; }
             for(auto const& [name, group] : policy::groups)
             {
                 if(!group.has_settings)
@@ -221,9 +252,16 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                     ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] Wasm policy group has no settings: ", name);
                     return false;
                 }
-                if(group.has_members) { continue; }
-                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] Wasm policy group has no members: ", name);
-                return false;
+                if(!group.has_members)
+                {
+                    ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, u8"uwvm: [error] Wasm policy group has no members: ", name);
+                    return false;
+                }
+                if(!check_compile_threads(group.settings, policy::name_view{name.data(), name.size()})) { return false; }
+            }
+            for(auto const& [name, single] : policy::singles)
+            {
+                if(!check_compile_threads(single, policy::name_view{name.data(), name.size()})) { return false; }
             }
             for(auto const& entry : policy::global_modules) { if(!find(entry.first)) { return false; } }
             for(auto const& entry : policy::singles) { if(!find(entry.first)) { return false; } }
@@ -256,6 +294,39 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                     return false;
                 }
             }
+            for(auto const& [name, backends] : policy::memory_backends)
+            {
+                auto const* file{find(name)};
+                if(file == nullptr || file->binfmt_ver != 1u) { return false; }
+                auto const& imports{imported_memories(*file, ::uwvm2::uwvm::wasm::feature::all_features)};
+                auto const& locals{local_memories(*file, ::uwvm2::uwvm::wasm::feature::all_features)};
+                auto const owner_it{policy::owner_backends.find(name)};
+                for(auto const& [index, backend] : backends)
+                {
+                    static_cast<void>(backend);
+                    if(index < imports.size())
+                    {
+                        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                            u8"uwvm: [error] Tag backend requires a locally defined WasmMTE memory (imported memory index cannot own backing storage): ",
+                            name, u8" [", index, u8"]");
+                        return false;
+                    }
+                    auto const local_idx{index - imports.size()};
+                    if(local_idx >= locals.size() || !::uwvm2::extension::memtag::is_tagged_memory(locals.index_unchecked(local_idx)))
+                    {
+                        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                            u8"uwvm: [error] Tag backend requires a local WasmMTE memory: ", name, u8" [", index, u8"]");
+                        return false;
+                    }
+                    if(owner_it != policy::owner_backends.end() && owner_it->second.contains(local_idx))
+                    {
+                        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                            u8"uwvm: [error] Duplicate Wasm memory tag backend for module ", name,
+                            u8", memory [", index, u8"] (local definition [", local_idx, u8"]).");
+                        return false;
+                    }
+                }
+            }
             for(auto const& [name, modes] : policy::memory_modes)
             {
                 auto const* file{find(name)};
@@ -276,6 +347,76 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::run
                     ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
                         u8"uwvm: [error] Wasm memory tag policy requires a WasmMTE memory: ", name, u8" [", index, u8"]");
                     return false;
+                }
+            }
+            auto report_bad_local_memory = [](
+                ::uwvm2::utils::container::u8string const& name,
+                ::std::size_t index,
+                ::std::size_t local_count,
+                ::std::size_t import_count,
+                ::uwvm2::utils::container::u8string_view import_reason) noexcept
+            {
+                using sv = ::uwvm2::utils::container::u8string_view;
+                auto const prefix{
+                    local_count == 0uz
+                        ? sv{u8"uwvm: [error] Unknown local memory definition (module defines none): "}
+                        : (index < import_count
+                            ? import_reason
+                            : sv{u8"uwvm: [error] Unknown local memory definition (out-of-range memory index): "})};
+                ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output, prefix, name, u8" [", index, u8"]");
+            };
+            for(auto const& [name, limits] : policy::memory_page_limits)
+            {
+                auto const* file{find(name)};
+                if(file == nullptr || file->binfmt_ver != 1u) { return false; }
+                auto const& imports{imported_memories(*file, ::uwvm2::uwvm::wasm::feature::all_features)};
+                auto const& locals{local_memories(*file, ::uwvm2::uwvm::wasm::feature::all_features)};
+                auto const* cfg{files::find_configured_module_memory_limit_const(policy::name_view{name.data(), name.size()})};
+                for(auto const& [index, pages] : limits)
+                {
+                    static_cast<void>(pages);
+                    if(index < imports.size() || index - imports.size() >= locals.size())
+                    {
+                        report_bad_local_memory(
+                            name, index, locals.size(), imports.size(),
+                            u8"uwvm: [error] runtime.memory-pages requires a locally defined memory index: ");
+                        return false;
+                    }
+                    auto const local_idx{index - imports.size()};
+                    if(cfg != nullptr && cfg->local_defined_memory_limits.contains(local_idx))
+                    {
+                        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                            u8"uwvm: [error] Duplicate memory page policy for module ", name,
+                            u8", memory [", index, u8"] (local definition [", local_idx, u8"]).");
+                        return false;
+                    }
+                }
+            }
+            for(auto const& [name, reservations] : policy::memory_reservations)
+            {
+                auto const* file{find(name)};
+                if(file == nullptr || file->binfmt_ver != 1u) { return false; }
+                auto const& imports{imported_memories(*file, ::uwvm2::uwvm::wasm::feature::all_features)};
+                auto const& locals{local_memories(*file, ::uwvm2::uwvm::wasm::feature::all_features)};
+                auto const* cfg{files::find_configured_module_memory_limit_const(policy::name_view{name.data(), name.size()})};
+                for(auto const& [index, bytes] : reservations)
+                {
+                    static_cast<void>(bytes);
+                    if(index < imports.size() || index - imports.size() >= locals.size())
+                    {
+                        report_bad_local_memory(
+                            name, index, locals.size(), imports.size(),
+                            u8"uwvm: [error] runtime.memory-reservation-bytes requires a locally defined memory index: ");
+                        return false;
+                    }
+                    auto const local_idx{index - imports.size()};
+                    if(cfg != nullptr && cfg->local_defined_mmap_reservations.contains(local_idx))
+                    {
+                        ::fast_io::io::perrln(::uwvm2::uwvm::io::u8log_output,
+                            u8"uwvm: [error] Duplicate memory reservation policy for module ", name,
+                            u8", memory [", index, u8"] (local definition [", local_idx, u8"]).");
+                        return false;
+                    }
                 }
             }
             for(auto const& [name, limits] : files::configured_module_memory_limit)

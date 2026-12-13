@@ -492,7 +492,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::loader
                     {
                         namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
                         policy_identity = rename_module_name;
-                        if(policy_identity.empty() && (!policy::singles.empty() || !policy::membership.empty()))
+                        if(policy_identity.empty() && (!policy::singles.empty() || !policy::membership.empty() || !policy::global_modules.empty()))
                         {
                             policy_identity = source_input::policy_module_name(reinterpret_cast<char8_t const*>(wf.source_cbegin()),
                                 reinterpret_cast<char8_t const*>(wf.source_cend()), load_file_name);

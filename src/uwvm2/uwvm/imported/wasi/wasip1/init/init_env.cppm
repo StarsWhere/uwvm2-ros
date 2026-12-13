@@ -71,6 +71,7 @@ import uwvm2.uwvm.cmdline;
 import uwvm2.uwvm.wasm.base;
 import uwvm2.uwvm.wasm.storage;
 import uwvm2.uwvm.imported.wasi.wasip1.storage;
+import uwvm2.uwvm.crtmain.global;
 
 #ifndef UWVM_MODULE
 # define UWVM_MODULE

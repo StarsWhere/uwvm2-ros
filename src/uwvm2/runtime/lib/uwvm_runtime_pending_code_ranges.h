@@ -5,8 +5,10 @@
  *************************************************************/
 #pragma once
 #include <uwvm2/utils/container/standard.h>
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <vector>
 #include "uwvm_runtime_loaded_function_ranges.h"
 #include "uwvm_runtime_native_provenance_rows.h"
@@ -87,6 +89,59 @@ namespace uwvm2::runtime::lib::details
         }
 #endif
         ::llvm::ExecutionEngine* engine{};
+        ::std::string_view entry_module_prefix_{};
+        ::std::size_t entry_import_func_count_{};
+        ::std::uintptr_t* entry_raw_addrs_{};
+        ::std::uintptr_t* entry_typed_addrs_{};
+        ::std::size_t entry_local_func_count_{};
+
+        void zero_direct_entry_capture_slots() noexcept
+        {
+            if(entry_raw_addrs_ != nullptr) { ::std::fill_n(entry_raw_addrs_, entry_local_func_count_, ::std::uintptr_t{}); }
+            if(entry_typed_addrs_ != nullptr) { ::std::fill_n(entry_typed_addrs_, entry_local_func_count_, ::std::uintptr_t{}); }
+        }
+
+        void clear_direct_entry_capture() noexcept
+        {
+            entry_module_prefix_ = {};
+            entry_import_func_count_ = 0uz;
+            entry_raw_addrs_ = nullptr;
+            entry_typed_addrs_ = nullptr;
+            entry_local_func_count_ = 0uz;
+        }
+
+        void record_direct_entry_symbol(::llvm::StringRef name, ::std::uintptr_t begin) const noexcept
+        {
+            if(entry_local_func_count_ == 0uz || entry_module_prefix_.empty()) { return; }
+            ::std::string_view sv{name.data(), name.size()};
+            if(!sv.starts_with(entry_module_prefix_)) { return; }
+            sv.remove_prefix(entry_module_prefix_.size());
+            ::std::uintptr_t* target{};
+            if(sv.starts_with("_raw_func_"))
+            {
+                sv.remove_prefix(10uz);
+                target = entry_raw_addrs_;
+            }
+            else if(sv.starts_with("_func_"))
+            {
+                sv.remove_prefix(6uz);
+                target = entry_typed_addrs_;
+            }
+            else { return; }
+            if(target == nullptr || sv.empty() || (sv.size() > 1uz && sv[0] == '0')) { return; }
+            ::std::uint_least64_t parsed{};
+            for(char ch: sv)
+            {
+                if(ch < '0' || ch > '9') { return; }
+                auto const digit{static_cast<::std::uint_least64_t>(ch - '0')};
+                if(parsed > ((::std::numeric_limits<::std::uint_least64_t>::max)() - digit) / 10u) { return; }
+                parsed = parsed * 10u + digit;
+            }
+            if(parsed < static_cast<::std::uint_least64_t>(entry_import_func_count_)) { return; }
+            auto const rel{parsed - static_cast<::std::uint_least64_t>(entry_import_func_count_)};
+            if(rel >= static_cast<::std::uint_least64_t>(entry_local_func_count_)) { return; }
+            target[static_cast<::std::size_t>(rel)] = begin;
+        }
 
         void revoke_observation() noexcept
         {
@@ -95,6 +150,8 @@ namespace uwvm2::runtime::lib::details
             // available to resolution, publication, or a later notification.
             observation_failed_ = true;
             pending.clear(); pending_functions.clear();
+            zero_direct_entry_capture_slots();
+            clear_direct_entry_capture();
             debug_full_capture_ = false;
             debug_native_rows_.invalidate_runtime_generation();
 #if defined(UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF) && UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF == 1
@@ -105,6 +162,7 @@ namespace uwvm2::runtime::lib::details
 
         void detach() noexcept
         {
+            clear_direct_entry_capture();
             if(engine == nullptr) { return; }
             engine->UnregisterJITEventListener(this);
             // Unregister before this listener can die. Moving the engine's owner
@@ -153,6 +211,22 @@ namespace uwvm2::runtime::lib::details
             else { debug_full_capture_ = false; debug_native_rows_.invalidate_runtime_generation(); }
         }
 
+        void configure_direct_entry_capture(::std::string_view prefix,
+                                            ::std::size_t import_func_count,
+                                            ::std::uintptr_t* raw_addrs,
+                                            ::std::uintptr_t* typed_addrs,
+                                            ::std::size_t local_func_count) noexcept
+        {
+            if(engine != nullptr && !committed_ && !observation_failed_)
+            {
+                entry_module_prefix_ = prefix;
+                entry_import_func_count_ = import_func_count;
+                entry_raw_addrs_ = raw_addrs;
+                entry_typed_addrs_ = typed_addrs;
+                entry_local_func_count_ = local_func_count;
+            }
+        }
+
         void notifyObjectLoaded(ObjectKey key, ::llvm::object::ObjectFile const& object,
                                 ::llvm::RuntimeDyld::LoadedObjectInfo const& loaded) noexcept override
         {
@@ -170,9 +244,11 @@ namespace uwvm2::runtime::lib::details
                 if(begin == 0u || size == 0u || begin + size <= begin) { continue; }
                 pending.push_back({begin, size});
             }
-            for_each_llvm_jit_loaded_function_range(object, loaded,
-                [this](::std::uintptr_t begin, ::std::uintptr_t size)
-                { pending_functions.push_back({begin, size}); });
+            for_each_llvm_jit_loaded_function_range(
+                object,
+                loaded,
+                [this](::std::uintptr_t begin, ::std::uintptr_t size) { pending_functions.push_back({begin, size}); },
+                [this](::llvm::StringRef name, ::std::uintptr_t begin) noexcept { record_direct_entry_symbol(name, begin); });
 #if defined(UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF) && UWVM_EXPERIMENTAL_NATIVE_EH_PRIVATE_LEAF == 1
             observe_private_explicit_elf_symbols(object, loaded);
 #endif

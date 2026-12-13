@@ -850,8 +850,17 @@
                     }
                 }
                 if(actual.cancellation().stop_requested()) { return {completion::cancelled, {}, 0}; }
+#if defined(UWVM) && !defined(UWVM_MODULE)
+                ::uwvm2::uwvm::global::record_total_wasm_time_start();
+#endif
                 auto const launched{actual.launch(::std::move(work), argument_)};
-                if(launched.tid < 0) { return fail(completion::native_failure, launched.native_error != 0 ? launched.native_error : EINVAL); }
+                if(launched.tid < 0)
+                {
+#if defined(UWVM) && !defined(UWVM_MODULE)
+                    ::uwvm2::uwvm::global::discard_total_wasm_time_record();
+#endif
+                    return fail(completion::native_failure, launched.native_error != 0 ? launched.native_error : EINVAL);
+                }
                 return {completion::launched, launched, 0};
             }
         };

@@ -982,6 +982,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::storage
             return checks;
         }
         ::uwvm2::uwvm::runtime::runtime_mode::module_translation_policy translation{};
+        ::std::optional<::std::uint_least64_t> memory_reservation_bytes{};
         // Native initializer and actual segment installation publish this cold
         // state. It is never read by ordinary memory/field guest instructions.
         ::uwvm2::runtime::gc::instance_collection_phase gc_collection_phase{};

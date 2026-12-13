@@ -15,6 +15,30 @@
             bool reference_dispatch{},shared_scalars{};
         };
 
+        [[nodiscard]] static ::std::uint64_t threaded_memtag_capability_word() noexcept
+        {
+            namespace mt=::uwvm2::extension::memtag;
+            auto const hw=mt::hardware_mte::query_capabilities();
+            auto const& x86=mt::software_x86::host_features;
+            return (mt::store_only_requested()?1ull:0ull) |
+                   (mt::asymmetric_requested()?(1ull<<1u):0ull) |
+                   (mt::logging_requested()?(1ull<<2u):0ull) |
+                   (mt::hardware_checked_access_requested()?(1ull<<3u):0ull) |
+                   (::uwvm_study::memtag_loop::requested()?(1ull<<4u):0ull) |
+                   (::uwvm2::runtime::compiler::shared::strict_float::needs_extended_rounding?(1ull<<5u):0ull) |
+                   (x86.bmi2_popcnt?(1ull<<6u):0ull) |
+                   (x86.avx2?(1ull<<7u):0ull) |
+                   (x86.avx512bw?(1ull<<8u):0ull) |
+                   (hw.checked_mappings?(1ull<<9u):0ull) |
+                   (hw.asymmetric_faults?(1ull<<10u):0ull) |
+                   (hw.tagged_fault_address?(1ull<<11u):0ull) |
+                   (hw.store_only_checking?(1ull<<12u):0ull) |
+                   (hw.canonical_tags?(1ull<<13u):0ull) |
+                   (hw.no_address_tags?(1ull<<14u):0ull) |
+                   (hw.darwin_emte_detected?(1ull<<15u):0ull) |
+                   ((static_cast<::std::uint64_t>(hw.minimum_architectural_version)&15ull)<<16u);
+        }
+
         // For this closed instruction family the frontend reads immutable Wasm
         // declarations, the selected target/profile and one shared native
         // memory. Tagged code additionally requires the exact pinned shadow
@@ -25,7 +49,7 @@
             namespace mt=::uwvm2::extension::memtag;
             namespace emit=::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
             auto const& mod=*module_;
-            if(mt::deferred_asynchronous_requested() || mt::hardware_checked_access_requested() || mt::logging_requested() ||
+            if(mt::deferred_asynchronous_requested() || mt::asymmetric_requested() || mt::hardware_checked_access_requested() || mt::logging_requested() ||
                mod.imported_memory_vec_storage.size()!=1u || !mod.local_defined_memory_vec_storage.empty() ||
                !mod.imported_global_vec_storage.empty() || !mod.imported_table_vec_storage.empty() ||
                !mod.imported_tag_vec_storage.empty() || !mod.local_defined_tag_vec_storage.empty() ||
@@ -78,6 +102,11 @@
             for(auto n:info.effective_page_limits->policy_identity())word(n);
             string(target.getTargetCPU());string(target.getTargetFeatureString());string(target.getTargetTriple().str());
             string(target.createDataLayout().getStringRepresentation());
+            auto const target_id{::uwvm2::runtime::llvm_jit_cache::target_machine_identity(target)};
+            string(::llvm::StringRef{reinterpret_cast<char const*>(target_id.data()),target_id.size()});
+            word(static_cast<::std::uint64_t>(mt::selected_fault_delivery.load(::std::memory_order_relaxed)));
+            word(threaded_memtag_capability_word());
+            word(static_cast<::std::uint64_t>(mt::hardware_mte::dczid_block_bytes()));
             return key.valid();
         }
 

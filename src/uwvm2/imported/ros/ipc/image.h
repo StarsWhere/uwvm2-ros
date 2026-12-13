@@ -74,6 +74,14 @@ namespace uwvm2::imported::ros::ipc
     }
     inline ::uwvm2::utils::container::std_vector<std::uint8_t> encode_image_view(image_view const& in)
     {
+        if(!in.data && in.data_size != 0u)
+        {
+#if defined(__cpp_exceptions)
+            throw std::invalid_argument("canonical Image view has null pixel pointer with nonzero size");
+#else
+            std::terminate();
+#endif
+        }
         ::uwvm2::utils::container::std_vector<std::uint8_t> b;
         std::size_t total{37};
         for(auto length:{in.frame_id.size(),in.encoding.size(),in.data_size})
@@ -88,13 +96,26 @@ namespace uwvm2::imported::ros::ipc
             }
             total+=length;
         }
+        std::size_t const prefix{total-in.data_size};
         b.reserve(total);
-        put(b,in.sequence,4); put(b,in.seconds,4); put(b,in.nanoseconds,4); put(b,in.frame_id.size(),4);
-        if(!in.frame_id.empty()) { b.insert(b.end(),in.frame_id.begin(),in.frame_id.end()); }
-        put(b,in.height,4); put(b,in.width,4); put(b,in.encoding.size(),4);
-        if(!in.encoding.empty()) { b.insert(b.end(),in.encoding.begin(),in.encoding.end()); }
-        put(b,in.bigendian?1:0,1); put(b,in.step,4); put(b,in.data_size,4);
-        if(in.data_size) { b.insert(b.end(),in.data,in.data+in.data_size); }return b;
+        b.resize(prefix);
+        auto* dst{b.data()};
+        put_le(dst,in.sequence,4);
+        put_le(dst+4,in.seconds,4);
+        put_le(dst+8,in.nanoseconds,4);
+        put_le(dst+12,in.frame_id.size(),4);
+        std::size_t at{16};
+        if(!in.frame_id.empty()) { std::memcpy(dst+at,in.frame_id.data(),in.frame_id.size()); at+=in.frame_id.size(); }
+        put_le(dst+at,in.height,4);
+        put_le(dst+at+4,in.width,4);
+        put_le(dst+at+8,in.encoding.size(),4);
+        at+=12;
+        if(!in.encoding.empty()) { std::memcpy(dst+at,in.encoding.data(),in.encoding.size()); at+=in.encoding.size(); }
+        dst[at]=in.bigendian?1u:0u;
+        put_le(dst+at+1,in.step,4);
+        put_le(dst+at+5,in.data_size,4);
+        if(in.data_size) { b.insert(b.end(),in.data,in.data+in.data_size); }
+        return b;
     }
     inline ::uwvm2::utils::container::std_vector<std::uint8_t> encode_image(image const& in)
     {

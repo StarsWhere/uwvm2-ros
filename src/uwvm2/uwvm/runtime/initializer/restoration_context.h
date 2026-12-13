@@ -1055,9 +1055,14 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::initializer
                 for(auto& [name, module] : modules)
                 {
                     auto const* config{world_.find_memory_limit(name)};
+                    auto const imports{module.imported_memory_vec_storage.size()};
+                    auto const* mod_res{module.memory_reservation_bytes ? ::std::addressof(*module.memory_reservation_bytes) : nullptr};
                     ::std::size_t index{};
                     for(auto& local : module.local_defined_memory_vec_storage)
-                    { details::configure_mmap_owner(local, config, index++, reservation_plan); }
+                    {
+                        details::configure_mmap_owner(local, config, index, reservation_plan, name, imports + index, mod_res);
+                        ++index;
+                    }
                 }
                 // Actual in-map addresses are now stable. No original global/table
                 // initializer runs and no ref value is read from an uninitialized slot.

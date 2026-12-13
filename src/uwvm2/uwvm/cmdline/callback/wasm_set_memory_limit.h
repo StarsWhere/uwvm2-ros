@@ -252,6 +252,31 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
                 currp4->type = ::uwvm2::utils::cmdline::parameter_parsing_results_type::occupied_arg;
                 parsed_max_present = true;
             }
+            else if(!currp4->str.empty())
+            {
+                bool all_digits{true};
+                for(auto const ch : currp4->str)
+                {
+                    if(ch < u8'0' || ch > u8'9') { all_digits = false; break; }
+                }
+                if(all_digits) [[unlikely]]
+                {
+                    ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
+                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RST_ALL_AND_SET_WHITE),
+                                        u8"uwvm: ",
+                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_RED),
+                                        u8"[error] ",
+                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_WHITE),
+                                        u8"Invalid maximum memory limit: \"",
+                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_CYAN),
+                                        currp4->str,
+                                        ::uwvm2::uwvm::utils::ansies::diagnostic_color(UWVM_COLOR_U8_WHITE),
+                                        u8"\". Usage: ",
+                                        ::uwvm2::utils::cmdline::print_usage(::uwvm2::uwvm::cmdline::params::wasm_set_memory_limit),
+                                        u8"\n\n");
+                    return ::uwvm2::utils::cmdline::parameter_return_type::return_m1_imme;
+                }
+            }
         }
 
         if(parsed_max_present && parsed_max < parsed_min) [[unlikely]]

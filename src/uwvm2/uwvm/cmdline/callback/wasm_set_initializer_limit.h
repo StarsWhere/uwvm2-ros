@@ -120,24 +120,35 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::cmdline::params::details
         }
 
         auto& lim{::uwvm2::uwvm::runtime::initializer::initializer_limit};
+        auto const token_equals = [](::uwvm2::utils::container::u8string_view a, ::uwvm2::utils::container::u8string_view b) constexpr noexcept
+        {
+            if(a.size() != b.size()) { return false; }
+            for(::std::size_t i{}; i != a.size(); ++i)
+            {
+                auto const ca{a.index_unchecked(i) == u8'-' ? u8'_' : a.index_unchecked(i)};
+                auto const cb{b.index_unchecked(i) == u8'-' ? u8'_' : b.index_unchecked(i)};
+                if(ca != cb) { return false; }
+            }
+            return true;
+        };
 
-        if(set_type_name == u8"runtime_modules") { lim.max_runtime_modules = limit; }
-        else if(set_type_name == u8"imported_functions") { lim.max_imported_functions = limit; }
-        else if(set_type_name == u8"imported_tables") { lim.max_imported_tables = limit; }
-        else if(set_type_name == u8"imported_memories") { lim.max_imported_memories = limit; }
-        else if(set_type_name == u8"imported_globals") { lim.max_imported_globals = limit; }
-        else if(set_type_name == u8"imported_tags") { lim.max_imported_tags = limit; }
-        else if(set_type_name == u8"local_defined_functions") { lim.max_local_defined_functions = limit; }
-        else if(set_type_name == u8"local_defined_codes") { lim.max_local_defined_codes = limit; }
-        else if(set_type_name == u8"local_defined_tables") { lim.max_local_defined_tables = limit; }
-        else if(set_type_name == u8"local_defined_memories") { lim.max_local_defined_memories = limit; }
-        else if(set_type_name == u8"local_defined_globals") { lim.max_local_defined_globals = limit; }
-        else if(set_type_name == u8"local_defined_tags") { lim.max_local_defined_tags = limit; }
-        else if(set_type_name == u8"local_defined_elements") { lim.max_local_defined_elements = limit; }
-        else if(set_type_name == u8"dependency_edges") { lim.max_dependency_edges = limit; }
-        else if(set_type_name == u8"cycle_path_entries") { lim.max_cycle_path_entries = limit; }
-        else if(set_type_name == u8"element_expressions") { lim.max_element_expressions = limit; }
-        else if(set_type_name == u8"local_defined_datas") { lim.max_local_defined_datas = limit; }
+        if(token_equals(set_type_name, u8"runtime_modules")) { lim.max_runtime_modules = limit; }
+        else if(token_equals(set_type_name, u8"imported_functions")) { lim.max_imported_functions = limit; }
+        else if(token_equals(set_type_name, u8"imported_tables")) { lim.max_imported_tables = limit; }
+        else if(token_equals(set_type_name, u8"imported_memories")) { lim.max_imported_memories = limit; }
+        else if(token_equals(set_type_name, u8"imported_globals")) { lim.max_imported_globals = limit; }
+        else if(token_equals(set_type_name, u8"imported_tags")) { lim.max_imported_tags = limit; }
+        else if(token_equals(set_type_name, u8"local_defined_functions")) { lim.max_local_defined_functions = limit; }
+        else if(token_equals(set_type_name, u8"local_defined_codes")) { lim.max_local_defined_codes = limit; }
+        else if(token_equals(set_type_name, u8"local_defined_tables")) { lim.max_local_defined_tables = limit; }
+        else if(token_equals(set_type_name, u8"local_defined_memories")) { lim.max_local_defined_memories = limit; }
+        else if(token_equals(set_type_name, u8"local_defined_globals")) { lim.max_local_defined_globals = limit; }
+        else if(token_equals(set_type_name, u8"local_defined_tags")) { lim.max_local_defined_tags = limit; }
+        else if(token_equals(set_type_name, u8"local_defined_elements")) { lim.max_local_defined_elements = limit; }
+        else if(token_equals(set_type_name, u8"dependency_edges")) { lim.max_dependency_edges = limit; }
+        else if(token_equals(set_type_name, u8"cycle_path_entries")) { lim.max_cycle_path_entries = limit; }
+        else if(token_equals(set_type_name, u8"element_expressions")) { lim.max_element_expressions = limit; }
+        else if(token_equals(set_type_name, u8"local_defined_datas")) { lim.max_local_defined_datas = limit; }
         else
         {
             ::fast_io::io::perr(::uwvm2::uwvm::io::u8log_output,
