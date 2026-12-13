@@ -6,13 +6,16 @@
 # include <algorithm>
 # include <array>
 # include <cstddef>
+# include <cstdint>
 # include <limits>
+# include <uwvm2/object/memory/linear/mmap_reservation.h>
 # include <uwvm2/uwvm/runtime/macro/push_macros.h>
 # include <initializer_list>
 # include <utility>
 # include <optional>
 # include <string_view>
 # include <uwvm2/utils/container/impl.h>
+# include <uwvm2/utils/utf/impl.h>
 # include <uwvm2/extension/memtag/execution_policy.h>
 # include <uwvm2/uwvm/runtime/initializer/init_limit.h>
 # include <uwvm2/uwvm/wasm/type/para.h>
@@ -111,10 +114,22 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
 #undef UWVM_PARSER_COUNT
     };
 
+    [[nodiscard]] inline constexpr bool policy_token_equals(option_view a, option_view b) noexcept
+    {
+        if(a.size() != b.size()) { return false; }
+        for(::std::size_t i{}; i != a.size(); ++i)
+        {
+            auto const ca{a[i] == u8'_' ? u8'-' : a[i]};
+            auto const cb{b[i] == u8'_' ? u8'-' : b[i]};
+            if(ca != cb) { return false; }
+        }
+        return true;
+    }
+
     [[nodiscard]] inline constexpr ::std::size_t parser_limit_index(option_view name) noexcept
     {
         for(::std::size_t i{}; i != ::std::size(parser_counts); ++i)
-        { if(name == parser_counts[i].name) { return i; } }
+        { if(policy_token_equals(name, parser_counts[i].name)) { return i; } }
         return ::std::size(parser_counts);
     }
     inline constexpr auto parser_input_index{parser_limit_index(u8"input-bytes")};
@@ -169,6 +184,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         ::std::array<::std::optional<::std::size_t>, ::std::size(initializer_settings)> limits{};
         ::std::optional<baseline> preset{};
         ::std::optional<::uwvm2::uwvm::wasm::type::module_memory_limit_t> memory_pages{};
+        ::std::optional<::std::uint_least64_t> memory_reservation_bytes{};
         runtime_mode::module_translation_policy translation{};
         ::std::optional<memtag_mode> memtag{};
         ::std::optional<backend> default_backend{};
@@ -182,27 +198,74 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
     inline named_map<bool> global_modules{};
     using backend_overrides = ::uwvm2::utils::container::unordered_flat_map<::std::size_t, backend>;
     inline named_map<backend_overrides> owner_backends{};
+    inline named_map<backend_overrides> memory_backends{};
     using memtag_overrides = ::uwvm2::utils::container::unordered_flat_map<::std::size_t, memtag_mode>;
     inline named_map<memtag_overrides> memory_modes{};
+    using memory_page_overrides = ::uwvm2::utils::container::unordered_flat_map<::std::size_t, ::uwvm2::uwvm::wasm::type::module_memory_limit_t>;
+    inline named_map<memory_page_overrides> memory_page_limits{};
+    using memory_reservation_overrides = ::uwvm2::utils::container::unordered_flat_map<::std::size_t, ::std::uint_least64_t>;
+    inline named_map<memory_reservation_overrides> memory_reservations{};
+
+    enum class scope_bind_status : unsigned
+    {
+        ok,
+        duplicate,
+        conflict_global,
+        conflict_group,
+        conflict_single
+    };
+
+    enum class policy_set_status : unsigned
+    {
+        ok,
+        unknown_key,
+        invalid_value,
+        duplicate_setting
+    };
+
+    [[nodiscard]] inline constexpr bool is_legal_policy_name(name_view value) noexcept
+    {
+        if(value.empty()) { return false; }
+        auto const [pos, err]{features::handle_text_format(features::wasm_binfmt_ver1_text_format_wapper, value.cbegin(), value.cend())};
+        return pos == value.cend() && err == ::uwvm2::utils::utf::utf_error_code::success;
+    }
+
+    [[nodiscard]] inline scope_bind_status bind_global_module_detailed(name_view module) noexcept
+    {
+        if(membership.contains(module)) { return scope_bind_status::conflict_group; }
+        if(singles.contains(module)) { return scope_bind_status::conflict_single; }
+        return global_modules.try_emplace(owned_name{module}, true).second ? scope_bind_status::ok : scope_bind_status::duplicate;
+    }
 
     [[nodiscard]] inline bool bind_global_module(name_view module) noexcept
     {
-        if(membership.contains(module) || singles.contains(module)) { return false; }
-        return global_modules.try_emplace(owned_name{module}, true).second;
+        return bind_global_module_detailed(module) == scope_bind_status::ok;
+    }
+
+    [[nodiscard]] inline scope_bind_status bind_group_module_detailed(name_view group, name_view module) noexcept
+    {
+        if(global_modules.contains(module)) { return scope_bind_status::conflict_global; }
+        if(!membership.try_emplace(owned_name{module}, owned_name{group}).second) { return scope_bind_status::duplicate; }
+        groups.try_emplace(owned_name{group}).first->second.has_members = true;
+        return scope_bind_status::ok;
     }
 
     [[nodiscard]] inline bool bind_group_module(name_view group, name_view module) noexcept
     {
-        if(global_modules.contains(module) || singles.contains(module)) { return false; }
-        if(!membership.try_emplace(owned_name{module}, owned_name{group}).second) { return false; }
-        groups.try_emplace(owned_name{group}).first->second.has_members = true;
-        return true;
+        return bind_group_module_detailed(group, module) == scope_bind_status::ok;
+    }
+
+    [[nodiscard]] inline scope_bind_status open_single_module_detailed(name_view module, layer*& out) noexcept
+    {
+        if(global_modules.contains(module)) { out = nullptr; return scope_bind_status::conflict_global; }
+        out = ::std::addressof(singles.try_emplace(owned_name{module}).first->second);
+        return scope_bind_status::ok;
     }
 
     [[nodiscard]] inline layer* open_single_module(name_view module) noexcept
     {
-        if(global_modules.contains(module) || membership.contains(module)) { return nullptr; }
-        return ::std::addressof(singles.try_emplace(owned_name{module}).first->second);
+        layer* out{};
+        return open_single_module_detailed(module, out) == scope_bind_status::ok ? out : nullptr;
     }
 
     [[nodiscard]] inline constexpr ::std::optional<backend> parse_backend(option_view name) noexcept
@@ -224,78 +287,199 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         return number;
     }
 
+    [[nodiscard]] inline constexpr ::std::optional<::std::uint_least64_t> parse_u64(option_view value) noexcept
+    {
+        if(value.empty()) { return {}; }
+        for(auto ch : value) { if(ch < u8'0' || ch > u8'9') { return {}; } }
+        ::std::uint_least64_t number{};
+        auto const parsed{::fast_io::parse_by_scan(value.data(), value.data() + value.size(), number)};
+        if(parsed.code != ::fast_io::parse_code::ok || parsed.iter != value.data() + value.size()) { return {}; }
+        return number;
+    }
+
+    [[nodiscard]] inline constexpr ::std::optional<::std::uint_least64_t> parse_memory_reservation_bytes(option_view value) noexcept
+    {
+        namespace reservation = ::uwvm2::object::memory::linear::mmap_reservation;
+        auto const parsed{parse_u64(value)};
+        if(!parsed || *parsed == 0u || *parsed > reservation::hard_limit(reservation::host_bits)) { return {}; }
+        return parsed;
+    }
+
+    [[nodiscard]] inline constexpr ::std::optional<::uwvm2::uwvm::wasm::type::module_memory_limit_t> parse_memory_pages(option_view value) noexcept
+    {
+        auto const separator{value.find(u8':')};
+        auto const minimum{parse_count(value.substr(0uz, separator))};
+        if(!minimum) { return {}; }
+        ::uwvm2::uwvm::wasm::type::module_memory_limit_t pages{.min = *minimum};
+        if(separator != option_view::npos)
+        {
+            auto const maximum{parse_count(value.substr(separator + 1uz))};
+            if(!maximum || *maximum < *minimum) { return {}; }
+            pages.max = *maximum;
+            pages.present_max = true;
+        }
+        return pages;
+    }
+
+    [[nodiscard]] inline constexpr bool parse_compile_threads(option_view value,
+                                                              runtime_mode::runtime_compile_threads_policy_t& policy_out,
+                                                              runtime_mode::runtime_compile_threads_type& count_out,
+                                                              bool& max_offset_out) noexcept
+    {
+        using policy_t = runtime_mode::runtime_compile_threads_policy_t;
+        using threads_t = runtime_mode::runtime_compile_threads_type;
+        max_offset_out = false;
+        count_out = 0;
+        if(value == u8"default") { policy_out = policy_t::default_policy; return true; }
+        if(value == u8"aggressive") { policy_out = policy_t::aggressive; return true; }
+        constexpr option_view max_prefix{u8"max-"};
+        if(value.starts_with(max_prefix))
+        {
+            auto const offset{parse_u64(value.substr(max_prefix.size()))};
+            constexpr auto max_signed{static_cast<::std::uint_least64_t>((::std::numeric_limits<threads_t>::max)())};
+            if(!offset || *offset > max_signed) { return false; }
+            policy_out = policy_t::numeric;
+            count_out = -static_cast<threads_t>(*offset);
+            max_offset_out = true;
+            return true;
+        }
+        if(value.empty()) { return false; }
+        auto const start_idx{value.front() == u8'-' ? 1uz : 0uz};
+        if(start_idx >= value.size()) { return false; }
+        for(::std::size_t i{start_idx}; i != value.size(); ++i)
+        { if(value[i] < u8'0' || value[i] > u8'9') { return false; } }
+        threads_t parsed{};
+        auto const [next, err]{::fast_io::parse_by_scan(value.data(), value.data() + value.size(), parsed)};
+        if(err != ::fast_io::parse_code::ok || next != value.data() + value.size()) { return false; }
+        policy_out = policy_t::numeric;
+        count_out = parsed;
+        return true;
+    }
+
+    [[nodiscard]] inline constexpr bool parse_scheduling_policy(option_view value,
+                                                                runtime_mode::runtime_scheduling_policy_t& policy_out,
+                                                                ::std::size_t& size_out) noexcept
+    {
+        using sched_t = runtime_mode::runtime_scheduling_policy_t;
+        auto const colon{value.find(u8':')};
+        if(colon == option_view::npos) { return false; }
+        auto const mode_name{value.substr(0uz, colon)};
+        auto const count{parse_count(value.substr(colon + 1uz))};
+        if(!count || *count == 0uz) { return false; }
+        if(policy_token_equals(mode_name, u8"func_count")) { policy_out = sched_t::function_count; size_out = *count; return true; }
+        if(policy_token_equals(mode_name, u8"code_size")) { policy_out = sched_t::code_size; size_out = *count; return true; }
+        return false;
+    }
+
+    [[nodiscard]] inline constexpr policy_set_status set_count_detailed(::std::optional<::std::size_t>& field, option_view value) noexcept
+    {
+        if(field) { return policy_set_status::duplicate_setting; }
+        field = parse_count(value);
+        return field.has_value() ? policy_set_status::ok : policy_set_status::invalid_value;
+    }
+
     [[nodiscard]] inline constexpr bool set_count(::std::optional<::std::size_t>& field, option_view value) noexcept
     {
-        if(field) { return false; }
-        field = parse_count(value);
-        return field.has_value();
+        return set_count_detailed(field, value) == policy_set_status::ok;
+    }
+
+    template<typename T>
+    [[nodiscard]] inline constexpr policy_set_status set_enum_detailed(::std::optional<T>& target, option_view value,
+        ::std::initializer_list<::std::pair<option_view, T>> choices) noexcept
+    {
+        if(target) { return policy_set_status::duplicate_setting; }
+        for(auto const& [name, choice] : choices)
+        { if(value == name) { target = choice; return policy_set_status::ok; } }
+        return policy_set_status::invalid_value;
     }
 
     template<typename T>
     [[nodiscard]] inline constexpr bool set_enum(::std::optional<T>& target, option_view value,
         ::std::initializer_list<::std::pair<option_view, T>> choices) noexcept
     {
-        if(target) { return false; }
-        for(auto const& [name, choice] : choices)
-        { if(value == name) { target = choice; return true; } }
-        return false;
+        return set_enum_detailed(target, value, choices) == policy_set_status::ok;
+    }
+
+    [[nodiscard]] inline constexpr policy_set_status set_memtag_mode_detailed(::std::optional<memtag_mode>& target, option_view value) noexcept
+    {
+        return set_enum_detailed(target, value, {{u8"checked", memtag_mode::checked},
+            {u8"unchecked", memtag_mode::unchecked}, {u8"no", memtag_mode::disabled}});
     }
 
     [[nodiscard]] inline constexpr bool set_memtag_mode(::std::optional<memtag_mode>& target, option_view value) noexcept
     {
-        return set_enum(target, value, {{u8"checked", memtag_mode::checked},
-            {u8"unchecked", memtag_mode::unchecked}, {u8"no", memtag_mode::disabled}});
+        return set_memtag_mode_detailed(target, value) == policy_set_status::ok;
     }
 
-    [[nodiscard]] inline constexpr bool set(layer& target, option_view key, option_view value) noexcept
+    [[nodiscard]] inline constexpr policy_set_status set_detailed(layer& target, option_view key, option_view value) noexcept
     {
         constexpr option_view parser_prefix{u8"parser.limit."};
         if(key.starts_with(parser_prefix))
         {
             auto const i{parser_limit_index(key.substr(parser_prefix.size()))};
-            return i != ::std::size(parser_counts) && set_count(target.counts[i], value);
+            if(i == ::std::size(parser_counts)) { return policy_set_status::unknown_key; }
+            return set_count_detailed(target.counts[i], value);
         }
         for(::std::size_t i{}; i != ::std::size(initializer_settings); ++i)
         {
             auto const setting{initializer_settings[i]};
             if(key != setting.name) { continue; }
+            if(target.limits[i]) { return policy_set_status::duplicate_setting; }
             auto const parsed{parse_count(value)};
-            if(target.limits[i] || !parsed ||
+            if(!parsed ||
                (setting.member == &init_limits::allocation_bytes &&
-                *parsed > static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)()))) { return false; }
+                *parsed > static_cast<::std::size_t>((::std::numeric_limits<::std::ptrdiff_t>::max)())))
+            { return policy_set_status::invalid_value; }
             target.limits[i] = *parsed;
-            return true;
+            return policy_set_status::ok;
         }
         if(key == u8"runtime.memory-pages")
         {
-            if(target.memory_pages) { return false; }
-            auto const separator{value.find(u8':')};
-            auto const minimum{parse_count(value.substr(0, separator))};
-            if(!minimum) { return false; }
-            ::uwvm2::uwvm::wasm::type::module_memory_limit_t pages{.min = *minimum};
-            if(separator != option_view::npos)
-            {
-                auto const maximum{parse_count(value.substr(separator + 1u))};
-                if(!maximum || *maximum < *minimum) { return false; }
-                pages.max = *maximum;
-                pages.present_max = true;
-            }
-            target.memory_pages = pages;
-            return true;
+            if(target.memory_pages) { return policy_set_status::duplicate_setting; }
+            target.memory_pages = parse_memory_pages(value);
+            return target.memory_pages.has_value() ? policy_set_status::ok : policy_set_status::invalid_value;
+        }
+        if(key == u8"runtime.memory-reservation-bytes")
+        {
+            if(target.memory_reservation_bytes) { return policy_set_status::duplicate_setting; }
+            target.memory_reservation_bytes = parse_memory_reservation_bytes(value);
+            return target.memory_reservation_bytes.has_value() ? policy_set_status::ok : policy_set_status::invalid_value;
+        }
+        if(key == u8"runtime.compile-threads")
+        {
+            if(target.translation.compile_threads_policy) { return policy_set_status::duplicate_setting; }
+            runtime_mode::runtime_compile_threads_policy_t pol{};
+            runtime_mode::runtime_compile_threads_type cnt{};
+            bool max_off{};
+            if(!parse_compile_threads(value, pol, cnt, max_off)) { return policy_set_status::invalid_value; }
+            target.translation.compile_threads_policy = pol;
+            target.translation.compile_threads_count = cnt;
+            target.translation.compile_threads_max_offset = max_off;
+            return policy_set_status::ok;
+        }
+        if(key == u8"runtime.scheduling-policy")
+        {
+            if(target.translation.scheduling_policy) { return policy_set_status::duplicate_setting; }
+            runtime_mode::runtime_scheduling_policy_t pol{};
+            ::std::size_t sz{};
+            if(!parse_scheduling_policy(value, pol, sz)) { return policy_set_status::invalid_value; }
+            target.translation.scheduling_policy = pol;
+            target.translation.scheduling_size = sz;
+            return policy_set_status::ok;
         }
         if(key == u8"parser.baseline")
         {
-            return set_enum(target.preset, value, {{u8"mvp", baseline::direct_mvp}, {u8"wasm1p1", baseline::direct_wasm1p1},
+            return set_enum_detailed(target.preset, value, {{u8"mvp", baseline::direct_mvp}, {u8"wasm1p1", baseline::direct_wasm1p1},
                 {u8"wasm2", baseline::direct_wasm2}, {u8"wasm3", baseline::direct_wasm3}});
         }
 #if defined(UWVM_RUNTIME_UWVM_INTERPRETER) && defined(UWVM_ENABLE_UWVM_INT_LOOP_UNWIND)
-        if(key == u8"runtime.interpreter.loop-unwind-max-size") { return set_count(target.translation.loop_unwind_max_size, value); }
+        if(key == u8"runtime.interpreter.loop-unwind-max-size") { return set_count_detailed(target.translation.loop_unwind_max_size, value); }
 #endif
 #if defined(UWVM_RUNTIME_UWVM_INTERPRETER) && defined(UWVM_ENABLE_UWVM_INT_COMBINE_OPS)
         if(key == u8"runtime.interpreter.opcode-combine")
         {
             using level = runtime_mode::runtime_uwvm_int_opcode_conbination_level_t;
-            return set_enum(target.translation.opcode_combine, value, {{u8"disable", level::disable}, {u8"soft", level::soft},
+            return set_enum_detailed(target.translation.opcode_combine, value, {{u8"disable", level::disable}, {u8"soft", level::soft},
 # if defined(UWVM_ENABLE_UWVM_INT_HEAVY_COMBINE_OPS)
                 {u8"heavy", level::heavy},
 # endif
@@ -309,35 +493,37 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         if(key == u8"runtime.llvm.policy")
         {
             using strategy = runtime_mode::runtime_llvm_jit_policy_t;
-            return set_enum(target.translation.llvm_policy, value, {{u8"default", strategy::default_policy}, {u8"debug", strategy::debug},
+            return set_enum_detailed(target.translation.llvm_policy, value, {{u8"default", strategy::default_policy}, {u8"debug", strategy::debug},
                 {u8"fast-compile", strategy::fast_compile}, {u8"balanced", strategy::balanced}, {u8"max", strategy::max}});
         }
         if(key == u8"runtime.llvm.full-policy")
         {
             using strategy = runtime_mode::runtime_llvm_jit_full_policy_t;
-            return set_enum(target.translation.llvm_full_policy, value, {{u8"auto", strategy::auto_policy}, {u8"debug", strategy::debug},
+            return set_enum_detailed(target.translation.llvm_full_policy, value, {{u8"auto", strategy::auto_policy}, {u8"debug", strategy::debug},
                 {u8"legacy-light", strategy::legacy_light}, {u8"pb-o1", strategy::passbuilder_o1},
                 {u8"pb-o2", strategy::passbuilder_o2}, {u8"pb-o3", strategy::passbuilder_o3}});
         }
 #endif
         if(key == u8"runtime.memtag-backend")
         {
-            if(target.default_backend) { return false; }
+            if(target.default_backend) { return policy_set_status::duplicate_setting; }
             target.default_backend = parse_backend(value);
-            return target.default_backend.has_value();
+            return target.default_backend.has_value() ? policy_set_status::ok : policy_set_status::invalid_value;
         }
         if(key == u8"runtime.memtag")
         {
-            return set_memtag_mode(target.memtag, value);
+            return set_memtag_mode_detailed(target.memtag, value);
         }
-        if(value != u8"on" && value != u8"off") { return false; }
-        auto const enabled{value == u8"on"};
-        auto flag = [enabled](::std::optional<bool>& field) noexcept
+        auto flag = [value](::std::optional<bool>& field) noexcept -> policy_set_status
         {
-            if(field.has_value()) { return false; }
-            field = enabled;
-            return true;
+            if(field.has_value()) { return policy_set_status::duplicate_setting; }
+            if(value != u8"on" && value != u8"off") { return policy_set_status::invalid_value; }
+            field = (value == u8"on");
+            return policy_set_status::ok;
         };
+#if defined(UWVM_RUNTIME_LLVM_JIT)
+        if(key == u8"runtime.llvm.cache") { return flag(target.translation.llvm_cache); }
+#endif
 #if defined(UWVM_RUNTIME_UWVM_INTERPRETER) && defined(UWVM_ENABLE_UWVM_INT_LOOP_UNWIND)
         if(key == u8"runtime.interpreter.loop-unwind") { return flag(target.translation.loop_unwind); }
 #endif
@@ -347,12 +533,21 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
 #if defined(UWVM_RUNTIME_UWVM_INTERPRETER) && defined(UWVM_ENABLE_UWVM_INT_INSTRUCTION_REORDER)
         if(key == u8"runtime.interpreter.instruction-reorder") { return flag(target.translation.instruction_reorder); }
 #endif
+        if(key == u8"parser.NonTrapping-float-to-int")
+        {
+            key = u8"parser.nontrapping-float-to-int";
+        }
         for(::std::size_t i{}; i != ::std::size(feature_settings); ++i)
         {
             if(feature_settings[i].name != key) { continue; }
             return flag(target.features[i]);
         }
-        return false;
+        return policy_set_status::unknown_key;
+    }
+
+    [[nodiscard]] inline constexpr bool set(layer& target, option_view key, option_view value) noexcept
+    {
+        return set_detailed(target, key, value) == policy_set_status::ok;
     }
 
     inline constexpr void apply(layer const& from, ::uwvm2::uwvm::wasm::type::wasm_parameter_t& to) noexcept
@@ -381,6 +576,17 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         { if(from.counts[i]) { parser_counts[i].get(to) = *from.counts[i]; } }
         for(::std::size_t i{}; i != ::std::size(initializer_settings); ++i)
         { if(from.limits[i]) { to.initializer_limits.*initializer_settings[i].member = *from.limits[i]; } }
+        if(from.translation.compile_threads_policy)
+        {
+            to.translation.compile_threads_policy = from.translation.compile_threads_policy;
+            to.translation.compile_threads_count = from.translation.compile_threads_count;
+            to.translation.compile_threads_max_offset = from.translation.compile_threads_max_offset;
+        }
+        if(from.translation.scheduling_policy)
+        {
+            to.translation.scheduling_policy = from.translation.scheduling_policy;
+            to.translation.scheduling_size = from.translation.scheduling_size;
+        }
 #if defined(UWVM_RUNTIME_UWVM_INTERPRETER)
         if(from.translation.loop_unwind) { to.translation.loop_unwind = from.translation.loop_unwind; }
         if(from.translation.loop_unwind_max_size) { to.translation.loop_unwind_max_size = from.translation.loop_unwind_max_size; }
@@ -391,25 +597,23 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
 #if defined(UWVM_RUNTIME_LLVM_JIT)
         if(from.translation.llvm_policy) { to.translation.llvm_policy = from.translation.llvm_policy; }
         if(from.translation.llvm_full_policy) { to.translation.llvm_full_policy = from.translation.llvm_full_policy; }
+        if(from.translation.llvm_cache) { to.translation.llvm_cache = from.translation.llvm_cache; }
 #endif
         if(from.memory_pages) { to.memory_pages = from.memory_pages; }
+        if(from.memory_reservation_bytes) { to.memory_reservation_bytes = from.memory_reservation_bytes; }
         if(from.memtag) { to.memory_policy.mode = *from.memtag; }
         if(from.default_backend) { to.memory_policy.backend = *from.default_backend; }
     }
 
     template<typename Visit> inline constexpr void visit_layers(name_view module, Visit visit) noexcept
     {
-        // Global supplies process-wide defaults; a module belongs to AT MOST ONE of {global, group, single}.
         visit(global);
-        if(auto single{singles.find(module)}; single != singles.end())
-        {
-            visit(single->second);
-            return;
-        }
+        if(global_modules.contains(module)) { return; }
         if(auto member{membership.find(module)}; member != membership.end())
         {
             if(auto group{groups.find(member->second)}; group != groups.end()) { visit(group->second.settings); }
         }
+        if(auto single{singles.find(module)}; single != singles.end()) { visit(single->second); }
     }
 
     inline constexpr void resolve(name_view module, ::uwvm2::uwvm::wasm::type::wasm_parameter_t& parameters) noexcept
@@ -428,6 +632,27 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
         return inherited;
     }
 
+    [[nodiscard]] inline constexpr backend resolve_owner_backend(name_view module,
+                                                                 ::std::size_t local_index,
+                                                                 ::std::size_t memory_index,
+                                                                 backend inherited) noexcept
+    {
+        if(auto owner{owner_backends.find(module)}; owner != owner_backends.end())
+        {
+            auto requested{owner->second.find(local_index)};
+            if(requested != owner->second.end()) { return requested->second; }
+        }
+        if(memory_index != (::std::numeric_limits<::std::size_t>::max)())
+        {
+            if(auto mod{memory_backends.find(module)}; mod != memory_backends.end())
+            {
+                auto requested{mod->second.find(memory_index)};
+                if(requested != mod->second.end()) { return requested->second; }
+            }
+        }
+        return inherited;
+    }
+
     [[nodiscard]] inline constexpr memtag_mode resolve_memory_mode(name_view module, ::std::size_t memory_index, memtag_mode inherited) noexcept
     {
         if(auto mod{memory_modes.find(module)}; mod != memory_modes.end())
@@ -436,6 +661,28 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::wasm::storage::module_policy
             if(requested != mod->second.end()) { return requested->second; }
         }
         return inherited;
+    }
+
+    [[nodiscard]] inline constexpr ::uwvm2::uwvm::wasm::type::module_memory_limit_t const*
+        resolve_memory_pages(name_view module, ::std::size_t memory_index) noexcept
+    {
+        if(auto mod{memory_page_limits.find(module)}; mod != memory_page_limits.end())
+        {
+            auto requested{mod->second.find(memory_index)};
+            if(requested != mod->second.end()) { return ::std::addressof(requested->second); }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] inline constexpr ::std::uint_least64_t const*
+        resolve_memory_reservation(name_view module, ::std::size_t memory_index) noexcept
+    {
+        if(auto mod{memory_reservations.find(module)}; mod != memory_reservations.end())
+        {
+            auto requested{mod->second.find(memory_index)};
+            if(requested != mod->second.end()) { return ::std::addressof(requested->second); }
+        }
+        return nullptr;
     }
 }
 

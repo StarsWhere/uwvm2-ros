@@ -59,6 +59,9 @@
             if(!ensure_llvm_jit_native_target_initialized()) [[unlikely]] { return false; }
             namespace emit = ::uwvm2::runtime::compiler::llvm_jit::compile_all_from_uwvm::details;
             ::llvm::LLVMContext context{};
+# if !defined(UWVM_TEST)
+            context.setDiscardValueNames(true);
+# endif
             auto module{::uwvm2::runtime::compiler::llvm_jit::fast_io_support::make_module("uwvm2_posix_unwind_probe", context)};
             ::llvm::EngineBuilder target_builder{};
             target_builder.setEngineKind(::llvm::EngineKind::JIT).setOptLevel(::llvm::CodeGenOptLevel::None);
@@ -67,6 +70,7 @@
             auto target_machine{select_runtime_llvm_jit_target(
                 target_builder, get_llvm_jit_host_cpu_name_storage(), get_llvm_jit_host_target_attribute_storage())};
             if(target_machine == nullptr) [[unlikely]] { return false; }
+            target_machine->setFastISel(true);
             set_llvm_module_target_triple_from_machine(*module, *target_machine);
             module->setDataLayout(target_machine->createDataLayout());
 

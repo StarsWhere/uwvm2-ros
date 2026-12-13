@@ -213,8 +213,17 @@ namespace uwvm2::imported::ros::ipc
     }
     inline bool parameter_payload_utf8(std::uint8_t const* bytes,std::size_t size) noexcept
     {
-        std::size_t p{};while(p<size)
+        std::size_t p{};
+        while(p<size)
         {
+            while(p+8u<=size)
+            {
+                std::uint64_t word{};
+                std::memcpy(&word,bytes+p,8u);
+                if((word&0x8080808080808080ULL)!=0ULL) { break; }
+                p+=8u;
+            }
+            if(p>=size) { break; }
             auto lead{bytes[p++]};if(lead<128) { continue; }unsigned n{};std::uint32_t cp{},minimum{};
             if(lead>=0xc2&&lead<=0xdf) { n=1;cp=lead&31;minimum=128; }
             else if(lead>=0xe0&&lead<=0xef) { n=2;cp=lead&15;minimum=2048; }
@@ -225,17 +234,50 @@ namespace uwvm2::imported::ros::ipc
     }
     inline bool parameter_array_string_valid(version backend,std::string_view text) noexcept
     {
-        if(!valid_version(backend)||!parameter_payload_utf8(reinterpret_cast<std::uint8_t const*>(text.data()),text.size())) { return false; }
-        for(std::size_t p{};p<text.size();++p)
+        if(!valid_version(backend)) { return false; }
+        auto const* bytes{reinterpret_cast<std::uint8_t const*>(text.data())};
+        std::size_t const size{text.size()};
+        std::size_t p{};
+        while(p<size)
         {
-            auto byte{static_cast<unsigned char>(text[p])};
-            if(!byte) { return false; }
-            if(backend==version::ros1)
+            if(backend==version::ros2)
             {
-                if(byte<32&&byte!=9&&byte!=10&&byte!=13) { return false; }
-                if(byte==0xef&&text.size()-p>=3&&static_cast<unsigned char>(text[p+1])==0xbf&&
-                   (static_cast<unsigned char>(text[p+2])==0xbe||static_cast<unsigned char>(text[p+2])==0xbf)) { return false; }
+                while(p+8u<=size)
+                {
+                    std::uint64_t w{};
+                    std::memcpy(&w,bytes+p,8u);
+                    std::uint64_t const has_zero{(w-0x0101010101010101ULL)&~w&0x8080808080808080ULL};
+                    if((w&0x8080808080808080ULL)!=0ULL) { break; }
+                    if(has_zero!=0ULL) { return false; }
+                    p+=8u;
+                }
             }
+            else
+            {
+                while(p+8u<=size)
+                {
+                    std::uint64_t w{};
+                    std::memcpy(&w,bytes+p,8u);
+                    if((w&0x8080808080808080ULL)!=0ULL) { break; }
+                    if(((w+0x6060606060606060ULL)&0x8080808080808080ULL)!=0x8080808080808080ULL) { break; }
+                    p+=8u;
+                }
+            }
+            if(p>=size) { break; }
+            auto lead{bytes[p++]};
+            if(lead<128)
+            {
+                if(!lead) { return false; }
+                if(backend==version::ros1&&lead<32&&lead!=9&&lead!=10&&lead!=13) { return false; }
+                continue;
+            }
+            unsigned n{};std::uint32_t cp{},minimum{};
+            if(lead>=0xc2&&lead<=0xdf) { n=1;cp=lead&31;minimum=128; }
+            else if(lead>=0xe0&&lead<=0xef) { n=2;cp=lead&15;minimum=2048; }
+            else if(lead>=0xf0&&lead<=0xf4) { n=3;cp=lead&7;minimum=65536; }else { return false; }
+            if(n>size-p) { return false; }while(n--) { auto b{bytes[p++]};if((b&0xc0)!=0x80) { return false; }cp=(cp<<6)|(b&63); }
+            if(cp<minimum||cp>0x10ffff||(cp>=0xd800&&cp<=0xdfff)) { return false; }
+            if(backend==version::ros1&&(cp==0xfffeu||cp==0xffffu)) { return false; }
         }
         return true;
     }
@@ -256,25 +298,74 @@ namespace uwvm2::imported::ros::ipc
         auto candidate{static_cast<std::uint32_t>(get(bytes,4))};auto width{parameter_element_width(type)};
         if(candidate>(size-4)/width) { return 22; }
         if(type!=parameter_kind::string_array&&static_cast<std::size_t>(candidate)*width!=size-4) { return 22; }
-        std::size_t p{4};
-        for(std::uint32_t i{};i<candidate;++i)
+        if(type==parameter_kind::string_array)
         {
-            if(type==parameter_kind::string_array)
+            std::size_t p{4};
+            for(std::uint32_t i{};i<candidate;++i)
             {
                 if(size-p<4) { return 22; }auto length{static_cast<std::size_t>(get(bytes+p,4))};p+=4;
                 if(length>size-p||!parameter_array_string_valid(version::ros2,{reinterpret_cast<char const*>(bytes+p),length})) { return 22; }p+=length;
             }
-            else
+            if(p!=size) { return 22; }
+        }
+        else if(type==parameter_kind::boolean_array)
+        {
+            std::size_t p{4};
+            while(p+8u<=size)
             {
-                if(type==parameter_kind::boolean_array&&bytes[p]>1) { return 22; }
-                if(type==parameter_kind::float64_array)
-                { auto bits{get(bytes+p,8)};double value{};std::memcpy(&value,&bits,8);if(!std::isfinite(value)) { return 22; } }
-                p+=width;
+                std::uint64_t w{};std::memcpy(&w,bytes+p,8u);
+                if((w&0xfefefefefefefefeULL)!=0ULL) { return 22; }
+                p+=8u;
+            }
+            while(p<size) { if(bytes[p++]>1u) { return 22; } }
+        }
+        else if(type==parameter_kind::float64_array)
+        {
+            for(std::size_t p{4};p<size;p+=8u)
+            {
+                auto bits{get(bytes+p,8)};
+                if((bits&0x7ff0000000000000ULL)==0x7ff0000000000000ULL) { return 22; }
             }
         }
-        if(p!=size) { return 22; }
         if(candidate>max_elements||candidate>parameter_max_elements) { return 90; }
         count=candidate;return 0;
+    }
+    namespace parameter_detail
+    {
+        inline std::uint32_t decode_preflighted_array(parameter_kind type,std::uint8_t const* bytes,std::size_t size,std::uint32_t count,parameter_value& output)
+        {
+            parameter_value candidate;candidate.type=type;std::size_t p{4};
+            switch(type)
+            {
+            case parameter_kind::boolean_array:candidate.bool_array_value.assign(bytes+4,bytes+size);break;
+            case parameter_kind::byte_array:candidate.byte_array_value.assign(bytes+4,bytes+size);break;
+            case parameter_kind::int32_array:
+                candidate.int32_array_value.resize(count);
+                if constexpr(std::endian::native==std::endian::little && sizeof(std::int32_t)==4)
+                { if(count) { std::memcpy(candidate.int32_array_value.data(),bytes+4,static_cast<std::size_t>(count)*4u); } }
+                else
+                { for(std::uint32_t i{};i<count;++i,p+=4) { candidate.int32_array_value[i]=static_cast<std::int32_t>(parameter_wire_integer(bytes+p,4)); } }
+                break;
+            case parameter_kind::int64_array:
+                candidate.int64_array_value.resize(count);
+                if constexpr(std::endian::native==std::endian::little && sizeof(std::int64_t)==8)
+                { if(count) { std::memcpy(candidate.int64_array_value.data(),bytes+4,static_cast<std::size_t>(count)*8u); } }
+                else
+                { for(std::uint32_t i{};i<count;++i,p+=8) { candidate.int64_array_value[i]=parameter_wire_integer(bytes+p,8); } }
+                break;
+            case parameter_kind::float64_array:
+                candidate.double_array_value.resize(count);
+                if constexpr(std::endian::native==std::endian::little && sizeof(double)==8)
+                { if(count) { std::memcpy(candidate.double_array_value.data(),bytes+4,static_cast<std::size_t>(count)*8u); } }
+                else
+                { for(std::uint32_t i{};i<count;++i,p+=8) { auto bits{get(bytes+p,8)};std::memcpy(&candidate.double_array_value[i],&bits,8); } }
+                break;
+            case parameter_kind::string_array:
+                candidate.string_array_value.reserve(count);for(std::uint32_t i{};i<count;++i) { auto length{static_cast<std::size_t>(get(bytes+p,4))};p+=4;candidate.string_array_value.emplace_back(reinterpret_cast<char const*>(bytes+p),length);p+=length; }break;
+            default:return 95;
+            }
+            output=std::move(candidate);return 0;
+        }
     }
     inline std::uint32_t decode_parameter(parameter_kind type,std::uint8_t const* bytes,std::size_t size,parameter_value& output,std::size_t max_elements=parameter_max_elements)
     {
@@ -283,22 +374,7 @@ namespace uwvm2::imported::ros::ipc
         if(array_parameter(type))
         {
             std::uint32_t count{};auto error{preflight_parameter_array(type,bytes,size,max_elements,count)};if(error) { return error; }
-            parameter_value candidate;candidate.type=type;std::size_t p{4};
-            switch(type)
-            {
-            case parameter_kind::boolean_array:candidate.bool_array_value.assign(bytes+4,bytes+size);break;
-            case parameter_kind::byte_array:candidate.byte_array_value.assign(bytes+4,bytes+size);break;
-            case parameter_kind::int32_array:
-                candidate.int32_array_value.reserve(count);for(std::uint32_t i{};i<count;++i,p+=4) { candidate.int32_array_value.push_back(static_cast<std::int32_t>(parameter_wire_integer(bytes+p,4))); }break;
-            case parameter_kind::int64_array:
-                candidate.int64_array_value.reserve(count);for(std::uint32_t i{};i<count;++i,p+=8) { candidate.int64_array_value.push_back(parameter_wire_integer(bytes+p,8)); }break;
-            case parameter_kind::float64_array:
-                candidate.double_array_value.reserve(count);for(std::uint32_t i{};i<count;++i,p+=8) { auto bits{get(bytes+p,8)};double value{};std::memcpy(&value,&bits,8);candidate.double_array_value.push_back(value); }break;
-            case parameter_kind::string_array:
-                candidate.string_array_value.reserve(count);for(std::uint32_t i{};i<count;++i) { auto length{static_cast<std::size_t>(get(bytes+p,4))};p+=4;candidate.string_array_value.emplace_back(reinterpret_cast<char const*>(bytes+p),length);p+=length; }break;
-            default:return 95;
-            }
-            output=std::move(candidate);return 0;
+            return parameter_detail::decode_preflighted_array(type,bytes,size,count,output);
         }
         if((!bytes&&size)||size<parameter_width(type)||(type!=parameter_kind::string&&size!=parameter_width(type))) { return 22; }
         parameter_value candidate;candidate.type=type;
@@ -353,14 +429,30 @@ namespace uwvm2::imported::ros::ipc
         {
             if(array_parameter(value.type))
             {
-                put(bytes,parameter_array_size(value),4);
+                auto const count{parameter_array_size(value)};
+                put(bytes,count,4);
                 switch(value.type)
                 {
                 case parameter_kind::boolean_array:bytes.insert(bytes.end(),value.bool_array_value.begin(),value.bool_array_value.end());break;
                 case parameter_kind::byte_array:bytes.insert(bytes.end(),value.byte_array_value.begin(),value.byte_array_value.end());break;
-                case parameter_kind::int32_array:for(auto item:value.int32_array_value) { put(bytes,static_cast<std::uint32_t>(item),4); }break;
-                case parameter_kind::int64_array:for(auto item:value.int64_array_value) { put(bytes,static_cast<std::uint64_t>(item),8); }break;
-                case parameter_kind::float64_array:for(auto item:value.double_array_value) { std::uint64_t bits{};std::memcpy(&bits,&item,8);put(bytes,bits,8); }break;
+                case parameter_kind::int32_array:
+                    if constexpr(std::endian::native==std::endian::little && sizeof(std::int32_t)==4)
+                    { if(count) { auto const old{bytes.size()}; bytes.resize(old+count*4u); std::memcpy(bytes.data()+old,value.int32_array_value.data(),count*4u); } }
+                    else
+                    { for(auto item:value.int32_array_value) { put(bytes,static_cast<std::uint32_t>(item),4); } }
+                    break;
+                case parameter_kind::int64_array:
+                    if constexpr(std::endian::native==std::endian::little && sizeof(std::int64_t)==8)
+                    { if(count) { auto const old{bytes.size()}; bytes.resize(old+count*8u); std::memcpy(bytes.data()+old,value.int64_array_value.data(),count*8u); } }
+                    else
+                    { for(auto item:value.int64_array_value) { put(bytes,static_cast<std::uint64_t>(item),8); } }
+                    break;
+                case parameter_kind::float64_array:
+                    if constexpr(std::endian::native==std::endian::little && sizeof(double)==8)
+                    { if(count) { auto const old{bytes.size()}; bytes.resize(old+count*8u); std::memcpy(bytes.data()+old,value.double_array_value.data(),count*8u); } }
+                    else
+                    { for(auto item:value.double_array_value) { std::uint64_t bits{};std::memcpy(&bits,&item,8);put(bytes,bits,8); } }
+                    break;
                 case parameter_kind::string_array:for(auto const& item:value.string_array_value) { put(bytes,item.size(),4);bytes.insert(bytes.end(),item.begin(),item.end()); }break;
                 default:break;
                 }
@@ -490,18 +582,44 @@ namespace uwvm2::imported::ros::ipc
                     double lo{},hi{};parse_parameter_real(cap.limits.at("parameter-min-value"),lo);parse_parameter_real(cap.limits.at("parameter-max-value"),hi);
                     for(std::uint32_t i{};i<count;++i)
                     {
-                        auto bits{get(bytes+4+static_cast<std::size_t>(i)*width,8)};double value{};std::memcpy(&value,&bits,8);
+                        double value{};
+                        if constexpr(std::endian::native==std::endian::little && sizeof(double)==8)
+                        { std::memcpy(&value,bytes+4+static_cast<std::size_t>(i)*8u,8u); }
+                        else
+                        { auto bits{get(bytes+4+static_cast<std::size_t>(i)*8u,8)};std::memcpy(&value,&bits,8); }
                         if(value<lo||value>hi) { return 13; }
                     }
                 }
                 else
                 {
                     std::int64_t lo{},hi{};parse_parameter_integer(cap.limits.at("parameter-min-value"),lo);parse_parameter_integer(cap.limits.at("parameter-max-value"),hi);
-                    for(std::uint32_t i{};i<count;++i)
-                    { auto value{parameter_wire_integer(bytes+4+static_cast<std::size_t>(i)*width,width)};if(value<lo||value>hi) { return 13; } }
+                    if(type==parameter_kind::int64_array)
+                    {
+                        for(std::uint32_t i{};i<count;++i)
+                        {
+                            std::int64_t value{};
+                            if constexpr(std::endian::native==std::endian::little && sizeof(std::int64_t)==8)
+                            { std::memcpy(&value,bytes+4+static_cast<std::size_t>(i)*8u,8u); }
+                            else
+                            { value=parameter_wire_integer(bytes+4+static_cast<std::size_t>(i)*8u,8u); }
+                            if(value<lo||value>hi) { return 13; }
+                        }
+                    }
+                    else
+                    {
+                        for(std::uint32_t i{};i<count;++i)
+                        {
+                            std::int64_t value{};
+                            if constexpr(std::endian::native==std::endian::little && sizeof(std::int32_t)==4)
+                            { std::int32_t v32{}; std::memcpy(&v32,bytes+4+static_cast<std::size_t>(i)*4u,4u); value=v32; }
+                            else
+                            { value=parameter_wire_integer(bytes+4+static_cast<std::size_t>(i)*width,width); }
+                            if(value<lo||value>hi) { return 13; }
+                        }
+                    }
                 }
             }
-            return output?decode_parameter(type,bytes,size,*output,elements):0;
+            return output?parameter_detail::decode_preflighted_array(type,bytes,size,count,*output):0;
         }
         if(type==parameter_kind::string&&!output)
         {

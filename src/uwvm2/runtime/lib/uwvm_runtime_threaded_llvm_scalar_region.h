@@ -647,8 +647,9 @@
                 auto const instructions=site_insns+simd_instructions+boundary_insns+checkpoints.size()*8u+publications.size()*24u+proved_polls*6u+16u+prefix_instructions;
                 auto const base_blocks=base_site_blocks+boundary_blocks+checkpoints.size()*2u+publications.size()*2u+proved_polls*2u;
                 bool const split_two_granule{checked_tags && base_blocks + two_granule_sites <= room.blocks};
+                constexpr ::std::size_t max_function_region_blocks{sizeof(void*) == 4u ? 2048uz : 16384uz};
                 auto const blocks=base_blocks + (split_two_granule ? two_granule_sites : 0u);
-                if(instructions>room.instructions || blocks>room.blocks)continue;
+                if(blocks>max_function_region_blocks || instructions>room.instructions || blocks>room.blocks)continue;
                 room.instructions-=instructions;room.blocks-=blocks;
                 if(!state_fn)
                 {

@@ -110,6 +110,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::runtime_mode
     /// @brief Raw runtime compile thread count from the command line.
     /// @details Only used when the policy is `numeric`. The execution meaning of 0 / positive / negative values is handled later by the runtime scheduler.
     inline runtime_compile_threads_type global_runtime_compile_threads{};  // [global]
+    inline bool global_runtime_compile_threads_max_offset{};              // [global]
 
     /// @brief Runtime compile thread selection policy from the command line.
     /// @details When the option is omitted, the runtime still falls back to the default adaptive policy.
@@ -219,6 +220,11 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::runtime_mode
     // inherits the backend's configured default when used by an embedding.
     struct module_translation_policy
     {
+        ::std::optional<runtime_compile_threads_policy_t> compile_threads_policy{};
+        runtime_compile_threads_type compile_threads_count{};
+        bool compile_threads_max_offset{};
+        ::std::optional<runtime_scheduling_policy_t> scheduling_policy{};
+        ::std::size_t scheduling_size{default_runtime_scheduling_size};
 #if defined(UWVM_RUNTIME_UWVM_INTERPRETER)
         ::std::optional<bool> loop_unwind{}, delay_local{}, instruction_reorder{};
         ::std::optional<::std::size_t> loop_unwind_max_size{};
@@ -227,6 +233,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::runtime::runtime_mode
 #if defined(UWVM_RUNTIME_LLVM_JIT)
         ::std::optional<runtime_llvm_jit_policy_t> llvm_policy{};
         ::std::optional<runtime_llvm_jit_full_policy_t> llvm_full_policy{};
+        ::std::optional<bool> llvm_cache{};
 #endif
     };
 

@@ -72,6 +72,7 @@
 # include <uwvm2/uwvm/cmdline/parser_state.h>
 # include <uwvm2/uwvm/wasm/storage/impl.h>
 # include <uwvm2/uwvm/imported/wasi/wasip1/storage/impl.h>
+# include <uwvm2/uwvm/crtmain/global/process_time.h>
 #endif
 
 #ifndef UWVM_MODULE_EXPORT
@@ -103,6 +104,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::imported::wasi::wasip1::storage
         using wasm_u32 = ::uwvm2::parser::wasm::standard::wasm1::type::wasm_u32;
         constexpr wasm_u32 wasi_proc_exit_code_upper_bound{126u};
         auto const raw_code{static_cast<wasm_u32>(code)};
+        ::uwvm2::uwvm::global::record_total_wasm_time_end_if_unset();
 
         if(::uwvm2::uwvm::io::show_wasip1_warning && raw_code >= wasi_proc_exit_code_upper_bound) [[unlikely]]
         {
@@ -141,6 +143,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::imported::wasi::wasip1::storage
 
         // The default WASI environment calls this function pointer directly, bypassing host_api.default.cpp wrappers.
         ::uwvm2::runtime::lib::runtime_stop_before_proc_exit_host_api();
+        ::uwvm2::uwvm::global::report_process_time_once();
 
 #  if defined(__linux__)
         ::fast_io::fast_exit(static_cast<int>(code));
@@ -151,6 +154,15 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::imported::wasi::wasip1::storage
         ::uwvm2::imported::wasi::wasip1::func::posix::exit(static_cast<int>(code));
 #  endif
     }
+
+#if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
+    inline void uwvm_wasip1_process_exit_finalizer() noexcept
+    {
+        ::uwvm2::uwvm::global::record_total_wasm_time_end_if_unset();
+        ::uwvm2::runtime::lib::runtime_stop_before_proc_exit_host_api();
+        ::uwvm2::uwvm::global::report_process_time_once();
+    }
+#endif
 
     /// @note This can only be used when initialization occurs before WASM execution, so no locks are added here.
     /// @note Socket descriptors are currently not auto-discovered or preconfigured here. In particular, this
@@ -166,7 +178,7 @@ UWVM_MODULE_EXPORT namespace uwvm2::uwvm::imported::wasi::wasip1::storage
         env.wasip1_proc_exit_func_ptr = ::uwvm2::uwvm::imported::wasi::wasip1::storage::uwvm_wasip1_proc_exit_func_ptr_overload;
 #if defined(UWVM_ROS_ZERO_HOST_DEFAULTS)
         ::uwvm2::utils::thread::process_exit::register_finalizer(
-            ::uwvm2::runtime::lib::runtime_stop_before_proc_exit_host_api);
+            ::uwvm2::uwvm::imported::wasi::wasip1::storage::uwvm_wasip1_process_exit_finalizer);
 #endif
 
         [[maybe_unused]] auto const print_init_error{

@@ -1902,8 +1902,7 @@ Set a default Wasm parser, initializer or runtime policy before loading any modu
 [--wasm-policy-global-add-module] <module>
 ```
 
-Bind a Wasm module explicitly to global policy. A named module can belong to
-one policy scope.
+Bind a Wasm module to global policy. A global binding conflicts with group membership and single-module settings.
 
 ## `--wasm-policy-group`
 
@@ -1932,11 +1931,10 @@ Select the tag backend for one local memory definition of its owner module.
 ## `--wasm-policy-memory`
 
 ```text
-[--wasm-policy-memory] <module> <memory-index> runtime.memtag <checked|unchecked|no>
+[--wasm-policy-memory] <module> <memory-index> <key> <value>
 ```
 
-Set the WasmMTE mode for one imported or locally defined memory at its module
-memory index.
+Override the WasmMTE mode, tag backend, page limits or reservation quota for one memory at its module memory index.
 
 ## `--wasm-policy-single`
 

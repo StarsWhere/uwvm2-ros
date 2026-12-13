@@ -16,6 +16,7 @@ module;
 #if defined(__linux__)
 # include <fcntl.h>
 # include <linux/keyctl.h>
+# include <sys/mman.h>
 # include <sys/random.h>
 # include <sys/syscall.h>
 # include <sys/prctl.h>

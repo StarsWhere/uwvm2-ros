@@ -123,6 +123,8 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
         ::llvm::Module const* derived_context_module{};
         cache_context derived_context{};
         bool has_derived_context{};
+        ::uwvm2::utils::container::u8string last_miss_cache_key_{};
+        bool has_last_miss_{};
 
         [[nodiscard]] inline cache_context make_module_context(::llvm::Module const& module) UWVM_THROWS
         {
@@ -192,6 +194,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
         }
 
     public:
+        ::uwvm2::utils::container::vector<::std::byte>* capture_object_out{};
+        bool skip_persistent_cache{};
+
         // Borrow THIS stack-owned adapter's configured context after its real
         // constructor consumed the materializer's local context. Full callers
         // obtain their exact final-IR identity during lookup. This is
@@ -216,17 +221,26 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
         inline constexpr void notifyObjectCompiled(::llvm::Module const* module, ::llvm::MemoryBufferRef object) UWVM_THROWS override
         {
             if(module == nullptr) [[unlikely]] { return; }
-            auto ctx{make_module_context(*module)};
-            auto const module_name{details::module_identifier_view(*module)};
-            // LLVM may call this after a previous process populated the cache; skip redundant writes when the blob is valid.
-            if(load_object(ctx, policy).status == cache_status::ok)
-            {
-                details::runtime_log_line(u8"object-cache-store-skip module=\"", module_name, u8"\" reason=object-cache-hit");
-                return;
-            }
-
             auto const buffer{object.getBuffer()};
             auto const first{reinterpret_cast<::std::byte const*>(buffer.data())};
+            if(capture_object_out != nullptr)
+            {
+                capture_object_out->clear();
+                if(!buffer.empty()) { details::append_bytes(*capture_object_out, first, first + buffer.size()); }
+            }
+            if(!skip_persistent_cache)
+            {
+                auto ctx{make_module_context(*module)};
+                auto const module_name{details::module_identifier_view(*module)};
+                bool const known_miss{has_last_miss_ && ctx.cache_key == last_miss_cache_key_};
+                has_last_miss_ = false;
+                // LLVM may call this after a previous process populated the cache; skip redundant writes when the blob is valid.
+                if(!known_miss && load_object(ctx, policy).status == cache_status::ok)
+                {
+                    details::runtime_log_line(u8"object-cache-store-skip module=\"", module_name, u8"\" reason=object-cache-hit");
+                    return;
+                }
+            }
 # if defined(UWVM2_TEST_CAPTURE_NATIVE_JIT_OBJECT)
             // Test-only, compile-time object capture lets QEMU inspect the
             // actual MCJIT output on targets whose persistent cache must stay
@@ -280,6 +294,9 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
             }
 # endif
             // Store asynchronously because object emission is on the JIT compile path and disk latency should not block it.
+            if(skip_persistent_cache) { return; }
+            auto ctx{make_module_context(*module)};
+            auto const module_name{details::module_identifier_view(*module)};
             auto const status{store_object_async(ctx, first, buffer.size(), policy, module_name, true)};
             details::runtime_log_line(u8"object-cache-store-enqueue module=\"",
                                       module_name,
@@ -292,11 +309,20 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
 
         [[nodiscard]] inline constexpr ::std::unique_ptr<::llvm::MemoryBuffer> getObject(::llvm::Module const* module) UWVM_THROWS override
         {
-            if(module == nullptr) [[unlikely]] { return {}; }
+            if(module == nullptr || skip_persistent_cache) [[unlikely]] { return {}; }
             auto ctx{make_module_context(*module)};
             auto load{load_object(ctx, policy)};
             if(load.status != cache_status::ok)
             {
+                if(load.status == cache_status::not_found)
+                {
+                    last_miss_cache_key_ = ctx.cache_key;
+                    has_last_miss_ = true;
+                }
+                else
+                {
+                    has_last_miss_ = false;
+                }
                 // A miss returns nullptr so LLVM falls back to compiling the module normally.
                 // Report the actual refusal before compilation. A selected cache path alone
                 // does not establish a usable cache or qualify a warm-start measurement.

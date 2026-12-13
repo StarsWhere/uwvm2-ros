@@ -308,6 +308,80 @@ UWVM_MODULE_EXPORT namespace uwvm2::runtime::llvm_jit_cache
                                                              ::uwvm2::utils::container::vector<::std::byte>& out) noexcept
     {
         out = {};
+        if(expected_size == 0uz) { return first == last; }
+
+        if !consteval
+        {
+            out.resize(expected_size);
+            ::std::byte* const out_ptr{out.data()};
+            ::std::size_t out_pos{};
+
+            // Decoding validates every length before copying so malformed cache files cannot overrun the output budget.
+            while(out_pos != expected_size)
+            {
+                if(first == last) [[unlikely]] { out = {}; return false; }
+                auto const token{::std::to_integer<::std::size_t>(*first++)};
+
+                auto literal_size{token >> 4uz};
+                if(literal_size == 15uz && !details::read_native_lz_length(first, last, literal_size)) [[unlikely]] { out = {}; return false; }
+
+                if(static_cast<::std::size_t>(last - first) < literal_size) [[unlikely]] { out = {}; return false; }
+                if(literal_size > expected_size - out_pos) [[unlikely]] { out = {}; return false; }
+                if(literal_size != 0uz)
+                {
+                    ::std::memcpy(out_ptr + out_pos, first, literal_size);
+                    out_pos += literal_size;
+                    first += literal_size;
+                }
+
+                // A literal-only terminal sequence is valid only if it consumes the entire compressed payload.
+                if(out_pos == expected_size)
+                {
+                    if(first == last) { return true; }
+                    out = {};
+                    return false;
+                }
+
+                if(static_cast<::std::size_t>(last - first) < 2uz) [[unlikely]] { out = {}; return false; }
+                auto const offset{static_cast<::std::size_t>(::std::to_integer<unsigned>(first[0])) |
+                                  (static_cast<::std::size_t>(::std::to_integer<unsigned>(first[1])) << 8uz)};
+                first += 2uz;
+                // Matches copy from the existing output buffer, so offset zero and forward references are invalid.
+                if(offset == 0uz || offset > out_pos) [[unlikely]] { out = {}; return false; }
+
+                auto match_size{details::native_lz_min_match + (token & 0x0fuz)};
+                if((token & 0x0fuz) == 15uz && !details::read_native_lz_length(first, last, match_size)) [[unlikely]] { out = {}; return false; }
+                if(match_size > expected_size - out_pos) [[unlikely]] { out = {}; return false; }
+
+                ::std::byte* const dst{out_ptr + out_pos};
+                if(offset == 1uz)
+                {
+                    ::std::memset(dst, ::std::to_integer<unsigned char>(out_ptr[out_pos - 1uz]), match_size);
+                }
+                else if(offset >= match_size)
+                {
+                    ::std::memcpy(dst, dst - offset, match_size);
+                }
+                else
+                {
+                    ::std::memcpy(dst, dst - offset, offset);
+                    ::std::size_t copied{offset};
+                    while(copied != match_size)
+                    {
+                        auto const remaining{match_size - copied};
+                        auto const step{copied < remaining ? copied : remaining};
+                        ::std::memcpy(dst + copied, dst, step);
+                        copied += step;
+                    }
+                }
+                out_pos += match_size;
+            }
+
+            if(first == last) { return true; }
+            out = {};
+            return false;
+        }
+
         out.reserve(expected_size);
 
         // Decoding validates every length before copying so malformed cache files cannot overrun the output budget.

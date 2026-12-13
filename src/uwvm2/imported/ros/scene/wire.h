@@ -30,6 +30,14 @@ namespace uwvm2::imported::ros::scene::wire
     {
         for(std::size_t i{};i<input.size();)
         {
+            while(i+8u<=input.size())
+            {
+                std::uint64_t word{};
+                std::memcpy(&word,input.data()+i,8u);
+                if((word&0x8080808080808080ull)!=0ull)break;
+                i+=8u;
+            }
+            if(i>=input.size())break;
             auto first=input[i++];if(first<0x80)continue;
             unsigned count{};std::uint32_t value{},minimum{};
             if(first>=0xc2&&first<=0xdf){count=1;value=first&0x1fu;minimum=0x80;}
@@ -51,6 +59,14 @@ namespace uwvm2::imported::ros::scene::wire
         {
             if(!valid||width>input.size()-offset){valid=false;return false;}
             std::uint64_t value{};
+            if constexpr(std::endian::native==std::endian::little)
+            {
+                if(width==8u||width==4u||width==2u||width==1u)
+                {
+                    std::memcpy(&value,input.data()+offset,width);
+                    offset+=width;output=value;return true;
+                }
+            }
             for(unsigned n{};n<width;++n)value|=std::uint64_t(input[offset+n])<<(8*n);
             offset+=width;output=value;return true;
         }
@@ -81,6 +97,30 @@ namespace uwvm2::imported::ros::scene::wire
             bytes value;if(!blob(value)||!utf8(value)){valid=false;return false;}
             output=value.empty()?std::string_view{}:std::string_view{reinterpret_cast<char const*>(value.data()),value.size()};return true;
         }
+        bool skip_u64_n(std::uint64_t count) noexcept
+        {
+            if(!valid||count>(input.size()-offset)/8u){valid=false;return false;}
+            offset+=static_cast<std::size_t>(count)*8u;
+            return true;
+        }
+        bool f64_finite_n(unsigned count) noexcept
+        {
+            if(!valid||std::size_t{count}>(input.size()-offset)/8u){valid=false;return false;}
+            auto const* p{input.data()+offset};
+            if constexpr(std::endian::native==std::endian::little)
+            {
+                for(unsigned i{};i<count;++i)
+                {
+                    std::uint64_t bits{};
+                    std::memcpy(&bits,p+std::size_t{i}*8u,8u);
+                    if((bits&0x7ff0000000000000ull)==0x7ff0000000000000ull){valid=false;return false;}
+                }
+                offset+=std::size_t{count}*8u;
+                return true;
+            }
+            for(unsigned i{};i<count;++i){std::uint64_t bits{};if(!u64(bits)||(bits&0x7ff0000000000000ull)==0x7ff0000000000000ull){valid=false;return false;}}
+            return true;
+        }
         /** @brief Mark a provider-specific shape rejection without reading more. */
         bool reject() noexcept{valid=false;return false;}
     };
@@ -98,7 +138,18 @@ namespace uwvm2::imported::ros::scene::wire
         bool scalar(std::uint64_t value,unsigned width) noexcept
         {
             if(!room(width))return false;
-            if(!count_only)for(unsigned n{};n<width;++n)output[offset+n]=static_cast<std::uint8_t>(value>>(n*8));
+            if(!count_only)
+            {
+                if constexpr(std::endian::native==std::endian::little)
+                {
+                    if(width==8u||width==4u||width==2u||width==1u)
+                    {
+                        std::memcpy(output.data()+offset,&value,width);
+                        offset+=width;return true;
+                    }
+                }
+                for(unsigned n{};n<width;++n)output[offset+n]=static_cast<std::uint8_t>(value>>(n*8));
+            }
             offset+=width;return true;
         }
         writer(std::size_t bound,bool measure) noexcept:maximum(bound),count_only(measure){}

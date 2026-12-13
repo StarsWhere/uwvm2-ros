@@ -22,13 +22,15 @@ namespace production_update_detail
     // from debugger permissions. Diagnostic continuation must never
     // masquerade as an enforcing crash policy in a signed update.
     namespace mt=::uwvm2::extension::memtag;
-    update::append_u64(material,7u);
+    update::append_u64(material,8u);
     auto const& file{::uwvm2::uwvm::wasm::storage::active_execute_wasm()};
     auto const& parameters{file.wasm_parameter};
     auto const& parser{::uwvm2::uwvm::wasm::feature::wasm_binfmt_ver1_wasm1p1_parameter(parameters.binfmt1_para)};
     for(auto value: ::uwvm2::runtime::checkpoint::module_feature_policy::from_actual_parameter(parser).cache_identity())
     { update::append_u64(material,value); }
     update::append_u64(material,::uwvm2::runtime::checkpoint::memory_layout::module_policy(parameters.memory_policy));
+    update::append_u64(material,parameters.memory_reservation_bytes.has_value() ? 1u : 0u);
+    update::append_u64(material,parameters.memory_reservation_bytes.value_or(0u));
     namespace policy = ::uwvm2::uwvm::wasm::storage::module_policy;
     policy::visit_measured_parser_limits(parameters, [&](::std::size_t value) { update::append_u64(material, value); });
     for(auto const& count : policy::initializer_settings)
@@ -45,9 +47,13 @@ namespace production_update_detail
     {
         update::append_u64(material, ::uwvm2::runtime::checkpoint::memory_layout::encode(memory.memory.memtag_shadow));
         update::append_u64(material, static_cast<unsigned>(memory.memory.memtag_shadow.resolved_backend()));
+        update::append_u64(material, static_cast<unsigned>(memory.requested_mode));
+        update::append_u64(material, memory.skip_tag_checks ? 1u : 0u);
         for(auto word : memory.effective_limits.policy_identity()) { update::append_u64(material, word); }
     }
     update::append_u64(material,static_cast<unsigned>(mt::selected_fault_delivery.load(::std::memory_order_relaxed)));
+    update::append_u64(material,mt::asymmetric_requested() ? 1u : 0u);
+    update::append_u64(material,mt::store_only_requested() ? 1u : 0u);
     update::append_u64(material,static_cast<unsigned>(mt::selected_report_action.load(::std::memory_order_relaxed)));
     return true;
     }
