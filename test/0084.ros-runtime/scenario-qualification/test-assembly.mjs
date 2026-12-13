@@ -54,8 +54,15 @@ try {
     assert.ok(recommendations.includes('<interface name="permission.report" expose="hidden"/>'));
     const manifest=JSON.parse(await readFile(resolve(dir,'manifest.json'),'utf8'));
     if(lifecycle) {
-      assert.deepEqual(manifest.permission_plan.modules[0].interfaces,[]);
-      assert.deepEqual(WebAssembly.Module.imports(await WebAssembly.compile(image)),[]);
+      const recovery=name==='deployment-recovery';
+      assert.deepEqual(manifest.permission_plan.modules[0].interfaces,recovery?[
+        {interface:'wasip1',availability:'callable',operations:[{operation:'clock_time_get',resources:[]}]},
+        {interface:'wasip1.clock',availability:'callable',operations:[{operation:'monotonic-clock',resources:[]}]},
+      ]:[]);
+      assert.deepEqual(WebAssembly.Module.imports(await WebAssembly.compile(image)),recovery?
+        [{module:'wasi_snapshot_preview1',name:'clock_time_get',kind:'function'}]:[]);
+      assert.equal(recommendations.includes('<interface name="wasip1.clock_time_get" expose="allow"/>'),recovery);
+      assert.equal(recommendations.includes('<wasip1-clock name="monotonic-clock" access="allow"/>'),recovery);
       assert.ok(recommendations.includes('<interface name="abi" expose="hidden"/>'));
       assert.match(await readFile(resolve(dir,'deployment.xml'),'utf8'),new RegExp(`engine="${name==='wasm-crash-isolation'?'aot':'interpreter'}"`));
     } else {
